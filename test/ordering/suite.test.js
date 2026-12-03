@@ -800,6 +800,29 @@ test("an open table needs its join code; the first guest and a returning guest d
   assert.notEqual(String(nextMeal.body.sessionId), String(first.body.sessionId));
 });
 
+test("a guest's scan that opens a table tells staff screens already open, once", async () => {
+  const place = await fixture();
+  const staff = await connect(place.token);
+  const scan = (body = {}) => request(app).post(`/api/v1/auth/table/${place.table.qrCode}`).send(body);
+
+  const first = await scan();
+  assert.equal(first.body.opened, true);
+  const opened = await waitFor(staff.messages, (m) => m.type === "event" && m.event === "session.opened");
+  assert.equal(opened.data.session._id, String(first.body.sessionId));
+  assert.equal(opened.data.session.tableNumber, 1);
+  assert.equal(opened.data.session.status, "open");
+  assert.equal(opened.data.session.joinCode, first.body.joinCode);
+
+  // A friend joining, or the first order, opens nothing new.
+  await scan({ joinCode: first.body.joinCode });
+  const guest = await connect(first.body.token);
+  await ask(guest, "order.create", { clientOrderId: randomUUID(), items: itemsOf(place.item) });
+  await waitFor(staff.messages, (m) => m.type === "event" && m.event === "order.created");
+  assert.equal(staff.messages.filter((m) => m.event === "session.opened").length, 1);
+  staff.ws.close();
+  guest.ws.close();
+});
+
 test("the board lists free tables and status follows the open session", async () => {
   const place = await fixture();
   const free = await Table.create({ restaurantId: place.restaurant._id, tableNumber: 2, capacity: 2 });
@@ -1603,6 +1626,28 @@ test("drinks and food in one order get a ticket each, and each station moves its
     stored.statusHistory.slice(1, 3).map((entry) => [entry.status, entry.station]),
     [["accepted", "bar"], ["preparing", "bar"]]
   );
+});
+
+test("kitchen and bar moving their tickets of one order at the same moment both succeed", async () => {
+  const { place, beer, order, move, statuses } = await withBeer();
+  for (let round = 0; round < 5; round += 1) {
+    const mixed = await order([...itemsOf(beer, 1), ...itemsOf(place.item, 1)]);
+    for (const status of ["accepted", "preparing", "ready", "served"]) {
+      await Promise.all([move(mixed._id, status, "kitchen"), move(mixed._id, status, "bar")]);
+    }
+    const stored = await Order.findOne({ _id: mixed._id, restaurantId: place.restaurant._id });
+    assert.deepEqual(statuses(stored), { kitchen: "served", bar: "served" });
+    assert.equal(stored.rev, 9);
+  }
+
+  // The same ticket moved twice at once is still a mistake: one of them fails.
+  const mixed = await order([...itemsOf(beer, 1), ...itemsOf(place.item, 1)]);
+  const results = await Promise.allSettled([
+    move(mixed._id, "accepted", "bar"),
+    move(mixed._id, "accepted", "bar"),
+  ]);
+  assert.deepEqual(results.map((result) => result.status).sort(), ["fulfilled", "rejected"]);
+  assert.equal(results.find((result) => result.status === "rejected").reason.code, "INVALID_TRANSITION");
 });
 
 test("staff can cancel one ticket; its lines leave the bill, the stock count, and the statistics", async () => {
