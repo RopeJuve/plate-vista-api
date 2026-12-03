@@ -375,66 +375,74 @@ export const updateOrder = async (ctx, input) => {
   }
 };
 
+// Kitchen and bar move their own tickets of one order at the same moment.
+// The write only lands on the order as it was read, so the one that comes
+// second reads the order again and redoes its checks, instead of failing.
+const STATUS_WRITE_ATTEMPTS = 5;
+
 export const changeStatus = async (ctx, input) => {
   let sessionId = ctx.actor?.sessionId || null;
   try {
     const payload = parseOrThrow(statusOrderSchema, input);
-    const order = await Order.findOne({
-      _id: payload.orderId,
-      restaurantId: ctx.restaurantId,
-    });
-    if (!order) throw new AppError("NOT_FOUND", "Not found", 404);
-    if (ctx.actor?.type !== "employee") {
-      throw new AppError("FORBIDDEN", "Forbidden");
-    }
-    sessionId = String(order.sessionId);
-    if (payload.status === "cancelled") {
-      return cancelOrder(ctx, {
-        orderId: payload.orderId,
-        reason: "Cancelled",
-        station: payload.station,
+    for (let attempt = 1; ; attempt += 1) {
+      const order = await Order.findOne({
+        _id: payload.orderId,
+        restaurantId: ctx.restaurantId,
       });
-    }
-    const tickets = ticketsOf(order);
-    const moving = ticketsFor(tickets, payload.station);
-    if (moving.length === 0) assertTransition("cancelled", payload.status);
-    moving.forEach((ticket) => assertTransition(ticket.status, payload.status));
-    const from = moving[0].status;
-    moving.forEach((ticket) => {
-      ticket.status = payload.status;
-    });
-    const updated = await Order.findOneAndUpdate(
-      unchanged(order),
-      {
-        $set: ticketFields(order, tickets),
-        $push: {
-          statusHistory: {
-            status: payload.status,
-            at: new Date(),
-            byEmployeeId: ctx.actor.id,
-            ...(payload.station ? { station: payload.station } : {}),
+      if (!order) throw new AppError("NOT_FOUND", "Not found", 404);
+      if (ctx.actor?.type !== "employee") {
+        throw new AppError("FORBIDDEN", "Forbidden");
+      }
+      sessionId = String(order.sessionId);
+      if (payload.status === "cancelled") {
+        return cancelOrder(ctx, {
+          orderId: payload.orderId,
+          reason: "Cancelled",
+          station: payload.station,
+        });
+      }
+      const tickets = ticketsOf(order);
+      const moving = ticketsFor(tickets, payload.station);
+      if (moving.length === 0) assertTransition("cancelled", payload.status);
+      moving.forEach((ticket) => assertTransition(ticket.status, payload.status));
+      const from = moving[0].status;
+      moving.forEach((ticket) => {
+        ticket.status = payload.status;
+      });
+      const updated = await Order.findOneAndUpdate(
+        unchanged(order),
+        {
+          $set: ticketFields(order, tickets),
+          $push: {
+            statusHistory: {
+              status: payload.status,
+              at: new Date(),
+              byEmployeeId: ctx.actor.id,
+              ...(payload.station ? { station: payload.station } : {}),
+            },
           },
+          $inc: { rev: 1 },
         },
-        $inc: { rev: 1 },
-      },
-      { new: true }
-    );
-    if (!updated) {
-      throw new AppError(
-        "INVALID_TRANSITION",
-        `Cannot change status from ${from} to ${payload.status}`,
-        undefined,
-        { from, to: payload.status }
+        { new: true }
       );
+      if (!updated) {
+        if (attempt < STATUS_WRITE_ATTEMPTS) continue;
+        throw new AppError(
+          "INVALID_TRANSITION",
+          `Cannot change status from ${from} to ${payload.status}`,
+          undefined,
+          { from, to: payload.status }
+        );
+      }
+      const dto = serializeOrder(updated);
+      publishOrder(
+        ctx.restaurantId,
+        dto.sessionId,
+        "order.statusChanged",
+        statusChange(dto, payload.station)
+      );
+      return { order: dto };
     }
-    const dto = serializeOrder(updated);
-    publishOrder(
-      ctx.restaurantId,
-      dto.sessionId,
-      "order.statusChanged",
-      statusChange(dto, payload.station)
-    );
-    return { order: dto };
   } catch (error) {
     logFailure(ctx, sessionId, error);
     throw error;

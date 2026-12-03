@@ -1605,6 +1605,28 @@ test("drinks and food in one order get a ticket each, and each station moves its
   );
 });
 
+test("kitchen and bar moving their tickets of one order at the same moment both succeed", async () => {
+  const { place, beer, order, move, statuses } = await withBeer();
+  for (let round = 0; round < 5; round += 1) {
+    const mixed = await order([...itemsOf(beer, 1), ...itemsOf(place.item, 1)]);
+    for (const status of ["accepted", "preparing", "ready", "served"]) {
+      await Promise.all([move(mixed._id, status, "kitchen"), move(mixed._id, status, "bar")]);
+    }
+    const stored = await Order.findOne({ _id: mixed._id, restaurantId: place.restaurant._id });
+    assert.deepEqual(statuses(stored), { kitchen: "served", bar: "served" });
+    assert.equal(stored.rev, 9);
+  }
+
+  // The same ticket moved twice at once is still a mistake: one of them fails.
+  const mixed = await order([...itemsOf(beer, 1), ...itemsOf(place.item, 1)]);
+  const results = await Promise.allSettled([
+    move(mixed._id, "accepted", "bar"),
+    move(mixed._id, "accepted", "bar"),
+  ]);
+  assert.deepEqual(results.map((result) => result.status).sort(), ["fulfilled", "rejected"]);
+  assert.equal(results.find((result) => result.status === "rejected").reason.code, "INVALID_TRANSITION");
+});
+
 test("staff can cancel one ticket; its lines leave the bill, the stock count, and the statistics", async () => {
   const { place, beer, order, move, statuses } = await withBeer();
   const mixed = await order([...itemsOf(beer, 2), ...itemsOf(place.item, 1)]);
