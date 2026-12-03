@@ -800,6 +800,29 @@ test("an open table needs its join code; the first guest and a returning guest d
   assert.notEqual(String(nextMeal.body.sessionId), String(first.body.sessionId));
 });
 
+test("a guest's scan that opens a table tells staff screens already open, once", async () => {
+  const place = await fixture();
+  const staff = await connect(place.token);
+  const scan = (body = {}) => request(app).post(`/api/v1/auth/table/${place.table.qrCode}`).send(body);
+
+  const first = await scan();
+  assert.equal(first.body.opened, true);
+  const opened = await waitFor(staff.messages, (m) => m.type === "event" && m.event === "session.opened");
+  assert.equal(opened.data.session._id, String(first.body.sessionId));
+  assert.equal(opened.data.session.tableNumber, 1);
+  assert.equal(opened.data.session.status, "open");
+  assert.equal(opened.data.session.joinCode, first.body.joinCode);
+
+  // A friend joining, or the first order, opens nothing new.
+  await scan({ joinCode: first.body.joinCode });
+  const guest = await connect(first.body.token);
+  await ask(guest, "order.create", { clientOrderId: randomUUID(), items: itemsOf(place.item) });
+  await waitFor(staff.messages, (m) => m.type === "event" && m.event === "order.created");
+  assert.equal(staff.messages.filter((m) => m.event === "session.opened").length, 1);
+  staff.ws.close();
+  guest.ws.close();
+});
+
 test("the board lists free tables and status follows the open session", async () => {
   const place = await fixture();
   const free = await Table.create({ restaurantId: place.restaurant._id, tableNumber: 2, capacity: 2 });

@@ -15,7 +15,7 @@ import { AppError, isDuplicateKey } from "../../shared/errors.js";
 import { parseOrThrow } from "../../shared/validate.js";
 import { anonymizeUser } from "../ordering/order.service.js";
 import { findByQrCode } from "../tables/table.service.js";
-import { openOrJoinSessionWithRetry } from "../ordering/session.service.js";
+import { announceSessionOpened, openOrJoinSessionWithRetry } from "../ordering/session.service.js";
 import { ensureDefaultCategories } from "../categories/category.service.js";
 
 const registerSchema = z.object({
@@ -156,6 +156,7 @@ export const issueTableToken = async (qrCode, authHeader, input = {}) => {
   const body = parseOrThrow(tableJoinSchema, input || {});
   const table = await findByQrCode(qrCode);
   const { session, opened } = await openOrJoinSessionWithRetry(table.restaurantId, table._id);
+  if (opened) announceSessionOpened(table.restaurantId, session, table.tableNumber);
 
   const previous = decodeOrNull(body.guestToken);
   const rejoining =

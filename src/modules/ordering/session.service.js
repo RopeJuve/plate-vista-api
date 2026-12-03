@@ -56,6 +56,21 @@ export const openOrJoinSession = async (restaurantId, tableId, mongoSession) => 
   return { session: created, opened: true, tableNumber: table.tableNumber };
 };
 
+// Staff screens learn that a table is seated from this event. A guest's scan
+// opens the table before anything is ordered, so without it a screen loaded
+// earlier shows the table free until it reloads.
+export const announceSessionOpened = (restaurantId, session, tableNumber) => {
+  publish({
+    restaurantId,
+    audience: "staff",
+    message: {
+      type: "event",
+      event: "session.opened",
+      data: { session: { ...serializeSession(session, tableNumber), joinCode: session.code } },
+    },
+  });
+};
+
 export const openOrJoinSessionSafe = async (restaurantId, tableId) =>
   (await openOrJoinSessionWithRetry(restaurantId, tableId)).session;
 
