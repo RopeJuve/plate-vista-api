@@ -205,7 +205,7 @@ export const createFakeStripe = () => {
           latest_charge: {
             id: `ch_${suffix}`,
             object: "charge",
-            created: 1794000000,
+            created: Math.floor(Date.now() / 1000),
             payment_method_details: paymentMethodDetails,
           },
         },
