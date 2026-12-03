@@ -349,14 +349,18 @@ test("the guest polls for the receipt and the webhook never came: Stripe is aske
 test("a card payment keeps brand, last 4, funding, wallet, authorization code and the PaymentIntent", async () => {
   const place = await fixture();
   const checkoutSessionId = await place.start();
+  const paidFrom = Math.floor(Date.now() / 1000) * 1000;
   stripe.completeCheckoutSession(checkoutSessionId, cardDetails({ brand: "mastercard", last4: "1234", funding: "debit", wallet: "apple_pay" }));
 
   assert.equal((await completed(place, checkoutSessionId)).status, 200);
 
   const [payment] = await place.payments();
   assert.match(payment.card.paymentIntentId, /^pi_/);
+  // The charge's own time, as Stripe stamps it when the guest pays.
+  const authorizedAt = payment.card.authorizedAt.getTime();
+  assert.ok(authorizedAt >= paidFrom && authorizedAt <= Date.now(), `authorizedAt ${payment.card.authorizedAt.toISOString()} is not the moment of paying`);
   assert.deepEqual(
-    { ...payment.card, paymentIntentId: undefined },
+    { ...payment.card, paymentIntentId: undefined, authorizedAt: undefined },
     {
       type: "card",
       brand: "mastercard",
@@ -365,7 +369,7 @@ test("a card payment keeps brand, last 4, funding, wallet, authorization code an
       wallet: "apple_pay",
       authorizationCode: "123456",
       paymentIntentId: undefined,
-      authorizedAt: new Date(1794000000 * 1000),
+      authorizedAt: undefined,
     }
   );
   const retrieve = stripe.calls.find(([op, , params]) => op === "checkout.sessions.retrieve" && params?.expand);
