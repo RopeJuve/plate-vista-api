@@ -37,6 +37,8 @@ export const ErrorCodes = {
   NOT_FROZEN_FOR_IT: "NOT_FROZEN_FOR_IT",
   // Internal: a completed online payment that cannot pay the bill (a Late Payment, GLOSSARY.md); it is refunded.
   LATE_PAYMENT: "LATE_PAYMENT",
+  // The restaurant already has an open Import Draft (GLOSSARY.md); discard it to start another Menu Import.
+  IMPORT_DRAFT_OPEN: "IMPORT_DRAFT_OPEN",
   INTERNAL: "INTERNAL",
 };
 
@@ -77,6 +79,7 @@ export const STATUS_BY_CODE = {
   CARD_READER_OFFLINE: 409,
   NOT_FROZEN_FOR_IT: 409,
   LATE_PAYMENT: 409,
+  IMPORT_DRAFT_OPEN: 409,
   INTERNAL: 500,
 };
 
