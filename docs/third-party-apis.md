@@ -1,13 +1,13 @@
-# Third-party APIs: Stripe and fiskaly
+# Third-party APIs: Stripe, fiskaly and Claude
 
-Stripe and fiskaly change their APIs faster than an agent's training data, so a call written from memory can be one the live API refuses. Our test doubles (`test/support/fakeStripe.js`, `test/support/fakeFiskaly.js`) were written from the same memory as the code, so green tests prove nothing about the API itself.
+Stripe, fiskaly and the Claude API change their APIs faster than an agent's training data, so a call written from memory can be one the live API refuses. Our test doubles (`test/support/fakeStripe.js`, `test/support/fakeFiskaly.js`, `test/support/fakeClaude.js`) were written from the same memory as the code, so green tests prove nothing about the API itself.
 
 ## Before adding or changing a call
 
 1. Find the API version we actually run (below), not the one you remember.
-2. Read that version's API reference for every parameter you send and every field you read, plus the changelog since it, at `docs.stripe.com/changelog` or fiskaly's SIGN DE v2 docs.
+2. Read that version's API reference for every parameter you send and every field you read, plus the changelog since it, at `docs.stripe.com/changelog`, fiskaly's SIGN DE v2 docs, or the Claude API docs at `platform.claude.com/docs`.
 3. Change the test double to behave as the live API does, including refusing what it refuses, before you change the code.
-4. Stripe: run `npm run test:stripe` and see it pass.
+4. Stripe: run `npm run test:stripe` and see it pass. Claude: run `npm run test:claude` and see it pass.
 
 ## Stripe
 
@@ -28,3 +28,14 @@ Stripe and fiskaly change their APIs faster than an agent's training data, so a 
 
 - The only file that calls fiskaly is `src/modules/tse/fiskaly.client.js`, using KassenSichV SIGN DE **v2** (`FISKALY_BASE_URL`, default `https://kassensichv-middleware.fiskaly.com/api/v2`).
 - There is no contract test against fiskaly's test environment yet, so a change here needs the docs check above done by hand.
+
+## Claude
+
+- The only file that calls Claude is `src/modules/menuImports/menuReader.js` (the menu reader of a Menu Import, ADR-0009), through the official `@anthropic-ai/sdk`. Tests swap its client with `setMenuReaderClient` for `test/support/fakeClaude.js`.
+- **Model:** `MENU_READER_MODEL`, default `claude-opus-5-5`. Another model can accept different parameters: run the contract test with it before switching.
+- **Key:** `ANTHROPIC_API_KEY`, a pay-as-you-go key with a monthly spending limit (ADR-0009). Without it starting an import answers 503.
+- **The request:** streamed (`client.beta.messages.stream(...)` then `finalMessage()`), adaptive thinking, `output_config.effort: "medium"` (set explicitly: the default differs per model), structured output (`output_config.format`, a JSON schema of the items), and server-side refusal fallback (beta `server-side-fallback-2026-07-01`, `fallbacks: "default"`). Photos go as image URLs that Claude fetches from Cloudinary.
+- **Known breaks on Claude Opus 5.5:** `thinking: {type: "disabled"}`, `budget_tokens`, `temperature`/`top_p`/`top_k`, assistant prefill and forced `tool_choice` (`any`/`tool`) all return 400. The deprecated top-level `output_format` is replaced by `output_config.format`.
+- **Refusals** come back as HTTP 200 with `stop_reason: "refusal"`; check `stop_reason` before reading the content. The reader treats a refusal, `max_tokens`, or a reply that is not the schema as a failed read: the draft becomes `failed`.
+- **We never trust the reply:** the menu import service drops items without a title, nulls prices that are not whole non-negative cents and category ids that are not the restaurant's.
+- **Contract test:** `test/claude/menu-reader-contract.test.js` sends the reader's real request with a tiny blank image. It runs through `npm run test:claude`, which reads `.env`, and skips without `ANTHROPIC_API_KEY`. Run it by hand after changing the request, the model or the SDK version.
