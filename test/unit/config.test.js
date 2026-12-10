@@ -118,3 +118,13 @@ test("the platform fee must be a whole number of basis points", () => {
     assert.throws(() => loadEnv({ ...base, STRIPE_APPLICATION_FEE_BPS }), /STRIPE_APPLICATION_FEE_BPS/);
   }
 });
+
+test("menu import takes an optional Anthropic key and a model that defaults to Claude Opus 5.5", () => {
+  const defaults = loadEnv(base);
+  assert.equal(defaults.ANTHROPIC_API_KEY, undefined);
+  assert.equal(defaults.MENU_READER_MODEL, "claude-opus-5-5");
+  const set = loadEnv({ ...base, ANTHROPIC_API_KEY: "sk-ant-test", MENU_READER_MODEL: "claude-sonnet-5-5" });
+  assert.equal(set.ANTHROPIC_API_KEY, "sk-ant-test");
+  assert.equal(set.MENU_READER_MODEL, "claude-sonnet-5-5");
+  assert.equal(loadEnv({ ...base, MENU_READER_MODEL: "" }).MENU_READER_MODEL, "claude-opus-5-5");
+});

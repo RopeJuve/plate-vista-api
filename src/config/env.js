@@ -2,6 +2,8 @@ import { z } from "zod";
 import { isValidKey } from "../shared/crypto.js";
 
 export const FISKALY_DEFAULT_BASE_URL = "https://kassensichv-middleware.fiskaly.com/api/v2";
+// The Claude model the menu reader uses (ADR-0009).
+export const MENU_READER_DEFAULT_MODEL = "claude-opus-5-5";
 
 const emptyToUndefined = (value) =>
   value == null || value === "" ? undefined : value;
@@ -36,6 +38,9 @@ const schema = z
     STRIPE_APPLICATION_FEE_BPS: z.coerce.number().int().min(0).max(10000).default(0),
     GUEST_APP_URL: z.string().url().optional(),
     DASHBOARD_URL: z.string().url().optional(),
+    // Without it Menu Import is unavailable.
+    ANTHROPIC_API_KEY: z.string().optional(),
+    MENU_READER_MODEL: z.string().min(1).default(MENU_READER_DEFAULT_MODEL),
   })
   .superRefine((value, ctx) => {
     if (value.NODE_ENV === "production") {
@@ -106,6 +111,8 @@ export const loadEnv = (source = process.env) => {
     STRIPE_APPLICATION_FEE_BPS: emptyToUndefined(source.STRIPE_APPLICATION_FEE_BPS),
     GUEST_APP_URL: emptyToUndefined(source.GUEST_APP_URL),
     DASHBOARD_URL: emptyToUndefined(source.DASHBOARD_URL),
+    ANTHROPIC_API_KEY: emptyToUndefined(source.ANTHROPIC_API_KEY),
+    MENU_READER_MODEL: emptyToUndefined(source.MENU_READER_MODEL),
   };
   const parsed = schema.safeParse(normalized);
   if (!parsed.success) {
