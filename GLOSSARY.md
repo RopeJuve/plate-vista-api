@@ -43,6 +43,18 @@ The standard set of categories every restaurant starts with, which the owner may
 Where a menu item is prepared and its orders are worked: the bar or the kitchen. It belongs to the item's category, never to the item itself.
 _Avoid_: Department, area
 
+**Menu Import**:
+Adding many menu items at once from one or more menu sources, run by the owner or an admin. It produces an import draft, and nothing reaches the menu until they confirm it. A menu listing one item at several sizes becomes one menu item per size.
+_Avoid_: Product import, bulk upload, menu scan
+
+**Import Draft**:
+The menu items a menu import found, waiting for review: each can be corrected, moved to another category, or left out. Items whose title is already on the menu are skipped unless the reviewer chooses to update them; a heading that matches no category becomes a proposed new category, whose station and VAT rate the reviewer confirms. An item cannot be confirmed without a price. A restaurant has at most one open import draft, discarded if not confirmed within 7 days; confirming adds all its chosen items and new categories together or none of them, and cannot be undone as a whole.
+_Avoid_: Preview, staging menu
+
+**Menu Source**:
+A file the restaurant already has that lists its menu (a photo of the menu, a PDF, or a spreadsheet), uploaded for a menu import.
+_Avoid_: Menu file, attachment
+
 **Placeholder Image**:
 What guests and staff see for a menu item that has no image of its own: a glass for bar items, a plate for kitchen items.
 
