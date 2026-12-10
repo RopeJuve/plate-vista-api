@@ -33,6 +33,8 @@ const sign = (params, apiSecret) =>
 // One folder per restaurant, so its images can be found and cleaned up later.
 const menuFolder = (restaurantId) => `plate-vista/${restaurantId}/menu`;
 export const logoFolder = (restaurantId) => `plate-vista/${restaurantId}/logo`;
+// Menu Sources for a Menu Import; deleted once their Import Draft is done (ADR-0009).
+export const importsFolder = (restaurantId) => `plate-vista/${restaurantId}/imports`;
 
 export const LOGO_FORMATS = ["jpg", "png", "webp"];
 // Cloudinary cannot enforce a size in a signed upload; the browser checks it.
@@ -53,6 +55,34 @@ export const signLogoUpload = (restaurantId, now = Date.now()) => {
   const allowedFormats = LOGO_FORMATS.join(",");
   const signature = sign({ allowed_formats: allowedFormats, folder, timestamp }, apiSecret);
   return { cloudName, apiKey, folder, timestamp, allowedFormats, maxBytes: LOGO_MAX_BYTES, signature };
+};
+
+export const MENU_SOURCE_FORMATS = ["jpg", "png", "webp"];
+// The largest image the Claude API takes; the browser checks it before uploading.
+export const MENU_SOURCE_MAX_BYTES = 5 * 1024 * 1024;
+
+export const signMenuSourceUpload = (restaurantId, now = Date.now()) => {
+  const { cloudName, apiKey, apiSecret } = credentials();
+  const folder = importsFolder(restaurantId);
+  const timestamp = Math.floor(now / 1000);
+  const allowedFormats = MENU_SOURCE_FORMATS.join(",");
+  const signature = sign({ allowed_formats: allowedFormats, folder, timestamp }, apiSecret);
+  return { cloudName, apiKey, folder, timestamp, allowedFormats, maxBytes: MENU_SOURCE_MAX_BYTES, signature };
+};
+
+const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// True when `url` is an image Cloudinary delivers from `folder` of our cloud,
+// in one of `formats`: what the browser uploaded with our signature.
+export const isUploadIn = (url, { folder, formats }) => {
+  const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
+  if (typeof url !== "string" || !cloudName) return false;
+  const extensions = formats.includes("jpg") ? [...formats, "jpeg"] : formats;
+  return new RegExp(
+    `^https://res\\.cloudinary\\.com/${escapeRegExp(cloudName)}/image/upload/(?:v\\d+/)?` +
+      `${escapeRegExp(folder)}/[^/?#]+\\.(?:${extensions.join("|")})$`,
+    "i"
+  ).test(url);
 };
 
 // .../image/upload/v1712/plate-vista/abc/logo/x1.webp -> plate-vista/abc/logo/x1

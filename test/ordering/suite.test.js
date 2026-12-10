@@ -35,6 +35,7 @@ import Employee from "../../src/modules/staff/employee.model.js";
 import User from "../../src/modules/staff/user.model.js";
 import Restaurant from "../../src/modules/restaurants/restaurant.model.js";
 import Category from "../../src/modules/categories/category.model.js";
+import ImportDraft from "../../src/modules/menuImports/importDraft.model.js";
 import OnlinePaymentRefund from "../../src/modules/payments/onlinePaymentRefund.model.js";
 import CardReader from "../../src/modules/cardReaders/cardReader.model.js";
 import { registerRestaurant } from "../../src/modules/staff/staff.service.js";
@@ -2327,6 +2328,10 @@ const AUTHENTICATED_ROUTES = [
   "PUT /api/v1/menu-items/:id",
   "DELETE /api/v1/menu-items/:id",
   "POST /api/v1/menu-items/upload-signature",
+  "POST /api/v1/menu-imports/upload-signature",
+  "POST /api/v1/menu-imports",
+  "GET /api/v1/menu-imports/current",
+  "DELETE /api/v1/menu-imports/current",
   "GET /api/v1/categories",
   "POST /api/v1/categories",
   "PUT /api/v1/categories/:id",
@@ -2767,6 +2772,36 @@ test("cross-tenant lists, creates, stats, public menu, and sockets stay inside r
   } else {
     assert.equal(signature.status, 503);
   }
+
+  // Menu Import: A neither sees nor discards B's Import Draft, nor imports B's photos.
+  const bSource = {
+    url: `https://res.cloudinary.com/${process.env.CLOUDINARY_CLOUD_NAME || "demo"}/image/upload/v1/plate-vista/${b.restaurant._id}/imports/b.jpg`,
+    kind: "photo",
+    bytes: 1000,
+    name: "b.jpg",
+  };
+  const bDraft = await ImportDraft.create({
+    restaurantId: b.restaurant._id,
+    sources: [bSource],
+    expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+  });
+  const importSignature = await asA("post", "/api/v1/menu-imports/upload-signature");
+  cover("POST", "/api/v1/menu-imports/upload-signature");
+  if (importSignature.status === 200) {
+    assert.equal(importSignature.body.folder, `plate-vista/${a.restaurant._id}/imports`);
+  } else {
+    assert.equal(importSignature.status, 503);
+  }
+  const aImportOfB = await asA("post", "/api/v1/menu-imports").send({ sources: [bSource] });
+  cover("POST", "/api/v1/menu-imports");
+  assert.equal(aImportOfB.status, 400);
+  const aCurrentImport = await asA("get", "/api/v1/menu-imports/current");
+  cover("GET", "/api/v1/menu-imports/current");
+  assert.equal(aCurrentImport.status, 404);
+  const aDiscard = await asA("delete", "/api/v1/menu-imports/current");
+  cover("DELETE", "/api/v1/menu-imports/current");
+  assert.equal(aDiscard.status, 404);
+  assert.ok(await ImportDraft.findOne({ _id: bDraft._id, restaurantId: b.restaurant._id }));
 
   const bTablesBefore = await Table.countDocuments({ restaurantId: b.restaurant._id });
   const createdTable = await asA("post", "/api/v1/table").send({

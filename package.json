@@ -22,6 +22,7 @@
     "lint": "eslint .",
     "test": "node --test --test-concurrency=1 --experimental-test-isolation=process \"test/unit/*.test.js\" \"test/ordering/*.test.js\"",
     "test:stripe": "node --env-file-if-exists=.env --test --test-concurrency=1 \"test/stripe/*.test.js\"",
+    "test:claude": "node --env-file-if-exists=.env --test --test-concurrency=1 \"test/claude/*.test.js\"",
     "test:integration": "node --test --test-concurrency=1 --experimental-test-isolation=process \"test/integration/*.test.js\"",
     "test:simulation": "node --test --test-concurrency=1 \"test/simulation/*.test.js\"",
     "e2e:server": "node scripts/e2e-server.js",
@@ -33,6 +34,7 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.19.0",
     "@sentry/node": "^11.0.0",
     "bcrypt": "^6.0.0",
     "cors": "^2.8.5",

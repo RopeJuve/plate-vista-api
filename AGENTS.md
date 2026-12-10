@@ -17,4 +17,4 @@ Review rules that need judgement (contract, Glossary, ADRs, error codes): `CODIN
 
 ### Third-party APIs
 
-Stripe or fiskaly calls: before adding or changing one, read `docs/third-party-apis.md`. Their live APIs are newer than your training data.
+Stripe, fiskaly or Claude calls: before adding or changing one, read `docs/third-party-apis.md`. Their live APIs are newer than your training data.
