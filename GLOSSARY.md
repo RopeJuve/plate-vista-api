@@ -48,7 +48,7 @@ Adding many menu items at once from one or more menu sources, run by the owner o
 _Avoid_: Product import, bulk upload, menu scan
 
 **Import Draft**:
-The menu items a menu import found, waiting for review: each can be corrected, moved to another category, or left out. Items whose title is already on the menu are skipped unless the reviewer chooses to update them; a heading that matches no category becomes a proposed new category, whose station and VAT rate the reviewer confirms. An item cannot be confirmed without a price. A restaurant has at most one open import draft, discarded if not confirmed within 7 days; confirming adds all its chosen items and new categories together or none of them, and cannot be undone as a whole.
+The menu items a menu import found, waiting for review: each can be corrected, moved to another category, or left out. Items whose title is already on the menu are skipped unless the reviewer chooses to update them; each item is suggested an existing category whose name or meaning fits its menu heading, and a heading that fits none becomes a proposed new category, whose station and VAT rate the reviewer confirms. An item cannot be confirmed without a price. A restaurant has at most one open import draft, shared by the owner and admins, discarded if not confirmed within 7 days; confirming adds all its chosen items and new categories together or none of them, and cannot be undone as a whole.
 _Avoid_: Preview, staging menu
 
 **Menu Source**:
