@@ -41,6 +41,8 @@ export const ErrorCodes = {
   IMPORT_DRAFT_OPEN: "IMPORT_DRAFT_OPEN",
   // An item of the Import Draft that is not left out has no price (GLOSSARY.md); it cannot be confirmed.
   IMPORT_DRAFT_PRICE_MISSING: "IMPORT_DRAFT_PRICE_MISSING",
+  // An item of the Import Draft that is not left out uses a proposed category whose Station and VAT Rate are not confirmed yet.
+  IMPORT_DRAFT_CATEGORY_UNCONFIRMED: "IMPORT_DRAFT_CATEGORY_UNCONFIRMED",
   INTERNAL: "INTERNAL",
 };
 
@@ -83,6 +85,7 @@ export const STATUS_BY_CODE = {
   LATE_PAYMENT: 409,
   IMPORT_DRAFT_OPEN: 409,
   IMPORT_DRAFT_PRICE_MISSING: 409,
+  IMPORT_DRAFT_CATEGORY_UNCONFIRMED: 409,
   INTERNAL: 500,
 };
 

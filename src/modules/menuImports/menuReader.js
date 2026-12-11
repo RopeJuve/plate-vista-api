@@ -52,7 +52,7 @@ Rules:
 - When one item is offered in several sizes, list one item per size and put the size in the title, for example "Cola 0,3 l" and "Cola 0,5 l".
 - Leave out allergen and additive codes and their markers (such as "A, C, G", superscript numbers or "1,3") from titles and descriptions.
 - Headings such as "Drinks" or "Pizza" are categories, not items. Never list a heading as an item.
-- For each item, suggest the existing category whose name or meaning fits the heading the item is listed under, including across languages (a "Getränke" heading fits a "Drinks" category). Use its id. When no existing category fits, categoryId is null.
+- For each item, suggest the existing category whose name or meaning fits the heading the item is listed under, including across languages (a "Getränke" heading fits a "Drinks" category). Use its id. When no existing category fits, categoryId is null and proposedCategory names a new category for the heading, in the menu's language, with station "bar" for drinks and "kitchen" for food. When an existing category fits, proposedCategory is null.
 - Keep the menu's language. Do not translate titles or descriptions.
 - When the photos show no menu items, return an empty list.`;
 
@@ -69,8 +69,22 @@ const EXTRACTION_SCHEMA = {
           description: { anyOf: [{ type: "string" }, { type: "null" }] },
           priceCents: { anyOf: [{ type: "integer" }, { type: "null" }] },
           categoryId: { anyOf: [{ type: "string" }, { type: "null" }] },
+          proposedCategory: {
+            anyOf: [
+              {
+                type: "object",
+                properties: {
+                  name: { type: "string" },
+                  station: { type: "string", enum: ["bar", "kitchen"] },
+                },
+                required: ["name", "station"],
+                additionalProperties: false,
+              },
+              { type: "null" },
+            ],
+          },
         },
-        required: ["title", "description", "priceCents", "categoryId"],
+        required: ["title", "description", "priceCents", "categoryId", "proposedCategory"],
         additionalProperties: false,
       },
     },
