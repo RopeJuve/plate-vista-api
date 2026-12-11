@@ -6,6 +6,9 @@ import mongoose from "mongoose";
 import { z } from "zod";
 import ImportDraft, { DRAFT_LIFETIME_MS, SOURCE_KINDS } from "./importDraft.model.js";
 import Category from "../categories/category.model.js";
+import MenuItem from "../menu/menuItem.model.js";
+import { publishMenuItem } from "../menu/menu.service.js";
+import { categoriesById } from "../categories/category.service.js";
 import { assertMenuReaderConfigured, readMenu } from "./menuReader.js";
 import { AppError, isDuplicateKey } from "../../shared/errors.js";
 import { parseOrThrow } from "../../shared/validate.js";
@@ -68,7 +71,11 @@ export const serializeDraft = (draft) => ({
   expiresAt: draft.expiresAt,
 });
 
-const openFilter = (restaurantId, now = new Date()) => ({ restaurantId, expiresAt: { $gt: now } });
+const openFilter = (restaurantId, now = new Date()) => ({
+  restaurantId,
+  status: { $ne: "confirmed" },
+  expiresAt: { $gt: now },
+});
 
 const notFound = () => new AppError("NOT_FOUND", "No menu import is open");
 
@@ -98,12 +105,13 @@ export const startMenuImport = async (restaurantId, input) => {
   }
   assertMenuReaderConfigured();
 
-  // A failed or expired draft is no longer open: it makes way for this one.
+  // A failed, confirmed or expired draft is no longer open: it makes way for
+  // this one. A confirmed draft's sources are already gone.
   const stale = await ImportDraft.findOneAndDelete({
     restaurantId,
-    $or: [{ status: "failed" }, { expiresAt: { $lte: new Date() } }],
+    $or: [{ status: { $in: ["failed", "confirmed"] } }, { expiresAt: { $lte: new Date() } }],
   }).lean();
-  if (stale) await destroySources(stale);
+  if (stale && stale.status !== "confirmed") await destroySources(stale);
 
   let draft;
   try {
@@ -133,6 +141,89 @@ export const discardCurrentDraft = async (restaurantId) => {
   const draft = await ImportDraft.findOneAndDelete(openFilter(restaurantId)).lean();
   if (!draft) throw notFound();
   await destroySources(draft);
+};
+
+const notReady = (draft) =>
+  new AppError("INVALID_TRANSITION", "Only a ready menu import can be confirmed", undefined, {
+    from: draft?.status ?? null,
+    to: "confirmed",
+  });
+
+// Every item needs a price and a category of this restaurant before it can
+// reach the menu (GLOSSARY.md, Import Draft).
+const assertConfirmable = (draft, categories) => {
+  const fields = {};
+  draft.items.forEach((item, index) => {
+    if (item.priceCents == null) fields[`items.${index}.priceCents`] = "Add a price";
+    if (!item.categoryId || !categories.has(String(item.categoryId))) {
+      fields[`items.${index}.categoryId`] = "Choose a category";
+    }
+  });
+  if (Object.keys(fields).length > 0) {
+    throw new AppError("VALIDATION", "Some items cannot be added to the menu yet", 400, { fields });
+  }
+};
+
+const runTransaction = async (work) => {
+  const mongoSession = await mongoose.startSession();
+  try {
+    return await mongoSession.withTransaction(() => work(mongoSession));
+  } finally {
+    await mongoSession.endSession();
+  }
+};
+
+// Adds the open draft's items to the menu and marks it `confirmed`, all in one
+// transaction: on any failure the menu is unchanged and the draft is still
+// `ready`. A title already on the menu is skipped; an archived item with that
+// title is restored with the draft's details. Every added or restored item is
+// in stock, not popular and without image.
+export const confirmCurrentDraft = async (restaurantId) => {
+  const draft = await ImportDraft.findOne(openFilter(restaurantId)).lean();
+  if (draft?.status !== "ready") throw notReady(draft);
+  const categories = await categoriesById(restaurantId);
+  assertConfirmable(draft, categories);
+
+  let counts;
+  let changed;
+  await runTransaction(async (session) => {
+    counts = { added: 0, updated: 0, restored: 0, skipped: 0 };
+    changed = [];
+    for (const item of draft.items) {
+      const fields = {
+        description: item.description ?? "",
+        priceCents: item.priceCents,
+        categoryId: item.categoryId,
+        image: null,
+        popular: false,
+        inStock: true,
+        archived: false,
+      };
+      const existing = await MenuItem.findOne({ restaurantId, title: item.title }).session(session).lean();
+      if (!existing) {
+        const [created] = await MenuItem.create([{ restaurantId, title: item.title, ...fields }], { session });
+        changed.push(created);
+        counts.added += 1;
+      } else if (existing.archived) {
+        changed.push(
+          await MenuItem.findOneAndUpdate({ _id: existing._id, restaurantId }, { $set: fields }, { new: true, session })
+        );
+        counts.restored += 1;
+      } else {
+        counts.skipped += 1;
+      }
+    }
+    const confirmed = await ImportDraft.findOneAndUpdate(
+      { _id: draft._id, ...openFilter(restaurantId), status: "ready" },
+      { $set: { status: "confirmed" } },
+      { new: true, session }
+    );
+    if (!confirmed) throw notReady(await ImportDraft.findOne({ _id: draft._id, restaurantId }).lean());
+  });
+
+  for (const item of changed) publishMenuItem(restaurantId, item, categories);
+  await destroySources(draft);
+  return counts;
 };
 
 const text = (value) => (typeof value === "string" ? value.trim() : "");

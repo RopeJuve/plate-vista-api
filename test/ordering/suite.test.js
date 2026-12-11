@@ -2332,6 +2332,7 @@ const AUTHENTICATED_ROUTES = [
   "POST /api/v1/menu-imports",
   "GET /api/v1/menu-imports/current",
   "DELETE /api/v1/menu-imports/current",
+  "POST /api/v1/menu-imports/current/confirm",
   "GET /api/v1/categories",
   "POST /api/v1/categories",
   "PUT /api/v1/categories/:id",
@@ -2773,7 +2774,7 @@ test("cross-tenant lists, creates, stats, public menu, and sockets stay inside r
     assert.equal(signature.status, 503);
   }
 
-  // Menu Import: A neither sees nor discards B's Import Draft, nor imports B's photos.
+  // Menu Import: A neither sees, confirms nor discards B's Import Draft, nor imports B's photos.
   const bSource = {
     url: `https://res.cloudinary.com/${process.env.CLOUDINARY_CLOUD_NAME || "demo"}/image/upload/v1/plate-vista/${b.restaurant._id}/imports/b.jpg`,
     kind: "photo",
@@ -2782,7 +2783,9 @@ test("cross-tenant lists, creates, stats, public menu, and sockets stay inside r
   };
   const bDraft = await ImportDraft.create({
     restaurantId: b.restaurant._id,
+    status: "ready",
     sources: [bSource],
+    items: [{ title: "B's import", priceCents: 500, categoryId: bCategory._id }],
     expiresAt: new Date(Date.now() + 60 * 60 * 1000),
   });
   const importSignature = await asA("post", "/api/v1/menu-imports/upload-signature");
@@ -2798,10 +2801,14 @@ test("cross-tenant lists, creates, stats, public menu, and sockets stay inside r
   const aCurrentImport = await asA("get", "/api/v1/menu-imports/current");
   cover("GET", "/api/v1/menu-imports/current");
   assert.equal(aCurrentImport.status, 404);
+  const aConfirm = await asA("post", "/api/v1/menu-imports/current/confirm");
+  cover("POST", "/api/v1/menu-imports/current/confirm");
+  assert.equal(aConfirm.status, 409);
+  assert.equal(await MenuItem.countDocuments({ restaurantId: b.restaurant._id, title: "B's import" }), 0);
   const aDiscard = await asA("delete", "/api/v1/menu-imports/current");
   cover("DELETE", "/api/v1/menu-imports/current");
   assert.equal(aDiscard.status, 404);
-  assert.ok(await ImportDraft.findOne({ _id: bDraft._id, restaurantId: b.restaurant._id }));
+  assert.equal((await ImportDraft.findOne({ _id: bDraft._id, restaurantId: b.restaurant._id })).status, "ready");
 
   const bTablesBefore = await Table.countDocuments({ restaurantId: b.restaurant._id });
   const createdTable = await asA("post", "/api/v1/table").send({

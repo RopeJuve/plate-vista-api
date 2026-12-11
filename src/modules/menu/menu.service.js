@@ -130,6 +130,10 @@ export const createMenuItem = async (restaurantId, input) => {
   }
 };
 
+// Tells staff and guests that one menu item changed.
+export const publishMenuItem = (restaurantId, item, categories) =>
+  publishMenu(restaurantId, serializeMenuItem(item, categories));
+
 const publishMenu = (restaurantId, data) => {
   publish({
     restaurantId,
