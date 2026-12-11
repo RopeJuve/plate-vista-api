@@ -15,7 +15,8 @@ import MenuItem from "../../src/modules/menu/menuItem.model.js";
 import ImportDraft from "../../src/modules/menuImports/importDraft.model.js";
 import { setMenuReaderClient } from "../../src/modules/menuImports/menuReader.js";
 import { menuReading, readImportDraft } from "../../src/modules/menuImports/menuImport.service.js";
-import { setSourceDestroyer } from "../../src/modules/menuImports/menuImport.service.js";
+import { setCloudinaryFetch } from "../../src/modules/menuImports/menuImport.service.js";
+import { createMenuImportSweep } from "../../src/jobs/menuImportSweep.js";
 import { createFakeClaude } from "../support/fakeClaude.js";
 
 const CLOUDINARY = {
@@ -29,7 +30,22 @@ let app;
 let request;
 let passwordHash;
 let claude;
+// The public ids Cloudinary was asked to destroy; while `cloudinaryDown`,
+// every destroy fails.
 let destroyed;
+let cloudinaryDown;
+const fakeCloudinaryFetch = async (url, init) => {
+  assert.match(url, /^https:\/\/api\.cloudinary\.com\/v1_1\/demo\/image\/destroy$/);
+  if (cloudinaryDown) return { ok: false, status: 503 };
+  destroyed.push(init.body.get("public_id"));
+  return { ok: true, status: 200 };
+};
+// A photo's public id: its path in the cloud, without version and extension.
+const publicId = (source) => source.url.replace(/^.*\/v1712\//, "").replace(/\.[a-z]+$/, "");
+const MINUTE = 60 * 1000;
+const DAY = 24 * 60 * MINUTE;
+// The sweep as it would run at `at`.
+const sweepAt = (at) => createMenuImportSweep({ now: () => at }).runOnce();
 const readInProcess = menuReading.requestReading;
 
 const staffOf = (restaurant, position) =>
@@ -112,14 +128,13 @@ test.beforeEach(() => {
   setMenuReaderClient(claude);
   menuReading.requestReading = readInProcess;
   destroyed = [];
-  setSourceDestroyer(async (url) => {
-    destroyed.push(url);
-  });
+  cloudinaryDown = false;
+  setCloudinaryFetch(fakeCloudinaryFetch);
 });
 
 test.after(async () => {
   setMenuReaderClient(null);
-  setSourceDestroyer(null);
+  setCloudinaryFetch(null);
   await disconnectDatabase();
   await replset?.stop();
 });
@@ -260,7 +275,7 @@ test("discarding removes the open draft and its sources", async () => {
   const res = await asAdmin("delete", "/current");
   assert.equal(res.status, 204);
   assert.equal((await asOwner("get", "/current")).status, 404);
-  assert.deepEqual(destroyed, [source.url]);
+  assert.deepEqual(destroyed, [publicId(source)]);
   assert.equal((await asOwner("post").send({ sources: [photo(restaurant, "again")] })).status, 202);
 });
 
@@ -382,7 +397,7 @@ test("confirming a ready draft adds its items to their categories, in stock, not
   assert.deepEqual(await publicMenu(place1), ["Cola 0,3 l", "Schnitzel"]);
 
   assert.equal((await asOwner("get", "/current")).status, 404);
-  assert.ok(destroyed.includes(draft.sources[0].url), "the Menu Sources are deleted once confirmed");
+  assert.ok(destroyed.includes(publicId(draft.sources[0])), "the Menu Sources are deleted once confirmed");
   assert.equal((await asOwner("post", "/current/confirm")).status, 409, "a confirmed draft is not confirmed again");
   assert.equal((await asOwner("post").send({ sources: [photo(restaurant, "next")] })).status, 202);
   assert.equal(await ImportDraft.countDocuments({ restaurantId: restaurant._id }), 1);
@@ -666,4 +681,115 @@ test("a price added by the owner lets an admin confirm the item", async () => {
   assert.deepEqual((await asAdmin("post", "/current/confirm")).body, { added: 1, updated: 0, restored: 0, skipped: 0 });
   const [item] = await MenuItem.find({ restaurantId: restaurant._id }).lean();
   assert.equal(item.priceCents, 600);
+});
+
+test("a source deletion that fails does not fail the confirm; the sweep deletes it later", async () => {
+  const place1 = await place();
+  const { drinks, asOwner } = place1;
+  const draft = await readyDraft(place1, [
+    { title: "Cola", description: null, priceCents: 350, categoryId: String(drinks._id) },
+  ]);
+  cloudinaryDown = true;
+  const res = await asOwner("post", "/current/confirm");
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.deepEqual(res.body, { added: 1, updated: 0, restored: 0, skipped: 0 });
+  assert.deepEqual(await guestMenu(place1), ["Cola"]);
+
+  await sweepAt(new Date());
+  assert.deepEqual(destroyed, [], "still failing");
+  cloudinaryDown = false;
+  await sweepAt(new Date());
+  assert.deepEqual(destroyed, [publicId(draft.sources[0])]);
+  await sweepAt(new Date());
+  assert.deepEqual(destroyed, [publicId(draft.sources[0])], "a deleted source is not deleted again");
+  assert.deepEqual(await guestMenu(place1), ["Cola"], "the confirm stays");
+});
+
+test("a source deletion that fails on discard is retried by the sweep", async () => {
+  const { restaurant, asOwner } = await place();
+  const sources = [photo(restaurant, "a"), photo(restaurant, "b")];
+  assert.equal((await asOwner("post").send({ sources })).status, 202);
+  await settled(asOwner);
+  cloudinaryDown = true;
+  assert.equal((await asOwner("delete", "/current")).status, 204);
+  assert.equal((await asOwner("get", "/current")).status, 404);
+  cloudinaryDown = false;
+  await sweepAt(new Date());
+  assert.deepEqual(destroyed.sort(), sources.map(publicId).sort());
+});
+
+test("the sweep expires a draft not confirmed within 7 days and deletes its sources", async () => {
+  const { restaurant, asOwner } = await place();
+  const source = photo(restaurant);
+  assert.equal((await asOwner("post").send({ sources: [source] })).status, 202);
+  await settled(asOwner);
+
+  // Drafts other tests left open expire too; only this restaurant's count here.
+  const ours = () => destroyed.filter((id) => id.includes(String(restaurant._id)));
+  await sweepAt(new Date(Date.now() + 6 * DAY));
+  assert.equal((await asOwner("get", "/current")).status, 200, "still open after 6 days");
+  assert.deepEqual(ours(), []);
+
+  await sweepAt(new Date(Date.now() + 7 * DAY + MINUTE));
+  assert.deepEqual(ours(), [publicId(source)]);
+  assert.equal(await ImportDraft.countDocuments({ restaurantId: restaurant._id }), 0);
+  assert.equal((await asOwner("post").send({ sources: [photo(restaurant, "new")] })).status, 202);
+});
+
+test("the sweep keeps a confirmed draft and the sources of other open drafts", async () => {
+  const place1 = await place();
+  const { restaurant, drinks, asOwner } = place1;
+  await readyDraft(place1, [{ title: "Cola", description: null, priceCents: 350, categoryId: String(drinks._id) }]);
+  assert.equal((await asOwner("post", "/current/confirm")).status, 200);
+  const other = await place();
+  assert.equal((await other.asOwner("post").send({ sources: [photo(other.restaurant)] })).status, 202);
+  await settled(other.asOwner);
+  destroyed = [];
+
+  await sweepAt(new Date(Date.now() + 8 * DAY));
+  assert.equal(await ImportDraft.countDocuments({ restaurantId: restaurant._id, status: "confirmed" }), 1);
+  assert.deepEqual(destroyed.filter((id) => id.includes(String(restaurant._id))), []);
+});
+
+test("a draft left reading past the timeout is read again by the sweep", async () => {
+  const { restaurant, asOwner } = await place();
+  menuReading.requestReading = () => {}; // the ping to read it got lost
+  assert.equal((await asOwner("post").send({ sources: [photo(restaurant)] })).status, 202);
+  claude.replyWith({ items: [{ title: "Pizza", description: null, priceCents: 900, categoryId: null }] });
+
+  await sweepAt(new Date(Date.now() + MINUTE));
+  assert.equal(claude.calls.length, 0, "not before the timeout");
+  assert.equal((await asOwner("get", "/current")).body.status, "reading");
+
+  await sweepAt(new Date(Date.now() + 11 * MINUTE));
+  assert.equal(claude.calls.length, 1);
+  const ready = await asOwner("get", "/current");
+  assert.equal(ready.body.status, "ready");
+  assert.equal(ready.body.items[0].title, "Pizza");
+});
+
+// Without the limit the last sweep would hang on a fourth read: the timeout fails it.
+test("a draft whose reading keeps getting stuck becomes failed after 3 attempts", { timeout: 10_000 }, async () => {
+  const { restaurant, asOwner } = await place();
+  claude.hold(); // every reader hangs, as if its server died mid-read
+  assert.equal((await asOwner("post").send({ sources: [photo(restaurant)] })).status, 202);
+  const reads = async (count) => {
+    while (claude.calls.length < count) await new Promise((resolve) => setTimeout(resolve, 5));
+  };
+  await reads(1);
+
+  const start = Date.now();
+  const hanging = [sweepAt(new Date(start + 11 * MINUTE))];
+  await reads(2);
+  hanging.push(sweepAt(new Date(start + 22 * MINUTE)));
+  await reads(3);
+  await sweepAt(new Date(start + 33 * MINUTE));
+  assert.equal(claude.calls.length, 3, "not read a fourth time");
+  assert.equal((await asOwner("get", "/current")).body.status, "failed");
+
+  claude.release();
+  await Promise.all(hanging);
+  const failed = await asOwner("get", "/current");
+  assert.equal(failed.body.status, "failed", "a late reader does not overwrite it");
+  assert.equal((await asOwner("post").send({ sources: [photo(restaurant, "again")] })).status, 202);
 });
