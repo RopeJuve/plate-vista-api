@@ -39,6 +39,8 @@ export const ErrorCodes = {
   LATE_PAYMENT: "LATE_PAYMENT",
   // The restaurant already has an open Import Draft (GLOSSARY.md); discard it to start another Menu Import.
   IMPORT_DRAFT_OPEN: "IMPORT_DRAFT_OPEN",
+  // An item of the Import Draft that is not left out has no price (GLOSSARY.md); it cannot be confirmed.
+  IMPORT_DRAFT_PRICE_MISSING: "IMPORT_DRAFT_PRICE_MISSING",
   INTERNAL: "INTERNAL",
 };
 
@@ -80,6 +82,7 @@ export const STATUS_BY_CODE = {
   NOT_FROZEN_FOR_IT: 409,
   LATE_PAYMENT: 409,
   IMPORT_DRAFT_OPEN: 409,
+  IMPORT_DRAFT_PRICE_MISSING: 409,
   INTERNAL: 500,
 };
 

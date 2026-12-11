@@ -26,8 +26,9 @@ const itemSchema = new Schema(
     priceCents: { type: Number, default: null },
     // The suggested existing category, or null when none fits.
     categoryId: { type: Schema.Types.ObjectId, ref: "Category", default: null },
-  },
-  { _id: false }
+    // False when the reviewer left the item out: confirming skips it.
+    included: { type: Boolean, default: true },
+  }
 );
 
 // The menu items a Menu Import found, waiting for review (GLOSSARY.md). A
