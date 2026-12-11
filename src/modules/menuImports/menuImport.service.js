@@ -8,7 +8,7 @@ import ImportDraft, { DRAFT_LIFETIME_MS, SOURCE_KINDS } from "./importDraft.mode
 import Category from "../categories/category.model.js";
 import MenuItem from "../menu/menuItem.model.js";
 import { publishMenuItem } from "../menu/menu.service.js";
-import { categoriesById } from "../categories/category.service.js";
+import { categoriesById, findCategory } from "../categories/category.service.js";
 import { assertMenuReaderConfigured, readMenu } from "./menuReader.js";
 import { AppError, isDuplicateKey } from "../../shared/errors.js";
 import { parseOrThrow } from "../../shared/validate.js";
@@ -61,11 +61,13 @@ export const serializeDraft = (draft) => ({
   id: String(draft._id),
   status: draft.status,
   sources: draft.sources.map(({ url, kind, bytes, name }) => ({ url, kind, bytes, name })),
-  items: draft.items.map(({ title, description, priceCents, categoryId }) => ({
+  items: draft.items.map(({ _id, title, description, priceCents, categoryId, included }) => ({
+    id: String(_id),
     title,
     description: description ?? null,
     priceCents: priceCents ?? null,
     categoryId: categoryId ? String(categoryId) : null,
+    included: included !== false,
   })),
   createdAt: draft.createdAt,
   expiresAt: draft.expiresAt,
@@ -149,12 +151,78 @@ const notReady = (draft) =>
     to: "confirmed",
   });
 
-// Every item needs a price and a category of this restaurant before it can
-// reach the menu (GLOSSARY.md, Import Draft).
+const notEditable = (draft) =>
+  new AppError("INVALID_TRANSITION", "Only a ready menu import can be edited", undefined, {
+    from: draft.status,
+  });
+
+const missingItem = () => new AppError("NOT_FOUND", "This item is not in the menu import");
+
+const objectId = z.string().refine((value) => mongoose.Types.ObjectId.isValid(value), "Choose a category");
+
+const editItemSchema = z
+  .object({
+    title: z.string().trim().min(1, "Add a title").max(200, "Title is too long"),
+    description: z
+      .string()
+      .trim()
+      .max(500, "Description is too long")
+      .nullable()
+      .transform((value) => value || null),
+    priceCents: z
+      .number({ error: "Price must be a whole number of cents" })
+      .int("Price must be a whole number of cents")
+      .positive("Price must be more than 0"),
+    categoryId: objectId,
+    included: z.boolean({ error: "Included must be true or false" }),
+  })
+  .partial()
+  .strict();
+
+// Corrects one item of the open, `ready` draft: its title, description,
+// price, category (an existing one of this restaurant) or whether it is left
+// out. Returns the whole draft, as the owner and admins now see it.
+export const editDraftItem = async (restaurantId, itemId, input) => {
+  const changes = parseOrThrow(editItemSchema, input || {});
+  if (changes.categoryId) {
+    if (!(await findCategory(restaurantId, changes.categoryId))) {
+      throw new AppError("VALIDATION", "Choose a category of this restaurant", 400, {
+        fields: { categoryId: "Choose a category of this restaurant" },
+      });
+    }
+  }
+  const draft = await ImportDraft.findOne(openFilter(restaurantId)).lean();
+  if (!draft) throw notFound();
+  if (draft.status !== "ready") throw notEditable(draft);
+  if (!mongoose.Types.ObjectId.isValid(String(itemId))) throw missingItem();
+
+  const set = Object.fromEntries(Object.entries(changes).map(([field, value]) => [`items.$.${field}`, value]));
+  const saved = await ImportDraft.findOneAndUpdate(
+    { _id: draft._id, ...openFilter(restaurantId), status: "ready", "items._id": itemId },
+    { $set: set },
+    { new: true }
+  ).lean();
+  if (saved) return serializeDraft(saved);
+  const now = await ImportDraft.findOne(openFilter(restaurantId)).lean();
+  if (!now) throw notFound();
+  if (now.status !== "ready") throw notEditable(now);
+  throw missingItem();
+};
+
+const chosen = (draft) => draft.items.filter((item) => item.included !== false);
+
+// Every item not left out needs a price and a category of this restaurant
+// before it can reach the menu (GLOSSARY.md, Import Draft).
 const assertConfirmable = (draft, categories) => {
+  const unpriced = chosen(draft).filter((item) => item.priceCents == null);
+  if (unpriced.length > 0) {
+    throw new AppError("IMPORT_DRAFT_PRICE_MISSING", "Add a price to every item, or leave it out", undefined, {
+      itemIds: unpriced.map((item) => String(item._id)),
+    });
+  }
   const fields = {};
   draft.items.forEach((item, index) => {
-    if (item.priceCents == null) fields[`items.${index}.priceCents`] = "Add a price";
+    if (item.included === false) return;
     if (!item.categoryId || !categories.has(String(item.categoryId))) {
       fields[`items.${index}.categoryId`] = "Choose a category";
     }
@@ -189,7 +257,7 @@ export const confirmCurrentDraft = async (restaurantId) => {
   await runTransaction(async (session) => {
     counts = { added: 0, updated: 0, restored: 0, skipped: 0 };
     changed = [];
-    for (const item of draft.items) {
+    for (const item of chosen(draft)) {
       const fields = {
         description: item.description ?? "",
         priceCents: item.priceCents,

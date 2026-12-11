@@ -76,6 +76,14 @@ const photo = (restaurant, name = "p1", ext = "jpg") => ({
   name: `${name}.${ext}`,
 });
 
+// A draft's items as Claude's reply gives them: each has an id and starts included.
+const asRead = (items) =>
+  items.map(({ id, included, ...item }) => {
+    assert.match(id, /^[a-f0-9]{24}$/);
+    assert.equal(included, true);
+    return item;
+  });
+
 // Waits until the background step has read the draft.
 const settled = async (as) => {
   for (let attempt = 0; attempt < 100; attempt += 1) {
@@ -167,7 +175,7 @@ test("an import starts as reading and becomes ready with the items Claude read",
   const ready = await settled(asAdmin);
   assert.equal(ready.status, 200);
   assert.equal(ready.body.status, "ready");
-  assert.deepEqual(ready.body.items, [
+  assert.deepEqual(asRead(ready.body.items), [
     { title: "Cola 0,3 l", description: null, priceCents: 350, categoryId: String(drinks._id) },
     { title: "Schnitzel", description: "mit Pommes", priceCents: 1450, categoryId: String(mains._id) },
     { title: "Tagessuppe", description: null, priceCents: null, categoryId: null },
@@ -273,7 +281,7 @@ test("categories from other restaurants are not kept and invalid entries are cle
   assert.equal((await asOwner("post").send({ sources: [photo(restaurant)] })).status, 202);
   const ready = await settled(asOwner);
   assert.equal(ready.body.status, "ready");
-  assert.deepEqual(ready.body.items, [
+  assert.deepEqual(asRead(ready.body.items), [
     { title: "Wasser", description: null, priceCents: 250, categoryId: null },
     { title: "Bier", description: "Pils", priceCents: null, categoryId: String(drinks._id) },
     { title: "Wein", description: null, priceCents: null, categoryId: null },
@@ -454,15 +462,20 @@ test("only a ready draft can be confirmed", async () => {
 test("a draft with an item without price or category is not confirmed", async () => {
   const place1 = await place();
   const { restaurant, drinks, asOwner } = place1;
-  await readyDraft(place1, [
+  const draft = await readyDraft(place1, [
     { title: "Cola", description: null, priceCents: 350, categoryId: String(drinks._id) },
     { title: "Tagessuppe", description: null, priceCents: null, categoryId: String(drinks._id) },
     { title: "Wein", description: null, priceCents: 500, categoryId: null },
   ]);
+  const unpriced = await asOwner("post", "/current/confirm");
+  assert.equal(unpriced.status, 409);
+  assert.equal(unpriced.body.code, "IMPORT_DRAFT_PRICE_MISSING");
+  assert.deepEqual(unpriced.body.details.itemIds, [draft.items[1].id]);
+
+  assert.equal((await asOwner("patch", `/current/items/${draft.items[1].id}`).send({ priceCents: 400 })).status, 200);
   const res = await asOwner("post", "/current/confirm");
   assert.equal(res.status, 400);
   assert.equal(res.body.code, "VALIDATION");
-  assert.ok(res.body.details.fields["items.1.priceCents"]);
   assert.ok(res.body.details.fields["items.2.categoryId"]);
   assert.equal(await MenuItem.countDocuments({ restaurantId: restaurant._id }), 0);
   assert.equal((await asOwner("get", "/current")).body.status, "ready");
@@ -504,4 +517,153 @@ test("a confirm that fails part-way leaves the menu unchanged and the draft read
   assert.deepEqual(destroyed, []);
 
   assert.deepEqual((await asOwner("post", "/current/confirm")).body, { added: 1, updated: 0, restored: 1, skipped: 0 });
+});
+
+// The draft's item ids, by title.
+const itemIds = (draft) => Object.fromEntries(draft.items.map((item) => [item.title, item.id]));
+
+test("owner and admin edit a draft item; the edit is saved and shared", async () => {
+  const place1 = await place();
+  const { drinks, mains, asOwner, asAdmin } = place1;
+  const draft = await readyDraft(place1, [
+    { title: "Cola", description: null, priceCents: null, categoryId: String(drinks._id) },
+    { title: "Suppe", description: null, priceCents: 500, categoryId: null },
+  ]);
+  for (const item of draft.items) {
+    assert.match(item.id, /^[a-f0-9]{24}$/);
+    assert.equal(item.included, true, "every item starts included");
+  }
+  const { Cola, Suppe } = itemIds(draft);
+
+  const edited = await asOwner("patch", `/current/items/${Cola}`).send({
+    title: "  Cola 0,3 l ",
+    description: "eiskalt",
+    priceCents: 350,
+  });
+  assert.equal(edited.status, 200, JSON.stringify(edited.body));
+  assert.deepEqual(edited.body.items[0], {
+    id: Cola,
+    title: "Cola 0,3 l",
+    description: "eiskalt",
+    priceCents: 350,
+    categoryId: String(drinks._id),
+    included: true,
+  });
+
+  const moved = await asAdmin("patch", `/current/items/${Suppe}`).send({ categoryId: String(mains._id), included: false });
+  assert.equal(moved.status, 200, JSON.stringify(moved.body));
+
+  const seen = await asAdmin("get", "/current");
+  assert.deepEqual(seen.body.items, [
+    { id: Cola, title: "Cola 0,3 l", description: "eiskalt", priceCents: 350, categoryId: String(drinks._id), included: true },
+    { id: Suppe, title: "Suppe", description: null, priceCents: 500, categoryId: String(mains._id), included: false },
+  ]);
+
+  const cleared = await asOwner("patch", `/current/items/${Cola}`).send({ description: null, included: true });
+  assert.equal(cleared.status, 200);
+  assert.equal(cleared.body.items[0].description, null);
+});
+
+test("staff and guests cannot edit draft items", async () => {
+  const place1 = await place();
+  const { asBar, asKitchen, asGuest } = place1;
+  const draft = await readyDraft(place1, [{ title: "Cola", description: null, priceCents: null, categoryId: null }]);
+  for (const as of [asBar, asKitchen, asGuest]) {
+    assert.equal((await as("patch", `/current/items/${draft.items[0].id}`).send({ priceCents: 100 })).status, 403);
+  }
+  assert.equal((await place1.asOwner("get", "/current")).body.items[0].priceCents, null);
+});
+
+test("an edit is refused for another restaurant's category, a bad value or an unknown item", async () => {
+  const place1 = await place();
+  const { drinks, asOwner } = place1;
+  const elsewhere = await place();
+  const draft = await readyDraft(place1, [{ title: "Cola", description: null, priceCents: 300, categoryId: String(drinks._id) }]);
+  const path = `/current/items/${draft.items[0].id}`;
+
+  const foreign = await asOwner("patch", path).send({ categoryId: String(elsewhere.drinks._id) });
+  assert.equal(foreign.status, 400);
+  assert.equal(foreign.body.code, "VALIDATION");
+  assert.ok(foreign.body.details.fields.categoryId);
+
+  for (const body of [
+    { title: "  " },
+    { priceCents: -1 },
+    { priceCents: 3.5 },
+    { priceCents: "300" },
+    { categoryId: "not-an-id" },
+    { included: "yes" },
+  ]) {
+    const res = await asOwner("patch", path).send(body);
+    assert.equal(res.status, 400, JSON.stringify(body));
+    assert.equal(res.body.code, "VALIDATION");
+  }
+  assert.equal((await asOwner("patch", "/current/items/507f1f77bcf86cd799439011").send({ priceCents: 1 })).status, 404);
+  assert.equal((await asOwner("patch", "/current/items/nope").send({ priceCents: 1 })).status, 404);
+  assert.deepEqual((await asOwner("get", "/current")).body.items, draft.items);
+});
+
+test("only a ready draft's items can be edited", async () => {
+  const place1 = await place();
+  const { restaurant, asOwner } = place1;
+  assert.equal((await asOwner("patch", "/current/items/507f1f77bcf86cd799439011").send({ priceCents: 1 })).status, 404);
+
+  claude.hold();
+  claude.replyWith({ items: [{ title: "Cola", description: null, priceCents: null, categoryId: null }] });
+  assert.equal((await asOwner("post").send({ sources: [photo(restaurant)] })).status, 202);
+  const reading = await asOwner("patch", "/current/items/507f1f77bcf86cd799439011").send({ priceCents: 1 });
+  assert.equal(reading.status, 409);
+  assert.equal(reading.body.code, "INVALID_TRANSITION");
+  claude.release();
+  await settled(asOwner);
+  assert.equal((await asOwner("delete", "/current")).status, 204);
+
+  claude.failNext();
+  assert.equal((await asOwner("post").send({ sources: [photo(restaurant)] })).status, 202);
+  assert.equal((await settled(asOwner)).body.status, "failed");
+  assert.equal((await asOwner("patch", "/current/items/507f1f77bcf86cd799439011").send({ priceCents: 1 })).status, 409);
+  assert.equal((await asOwner("delete", "/current")).status, 204);
+
+  const draft = await readyDraft(place1, [{ title: "Cola", description: null, priceCents: 300, categoryId: String(place1.drinks._id) }]);
+  assert.equal((await asOwner("post", "/current/confirm")).status, 200);
+  const confirmed = await asOwner("patch", `/current/items/${draft.items[0].id}`).send({ priceCents: 1 });
+  assert.equal(confirmed.status, 404, "a confirmed draft is no longer open");
+});
+
+test("an included item without price blocks confirming; leaving it out lets confirm succeed without it", async () => {
+  const place1 = await place();
+  const { restaurant, drinks, asOwner, asAdmin } = place1;
+  const draft = await readyDraft(place1, [
+    { title: "Cola", description: null, priceCents: 350, categoryId: String(drinks._id) },
+    { title: "Tagessuppe", description: null, priceCents: null, categoryId: String(drinks._id) },
+    { title: "Wein", description: null, priceCents: 500, categoryId: String(drinks._id) },
+  ]);
+  const { Tagessuppe, Wein } = itemIds(draft);
+
+  const blocked = await asAdmin("post", "/current/confirm");
+  assert.equal(blocked.status, 409);
+  assert.equal(blocked.body.code, "IMPORT_DRAFT_PRICE_MISSING");
+  assert.deepEqual(blocked.body.details.itemIds, [Tagessuppe]);
+  assert.equal(await MenuItem.countDocuments({ restaurantId: restaurant._id }), 0);
+  assert.equal((await asOwner("get", "/current")).body.status, "ready");
+
+  assert.equal((await asOwner("patch", `/current/items/${Tagessuppe}`).send({ included: false })).status, 200);
+  assert.equal((await asOwner("patch", `/current/items/${Wein}`).send({ included: false })).status, 200);
+  const res = await asAdmin("post", "/current/confirm");
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.deepEqual(res.body, { added: 1, updated: 0, restored: 0, skipped: 0 });
+  assert.deepEqual(await guestMenu(place1), ["Cola"]);
+});
+
+test("a price added by the owner lets an admin confirm the item", async () => {
+  const place1 = await place();
+  const { restaurant, drinks, asOwner, asAdmin } = place1;
+  const draft = await readyDraft(place1, [
+    { title: "Tagessuppe", description: null, priceCents: null, categoryId: String(drinks._id) },
+  ]);
+  assert.equal((await asOwner("patch", `/current/items/${draft.items[0].id}`).send({ priceCents: 600 })).status, 200);
+  assert.equal((await asAdmin("get", "/current")).body.items[0].priceCents, 600);
+  assert.deepEqual((await asAdmin("post", "/current/confirm")).body, { added: 1, updated: 0, restored: 0, skipped: 0 });
+  const [item] = await MenuItem.find({ restaurantId: restaurant._id }).lean();
+  assert.equal(item.priceCents, 600);
 });
