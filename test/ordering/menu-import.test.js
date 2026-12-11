@@ -5,12 +5,13 @@ process.env.DEPLOY_TARGET = "local";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { MongoMemoryServer } from "mongodb-memory-server";
+import { MongoMemoryReplSet } from "mongodb-memory-server";
 import { connectToDatabase, disconnectDatabase } from "../../src/db/db.js";
 import { generateTableToken, generateToken, hashPassword } from "../../src/shared/auth.js";
 import Restaurant from "../../src/modules/restaurants/restaurant.model.js";
 import Employee from "../../src/modules/staff/employee.model.js";
 import Category from "../../src/modules/categories/category.model.js";
+import MenuItem from "../../src/modules/menu/menuItem.model.js";
 import ImportDraft from "../../src/modules/menuImports/importDraft.model.js";
 import { setMenuReaderClient } from "../../src/modules/menuImports/menuReader.js";
 import { menuReading, readImportDraft } from "../../src/modules/menuImports/menuImport.service.js";
@@ -23,7 +24,7 @@ const CLOUDINARY = {
   CLOUDINARY_API_SECRET: "secret",
 };
 
-let mongod;
+let replset;
 let app;
 let request;
 let passwordHash;
@@ -57,6 +58,7 @@ const place = async () => {
   });
   return {
     restaurant,
+    guest,
     drinks,
     mains,
     asOwner: as(generateToken(await staffOf(restaurant, "owner"))),
@@ -85,14 +87,16 @@ const settled = async (as) => {
 };
 
 test.before(async () => {
-  mongod = await MongoMemoryServer.create();
-  process.env.MONGO_DB_URL = mongod.getUri();
+  // Confirming a draft runs in a transaction, which needs a replica set.
+  replset = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
+  process.env.MONGO_DB_URL = replset.getUri();
   await connectToDatabase();
   await ImportDraft.syncIndexes();
+  await MenuItem.syncIndexes();
   ({ default: request } = await import("supertest"));
   ({ default: app } = await import("../../src/app.js"));
   passwordHash = await hashPassword("supersecret1");
-}, { timeout: 120000 });
+}, { timeout: 180000 });
 
 test.beforeEach(() => {
   Object.assign(process.env, CLOUDINARY);
@@ -109,7 +113,7 @@ test.after(async () => {
   setMenuReaderClient(null);
   setSourceDestroyer(null);
   await disconnectDatabase();
-  await mongod?.stop();
+  await replset?.stop();
 });
 
 test("owner and admin get an upload signature for the restaurant's imports folder, photos only", async () => {
@@ -131,6 +135,7 @@ test("bar, kitchen and guests cannot use menu imports", async () => {
     assert.equal((await as("post").send({ sources: [photo(restaurant)] })).status, 403);
     assert.equal((await as("get", "/current")).status, 403);
     assert.equal((await as("delete", "/current")).status, 403);
+    assert.equal((await as("post", "/current/confirm")).status, 403);
   }
   assert.equal(await ImportDraft.countDocuments({ restaurantId: restaurant._id }), 0);
 });
@@ -317,4 +322,186 @@ test("an expired draft is not open: GET finds nothing and a new import can start
   assert.equal((await asOwner("get", "/current")).status, 404);
   assert.equal((await asOwner("post").send({ sources: [photo(restaurant, "new")] })).status, 202);
   assert.equal(await ImportDraft.countDocuments({ restaurantId: restaurant._id }), 1);
+});
+
+// Starts an import and waits until Claude's items are in a `ready` draft.
+const readyDraft = async ({ restaurant, asOwner }, items) => {
+  claude.replyWith({ items });
+  const started = await asOwner("post").send({ sources: [photo(restaurant, randomUUID().slice(0, 8))] });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const ready = await settled(asOwner);
+  assert.equal(ready.body.status, "ready");
+  return ready.body;
+};
+
+const guestMenu = async ({ guest }) =>
+  (await request(app).get("/api/v1/menu-items").set("Authorization", `Bearer ${guest}`)).body.map((item) => item.title);
+const publicMenu = async ({ restaurant }) =>
+  (await request(app).get(`/api/v1/r/${restaurant.slug}/menu-items`)).body.map((item) => item.title);
+
+test("confirming a ready draft adds its items to their categories, in stock, not popular, without image", async () => {
+  const place1 = await place();
+  const { restaurant, drinks, mains, asOwner, asAdmin } = place1;
+  const draft = await readyDraft(place1, [
+    { title: "Cola 0,3 l", description: null, priceCents: 350, categoryId: String(drinks._id) },
+    { title: "Schnitzel", description: "mit Pommes", priceCents: 1450, categoryId: String(mains._id) },
+  ]);
+  assert.deepEqual(await guestMenu(place1), []);
+  assert.deepEqual(await publicMenu(place1), []);
+
+  const res = await asAdmin("post", "/current/confirm");
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.deepEqual(res.body, { added: 2, updated: 0, restored: 0, skipped: 0 });
+
+  const items = await MenuItem.find({ restaurantId: restaurant._id }).sort({ title: 1 }).lean();
+  assert.deepEqual(
+    items.map(({ title, description, priceCents, categoryId, inStock, popular, image, archived }) => ({
+      title,
+      description,
+      priceCents,
+      categoryId: String(categoryId),
+      inStock,
+      popular,
+      image,
+      archived,
+    })),
+    [
+      { title: "Cola 0,3 l", description: "", priceCents: 350, categoryId: String(drinks._id), inStock: true, popular: false, image: null, archived: false },
+      { title: "Schnitzel", description: "mit Pommes", priceCents: 1450, categoryId: String(mains._id), inStock: true, popular: false, image: null, archived: false },
+    ]
+  );
+  assert.deepEqual(await guestMenu(place1), ["Cola 0,3 l", "Schnitzel"]);
+  assert.deepEqual(await publicMenu(place1), ["Cola 0,3 l", "Schnitzel"]);
+
+  assert.equal((await asOwner("get", "/current")).status, 404);
+  assert.ok(destroyed.includes(draft.sources[0].url), "the Menu Sources are deleted once confirmed");
+  assert.equal((await asOwner("post", "/current/confirm")).status, 409, "a confirmed draft is not confirmed again");
+  assert.equal((await asOwner("post").send({ sources: [photo(restaurant, "next")] })).status, 202);
+  assert.equal(await ImportDraft.countDocuments({ restaurantId: restaurant._id }), 1);
+});
+
+test("items whose title is on the menu are skipped and archived ones are restored", async () => {
+  const place1 = await place();
+  const { restaurant, drinks, mains, asOwner } = place1;
+  await MenuItem.create([
+    { restaurantId: restaurant._id, title: "Cola 0,3 l", priceCents: 300, categoryId: drinks._id, popular: true },
+    {
+      restaurantId: restaurant._id,
+      title: "Schnitzel",
+      description: "alt",
+      priceCents: 1200,
+      categoryId: drinks._id,
+      image: "https://res.cloudinary.com/demo/image/upload/old.jpg",
+      popular: true,
+      inStock: false,
+      archived: true,
+    },
+  ]);
+  await readyDraft(place1, [
+    { title: "Cola 0,3 l", description: null, priceCents: 350, categoryId: String(drinks._id) },
+    { title: "Schnitzel", description: "mit Pommes", priceCents: 1450, categoryId: String(mains._id) },
+    { title: "Wasser", description: null, priceCents: 250, categoryId: String(drinks._id) },
+    { title: "Wasser", description: null, priceCents: 260, categoryId: String(drinks._id) },
+  ]);
+
+  const res = await asOwner("post", "/current/confirm");
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.deepEqual(res.body, { added: 1, updated: 0, restored: 1, skipped: 2 });
+
+  const cola = await MenuItem.findOne({ restaurantId: restaurant._id, title: "Cola 0,3 l" }).lean();
+  assert.equal(cola.priceCents, 300, "a skipped item is left as it was");
+  assert.equal(cola.popular, true);
+  const schnitzel = await MenuItem.findOne({ restaurantId: restaurant._id, title: "Schnitzel" }).lean();
+  assert.deepEqual(
+    {
+      description: schnitzel.description,
+      priceCents: schnitzel.priceCents,
+      categoryId: String(schnitzel.categoryId),
+      inStock: schnitzel.inStock,
+      popular: schnitzel.popular,
+      image: schnitzel.image,
+      archived: schnitzel.archived,
+    },
+    { description: "mit Pommes", priceCents: 1450, categoryId: String(mains._id), inStock: true, popular: false, image: null, archived: false }
+  );
+  const wasser = await MenuItem.find({ restaurantId: restaurant._id, title: "Wasser" }).lean();
+  assert.deepEqual(wasser.map((item) => item.priceCents), [250]);
+});
+
+test("only a ready draft can be confirmed", async () => {
+  const place1 = await place();
+  const { restaurant, asOwner } = place1;
+  assert.equal((await asOwner("post", "/current/confirm")).status, 409, "no draft is open");
+
+  claude.hold();
+  assert.equal((await asOwner("post").send({ sources: [photo(restaurant)] })).status, 202);
+  const reading = await asOwner("post", "/current/confirm");
+  assert.equal(reading.status, 409);
+  assert.equal(reading.body.code, "INVALID_TRANSITION");
+  claude.release();
+  await settled(asOwner);
+
+  assert.equal((await asOwner("delete", "/current")).status, 204);
+  assert.equal((await asOwner("post", "/current/confirm")).status, 409, "a discarded draft");
+
+  claude.failNext();
+  assert.equal((await asOwner("post").send({ sources: [photo(restaurant)] })).status, 202);
+  assert.equal((await settled(asOwner)).body.status, "failed");
+  assert.equal((await asOwner("post", "/current/confirm")).status, 409, "a failed draft");
+  assert.equal(await MenuItem.countDocuments({ restaurantId: restaurant._id }), 0);
+});
+
+test("a draft with an item without price or category is not confirmed", async () => {
+  const place1 = await place();
+  const { restaurant, drinks, asOwner } = place1;
+  await readyDraft(place1, [
+    { title: "Cola", description: null, priceCents: 350, categoryId: String(drinks._id) },
+    { title: "Tagessuppe", description: null, priceCents: null, categoryId: String(drinks._id) },
+    { title: "Wein", description: null, priceCents: 500, categoryId: null },
+  ]);
+  const res = await asOwner("post", "/current/confirm");
+  assert.equal(res.status, 400);
+  assert.equal(res.body.code, "VALIDATION");
+  assert.ok(res.body.details.fields["items.1.priceCents"]);
+  assert.ok(res.body.details.fields["items.2.categoryId"]);
+  assert.equal(await MenuItem.countDocuments({ restaurantId: restaurant._id }), 0);
+  assert.equal((await asOwner("get", "/current")).body.status, "ready");
+});
+
+test("a confirm that fails part-way leaves the menu unchanged and the draft ready", async () => {
+  const place1 = await place();
+  const { restaurant, drinks, asOwner } = place1;
+  await MenuItem.create({
+    restaurantId: restaurant._id,
+    title: "Bier",
+    priceCents: 400,
+    categoryId: drinks._id,
+    archived: true,
+    inStock: false,
+  });
+  await readyDraft(place1, [
+    { title: "Cola", description: null, priceCents: 350, categoryId: String(drinks._id) },
+    { title: "Bier", description: null, priceCents: 450, categoryId: String(drinks._id) },
+  ]);
+
+  const markConfirmed = ImportDraft.findOneAndUpdate;
+  ImportDraft.findOneAndUpdate = async () => {
+    throw new Error("the database went away");
+  };
+  let res;
+  try {
+    res = await asOwner("post", "/current/confirm");
+  } finally {
+    ImportDraft.findOneAndUpdate = markConfirmed;
+  }
+  assert.equal(res.status, 500);
+  const items = await MenuItem.find({ restaurantId: restaurant._id }).lean();
+  assert.deepEqual(items.map(({ title, archived, priceCents }) => ({ title, archived, priceCents })), [
+    { title: "Bier", archived: true, priceCents: 400 },
+  ]);
+  assert.equal((await asOwner("get", "/current")).body.status, "ready");
+  assert.deepEqual(await guestMenu(place1), []);
+  assert.deepEqual(destroyed, []);
+
+  assert.deepEqual((await asOwner("post", "/current/confirm")).body, { added: 1, updated: 0, restored: 1, skipped: 0 });
 });

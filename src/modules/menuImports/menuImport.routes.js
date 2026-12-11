@@ -2,7 +2,7 @@ import express from "express";
 import { asyncRoute } from "../../shared/asyncRoute.js";
 import { requireAuth, requireRole, requireTenant } from "../staff/auth.middleware.js";
 import { signMenuSourceUpload } from "../../shared/cloudinary.js";
-import { discardCurrentDraft, getCurrentDraft, startMenuImport } from "./menuImport.service.js";
+import { confirmCurrentDraft, discardCurrentDraft, getCurrentDraft, startMenuImport } from "./menuImport.service.js";
 
 // Menu Import is for the owner and admins only (GLOSSARY.md).
 const menuImportRouter = express.Router();
@@ -26,6 +26,11 @@ menuImportRouter.get("/current", ...manage, asyncRoute(async (req, res) => {
 menuImportRouter.delete("/current", ...manage, asyncRoute(async (req, res) => {
   await discardCurrentDraft(req.tenant.restaurantId);
   res.status(204).end();
+}));
+
+// Adds the draft's items to the menu, all or none (GLOSSARY.md, Import Draft).
+menuImportRouter.post("/current/confirm", ...manage, asyncRoute(async (req, res) => {
+  res.status(200).json(await confirmCurrentDraft(req.tenant.restaurantId));
 }));
 
 export default menuImportRouter;
