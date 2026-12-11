@@ -347,8 +347,8 @@ const runTransaction = async (work) => {
 
 // Adds the open draft's items, and the proposed categories they use, to the
 // menu and marks it `confirmed`, all in one transaction: on any failure the
-// menu is unchanged and the draft is still `ready`. A title already on the menu is skipped; an archived item with that
-// title is restored with the draft's details. Every added or restored item is
+// menu is unchanged and the draft is still `ready`. A title already on the
+// menu is skipped; an archived item with that title is restored with the draft's details. Every added or restored item is
 // in stock, not popular and without image.
 export const confirmCurrentDraft = async (restaurantId) => {
   const draft = await ImportDraft.findOne(openFilter(restaurantId)).lean();
