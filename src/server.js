@@ -7,6 +7,7 @@ import { connectToDatabase, disconnectDatabase } from "./db/db.js";
 import { attachWebSocket } from "./realtime/wsServer.js";
 import { createTseSweep } from "./jobs/tseSweep.js";
 import { createCardReaderExpirySweep } from "./jobs/cardReaderExpirySweep.js";
+import { createMenuImportSweep as createMenuImportJob } from "./jobs/menuImportSweep.js";
 import { logger } from "./shared/logger.js";
 
 let httpServer;
@@ -17,12 +18,16 @@ let shuttingDown = false;
 // Background jobs run on one server only (ADR-0005): where ENABLE_JOBS=true.
 export const startJobs = (
   env,
-  { createSweep = createTseSweep, createCardReaderSweep = createCardReaderExpirySweep } = {}
+  {
+    createSweep = createTseSweep,
+    createCardReaderSweep = createCardReaderExpirySweep,
+    createMenuImportSweep = createMenuImportJob,
+  } = {}
 ) => {
   if (env.ENABLE_JOBS !== "true") return null;
-  const sweeps = [createSweep(), createCardReaderSweep()];
+  const sweeps = [createSweep(), createCardReaderSweep(), createMenuImportSweep()];
   for (const sweep of sweeps) sweep.start();
-  logger.info("TSE signing sweep and card reader expiry sweep started");
+  logger.info("TSE signing sweep, card reader expiry sweep and menu import sweep started");
   return {
     stop: async () => {
       await Promise.all(sweeps.map((sweep) => sweep.stop()));

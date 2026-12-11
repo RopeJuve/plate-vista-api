@@ -59,6 +59,8 @@ const importDraftSchema = new Schema(
     // Set by the reader that claimed the draft; another reader leaves it alone
     // until this has passed.
     readLockedUntil: { type: Date, default: null },
+    // How many readers have claimed the draft; the sweep gives up after a few.
+    readAttempts: { type: Number, default: 0 },
   },
   { timestamps: true }
 );

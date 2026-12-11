@@ -5,6 +5,7 @@
 import mongoose from "mongoose";
 import { z } from "zod";
 import ImportDraft, { DRAFT_LIFETIME_MS, SOURCE_KINDS } from "./importDraft.model.js";
+import SourceDeletion from "./sourceDeletion.model.js";
 import Category, { CATEGORY_NAME_COLLATION, STATIONS, VAT_RATES, defaultVatRate } from "../categories/category.model.js";
 import MenuItem from "../menu/menuItem.model.js";
 import { publishMenuItem } from "../menu/menu.service.js";
@@ -15,7 +16,7 @@ import { parseOrThrow } from "../../shared/validate.js";
 import { captureException, logger } from "../../shared/logger.js";
 import { postToRender, runsOnVercel } from "../../shared/renderChannel.js";
 import {
-  destroyImage,
+  destroyUpload,
   importsFolder,
   isUploadIn,
   MENU_SOURCE_FORMATS,
@@ -24,6 +25,8 @@ import {
 
 // How long one reader keeps a draft to itself; a Claude read takes minutes.
 export const READ_LOCK_MS = 10 * 60 * 1000;
+// After this many readers claimed a draft and none saved, the sweep marks it `failed`.
+export const MAX_READ_ATTEMPTS = 3;
 const MAX_SOURCES = 10;
 
 const startSchema = z.object({
@@ -40,21 +43,81 @@ const startSchema = z.object({
     .max(MAX_SOURCES, `Add at most ${MAX_SOURCES} menu photos`),
 });
 
-let destroyer = destroyImage;
-// For tests: replace (or with null, restore) how Menu Sources are deleted.
-export const setSourceDestroyer = (fn) => {
-  destroyer = fn || destroyImage;
+let cloudinaryFetch;
+// For tests: replace (or with null, restore) the fetch that deletes Menu
+// Sources from Cloudinary.
+export const setCloudinaryFetch = (fn) => {
+  cloudinaryFetch = fn || undefined;
 };
 
-// Menu Sources leave our storage once their draft is done (ADR-0009). A
-// failure only logs: the draft is gone either way.
-const destroySources = async (draft) => {
-  const results = await Promise.allSettled((draft?.sources || []).map((source) => destroyer(source.url)));
-  for (const result of results) {
-    if (result.status === "rejected") {
-      logger.warn({ draftId: String(draft._id), err: result.reason?.message }, "menu source not deleted");
-    }
+// Menu Sources leave our storage once their draft is confirmed, discarded or
+// expired (ADR-0009). They are queued in the same transaction that ends the
+// draft, so none is forgotten; deleting them comes after and never undoes it.
+const queueSourceDeletions = (draft, session) =>
+  SourceDeletion.insertMany(
+    draft.sources.map(({ url }) => ({ restaurantId: draft.restaurantId, url })),
+    { session }
+  );
+
+// Deletes queued Menu Sources from Cloudinary, oldest first. One that fails
+// stays queued for the sweep. Never throws; resolves to how many were deleted.
+const deleteQueuedSources = async (filter, limit = 0) => {
+  let queued;
+  try {
+    queued = await SourceDeletion.find(filter).sort({ updatedAt: 1 }).limit(limit).setOptions({ skipTenant: true }).lean();
+  } catch (error) {
+    logger.warn({ err: error?.message }, "queued menu sources not read");
+    return 0;
   }
+  const deleted = await Promise.all(
+    queued.map(async (entry) => {
+      const own = { _id: entry._id, restaurantId: entry.restaurantId };
+      try {
+        await destroyUpload(entry.url, { fetch: cloudinaryFetch });
+        await SourceDeletion.deleteOne(own);
+        return true;
+      } catch (error) {
+        logger.warn(
+          { restaurantId: String(entry.restaurantId), url: entry.url, err: error?.message },
+          "menu source not deleted; the sweep retries"
+        );
+        await SourceDeletion.updateOne(own, {
+          $inc: { attempts: 1 },
+          $set: { lastError: String(error?.message ?? error) },
+        }).catch(() => {});
+        return false;
+      }
+    })
+  );
+  return deleted.filter(Boolean).length;
+};
+
+const deleteSourcesOf = (draft) =>
+  deleteQueuedSources({ restaurantId: draft.restaurantId, url: { $in: draft.sources.map(({ url }) => url) } });
+
+const runTransaction = async (work) => {
+  const mongoSession = await mongoose.startSession();
+  try {
+    let result;
+    await mongoSession.withTransaction(async () => {
+      result = await work(mongoSession);
+    });
+    return result;
+  } finally {
+    await mongoSession.endSession();
+  }
+};
+
+// Removes the draft matching `filter` (which names its restaurant) and, unless
+// it was confirmed, its Menu Sources with it. Resolves to the removed draft.
+const removeDraft = async (filter) => {
+  const draft = await runTransaction(async (session) => {
+    const removed = await ImportDraft.findOneAndDelete(filter).session(session).lean();
+    if (removed && removed.status !== "confirmed") await queueSourceDeletions(removed, session);
+    return removed;
+  });
+  if (draft && draft.status !== "confirmed") await deleteSourcesOf(draft);
+  return draft;
 };
 
 export const serializeDraft = (draft) => ({
@@ -115,12 +178,11 @@ export const startMenuImport = async (restaurantId, input) => {
   assertMenuReaderConfigured();
 
   // A failed, confirmed or expired draft is no longer open: it makes way for
-  // this one. A confirmed draft's sources are already gone.
-  const stale = await ImportDraft.findOneAndDelete({
+  // this one. A confirmed draft's sources were queued when it was confirmed.
+  await removeDraft({
     restaurantId,
     $or: [{ status: { $in: ["failed", "confirmed"] } }, { expiresAt: { $lte: new Date() } }],
-  }).lean();
-  if (stale && stale.status !== "confirmed") await destroySources(stale);
+  });
 
   let draft;
   try {
@@ -147,9 +209,8 @@ export const getCurrentDraft = async (restaurantId) => {
 };
 
 export const discardCurrentDraft = async (restaurantId) => {
-  const draft = await ImportDraft.findOneAndDelete(openFilter(restaurantId)).lean();
+  const draft = await removeDraft(openFilter(restaurantId));
   if (!draft) throw notFound();
-  await destroySources(draft);
 };
 
 const notReady = (draft) =>
@@ -336,15 +397,6 @@ const createProposals = async (restaurantId, draft, session) => {
   }
 };
 
-const runTransaction = async (work) => {
-  const mongoSession = await mongoose.startSession();
-  try {
-    return await mongoSession.withTransaction(() => work(mongoSession));
-  } finally {
-    await mongoSession.endSession();
-  }
-};
-
 // Adds the open draft's items, and the proposed categories they use, to the
 // menu and marks it `confirmed`, all in one transaction: on any failure the
 // menu is unchanged and the draft is still `ready`. A title already on the
@@ -392,11 +444,12 @@ export const confirmCurrentDraft = async (restaurantId) => {
       { new: true, session }
     );
     if (!confirmed) throw notReady(await ImportDraft.findOne({ _id: draft._id, restaurantId }).lean());
+    await queueSourceDeletions(draft, session);
   });
 
   const menuCategories = usedProposals(draft).length > 0 ? await categoriesById(restaurantId) : categories;
   for (const item of changed) publishMenuItem(restaurantId, item, menuCategories);
-  await destroySources(draft);
+  await deleteSourcesOf(draft);
   return counts;
 };
 
@@ -443,27 +496,25 @@ export const cleanItems = (raw, categories) => {
 
 // Takes a `reading` draft for this reader unless another reader holds it.
 // The lock time is this reader's token: the result is saved only while it holds.
-const claim = (draftId) => {
-  const now = new Date();
-  return ImportDraft.findOneAndUpdate(
+const claim = (draftId, now) =>
+  ImportDraft.findOneAndUpdate(
     {
       _id: draftId,
       status: "reading",
       $or: [{ readLockedUntil: null }, { readLockedUntil: { $lt: now } }],
     },
-    { $set: { readLockedUntil: new Date(now.getTime() + READ_LOCK_MS) } },
+    { $set: { readLockedUntil: new Date(now.getTime() + READ_LOCK_MS) }, $inc: { readAttempts: 1 } },
     { new: true }
   )
     .setOptions({ skipTenant: true })
     .lean();
-};
 
 // Reads one draft's Menu Sources with Claude and saves what it found. Returns
 // the saved draft, or null when there was nothing to read (read already,
 // another reader has it, discarded, or the lock ran out before saving).
-export const readImportDraft = async (draftId) => {
+export const readImportDraft = async (draftId, { now = new Date() } = {}) => {
   if (!mongoose.Types.ObjectId.isValid(String(draftId))) return null;
-  const draft = await claim(draftId);
+  const draft = await claim(draftId, now);
   if (!draft) return null;
   const ids = { restaurantId: String(draft.restaurantId), draftId: String(draft._id) };
   const ours = { _id: draft._id, restaurantId: draft.restaurantId, status: "reading", readLockedUntil: draft.readLockedUntil };
@@ -502,4 +553,59 @@ export const readImportDraftLater = (draftId) => {
         captureException(error);
       });
   });
+};
+
+// Drafts not confirmed within their lifetime are removed with their sources.
+const expireDrafts = async (now, limit) => {
+  const expiredFilter = { status: { $ne: "confirmed" }, expiresAt: { $lte: now } };
+  const due = await ImportDraft.find(expiredFilter)
+    .select("_id restaurantId")
+    .limit(limit)
+    .setOptions({ skipTenant: true })
+    .lean();
+  let expired = 0;
+  for (const { _id, restaurantId } of due) {
+    try {
+      if (await removeDraft({ ...expiredFilter, _id, restaurantId })) expired += 1;
+    } catch (error) {
+      logger.error({ restaurantId: String(restaurantId), draftId: String(_id), err: error }, "import draft not expired");
+      captureException(error);
+    }
+  }
+  return expired;
+};
+
+// One run of the menu import sweep (src/jobs/menuImportSweep.js): expires
+// drafts not confirmed within 7 days, retries Menu Sources whose deletion
+// failed, and reads again the drafts still `reading` after READ_LOCK_MS
+// (their reader died or the ping to read them got lost), marking `failed`
+// those that MAX_READ_ATTEMPTS readers did not finish.
+export const sweepMenuImports = async ({ now = new Date(), limit = 20 } = {}) => {
+  const expired = await expireDrafts(now, limit);
+  const sourcesDeleted = await deleteQueuedSources({}, limit);
+
+  const stuck = {
+    status: "reading",
+    expiresAt: { $gt: now },
+    $or: [
+      { readLockedUntil: { $lt: now } },
+      { readLockedUntil: null, createdAt: { $lte: new Date(now.getTime() - READ_LOCK_MS) } },
+    ],
+  };
+  const { modifiedCount: failed } = await ImportDraft.updateMany(
+    { ...stuck, readAttempts: { $gte: MAX_READ_ATTEMPTS } },
+    { $set: { status: "failed", readLockedUntil: null } }
+  ).setOptions({ skipTenant: true });
+  if (failed > 0) logger.warn({ count: failed }, "menu readings gave up after repeated timeouts");
+
+  const due = await ImportDraft.find(stuck).select("_id").limit(limit).setOptions({ skipTenant: true }).lean();
+  await Promise.all(
+    due.map(({ _id }) =>
+      readImportDraft(_id, { now }).catch((error) => {
+        logger.error({ draftId: String(_id), err: error }, "menu reading crashed");
+        captureException(error);
+      })
+    )
+  );
+  return { expired, sourcesDeleted, failed, reread: due.length };
 };

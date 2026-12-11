@@ -93,10 +93,18 @@ export const publicIdFromUrl = (url) => {
   return match ? match[1] : null;
 };
 
-// Deletes one uploaded image. Resolves to false when there is nothing to do.
-export const destroyImage = async (url, { fetch: doFetch = globalThis.fetch, now = Date.now() } = {}) => {
+// .../raw/upload/v1712/plate-vista/abc/imports/menu.pdf -> raw, plate-vista/abc/imports/menu.pdf
+// A raw (non-image) upload's public id keeps its extension; an image's does not.
+const uploadFromUrl = (url) => {
+  const match = /^https:\/\/res\.cloudinary\.com\/[^/]+\/(image|raw)\/upload\/(?:v\d+\/)?([^?#]+)$/i.exec(String(url || ""));
+  if (!match) return null;
+  const [, resourceType, path] = match;
+  if (resourceType === "raw") return { resourceType, publicId: path };
   const publicId = publicIdFromUrl(url);
-  if (!publicId) return false;
+  return publicId ? { resourceType, publicId } : null;
+};
+
+const destroy = async ({ resourceType, publicId }, { fetch: doFetch = globalThis.fetch, now = Date.now() } = {}) => {
   const { cloudName, apiKey, apiSecret } = credentials();
   const timestamp = Math.floor(now / 1000);
   const body = new URLSearchParams({
@@ -105,10 +113,23 @@ export const destroyImage = async (url, { fetch: doFetch = globalThis.fetch, now
     api_key: apiKey,
     signature: sign({ public_id: publicId, timestamp }, apiSecret),
   });
-  const res = await doFetch(`https://api.cloudinary.com/v1_1/${cloudName}/image/destroy`, {
+  const res = await doFetch(`https://api.cloudinary.com/v1_1/${cloudName}/${resourceType}/destroy`, {
     method: "POST",
     body,
   });
   if (!res.ok) throw new Error(`Cloudinary destroy failed with ${res.status}`);
   return true;
+};
+
+// Deletes one uploaded image. Resolves to false when there is nothing to do.
+export const destroyImage = async (url, options) => {
+  const publicId = publicIdFromUrl(url);
+  return publicId ? destroy({ resourceType: "image", publicId }, options) : false;
+};
+
+// Deletes one upload, an image or a raw file (a PDF or a spreadsheet).
+// Resolves to false when there is nothing to do.
+export const destroyUpload = async (url, options) => {
+  const upload = uploadFromUrl(url);
+  return upload ? destroy(upload, options) : false;
 };
