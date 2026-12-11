@@ -2332,6 +2332,7 @@ const AUTHENTICATED_ROUTES = [
   "POST /api/v1/menu-imports",
   "GET /api/v1/menu-imports/current",
   "PATCH /api/v1/menu-imports/current/items/:itemId",
+  "PATCH /api/v1/menu-imports/current/categories/:categoryId",
   "DELETE /api/v1/menu-imports/current",
   "POST /api/v1/menu-imports/current/confirm",
   "GET /api/v1/categories",
@@ -2787,6 +2788,7 @@ test("cross-tenant lists, creates, stats, public menu, and sockets stay inside r
     status: "ready",
     sources: [bSource],
     items: [{ title: "B's import", priceCents: 500, categoryId: bCategory._id }],
+    proposedCategories: [{ name: "B's new category", station: "bar", vatRate: "NORMAL" }],
     expiresAt: new Date(Date.now() + 60 * 60 * 1000),
   });
   const importSignature = await asA("post", "/api/v1/menu-imports/upload-signature");
@@ -2805,6 +2807,9 @@ test("cross-tenant lists, creates, stats, public menu, and sockets stay inside r
   const aEditItem = await asA("patch", `/api/v1/menu-imports/current/items/${bDraft.items[0]._id}`).send({ priceCents: 1 });
   cover("PATCH", "/api/v1/menu-imports/current/items/:itemId");
   assert.equal(aEditItem.status, 404);
+  const aEditCategory = await asA("patch", `/api/v1/menu-imports/current/categories/${bDraft.proposedCategories[0]._id}`).send({ station: "kitchen" });
+  cover("PATCH", "/api/v1/menu-imports/current/categories/:categoryId");
+  assert.equal(aEditCategory.status, 404);
   const aConfirm = await asA("post", "/api/v1/menu-imports/current/confirm");
   cover("POST", "/api/v1/menu-imports/current/confirm");
   assert.equal(aConfirm.status, 409);
@@ -2815,6 +2820,8 @@ test("cross-tenant lists, creates, stats, public menu, and sockets stay inside r
   const bDraftNow = await ImportDraft.findOne({ _id: bDraft._id, restaurantId: b.restaurant._id });
   assert.equal(bDraftNow.status, "ready");
   assert.equal(bDraftNow.items[0].priceCents, 500);
+  assert.equal(bDraftNow.proposedCategories[0].station, "bar");
+  assert.equal(bDraftNow.proposedCategories[0].confirmed, false);
 
   const bTablesBefore = await Table.countDocuments({ restaurantId: b.restaurant._id });
   const createdTable = await asA("post", "/api/v1/table").send({

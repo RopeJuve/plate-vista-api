@@ -793,3 +793,212 @@ test("a draft whose reading keeps getting stuck becomes failed after 3 attempts"
   assert.equal(failed.body.status, "failed", "a late reader does not overwrite it");
   assert.equal((await asOwner("post").send({ sources: [photo(restaurant, "again")] })).status, 202);
 });
+
+// A draft's proposed categories without their ids, and the ids by name.
+const proposals = (draft) => draft.proposedCategories.map(({ id, ...category }) => category);
+const proposedIds = (draft) => Object.fromEntries(draft.proposedCategories.map((category) => [category.name, category.id]));
+
+test("a heading that fits no category becomes a proposed category with a suggested Station and VAT Rate", async () => {
+  const place1 = await place();
+  const { drinks, asOwner } = place1;
+  const draft = await readyDraft(place1, [
+    { title: "Cola", description: null, priceCents: 350, categoryId: String(drinks._id), proposedCategory: null },
+    { title: "Aperol Spritz", description: null, priceCents: 750, categoryId: null, proposedCategory: { name: "Cocktails", station: "bar" } },
+    { title: "Tiramisu", description: null, priceCents: 600, categoryId: null, proposedCategory: { name: " Desserts ", station: "kitchen" } },
+    { title: "Hugo", description: null, priceCents: 700, categoryId: null, proposedCategory: { name: "cocktails", station: "kitchen" } },
+    { title: "Weißwein", description: null, priceCents: 500, categoryId: null, proposedCategory: { name: "DRINKS", station: "bar" } },
+    { title: "Bowl", description: null, priceCents: 900, categoryId: null, proposedCategory: { name: "Bowls", station: "grill" } },
+    { title: "Ohne", description: null, priceCents: 900, categoryId: null, proposedCategory: { name: "   ", station: "bar" } },
+  ]);
+  assert.deepEqual(proposals(draft), [
+    { name: "Cocktails", station: "bar", vatRate: "NORMAL", confirmed: false },
+    { name: "Desserts", station: "kitchen", vatRate: "REDUCED_1", confirmed: false },
+    { name: "Bowls", station: "kitchen", vatRate: "REDUCED_1", confirmed: false },
+  ]);
+  for (const category of draft.proposedCategories) assert.match(category.id, /^[a-f0-9]{24}$/);
+  const { Cocktails, Desserts, Bowls } = proposedIds(draft);
+  assert.deepEqual(
+    draft.items.map((item) => [item.title, item.categoryId]),
+    [
+      ["Cola", String(drinks._id)],
+      ["Aperol Spritz", Cocktails],
+      ["Tiramisu", Desserts],
+      ["Hugo", Cocktails],
+      ["Weißwein", String(drinks._id)],
+      ["Bowl", Bowls],
+      ["Ohne", null],
+    ]
+  );
+  assert.deepEqual((await asOwner("get", "/current")).body.proposedCategories, draft.proposedCategories);
+
+  const [params] = claude.calls.slice(-1);
+  const schema = params.output_config.format.schema.properties.items.items;
+  assert.ok(schema.required.includes("proposedCategory"), "the reader is asked for a proposed category");
+});
+
+test("a proposed category is renamed, given a Station and VAT Rate, and so confirmed", async () => {
+  const place1 = await place();
+  const { drinks, asOwner, asAdmin } = place1;
+  const draft = await readyDraft(place1, [
+    { title: "Aperol Spritz", description: null, priceCents: 750, categoryId: null, proposedCategory: { name: "Cocktails", station: "bar" } },
+    { title: "Tiramisu", description: null, priceCents: 600, categoryId: null, proposedCategory: { name: "Desserts", station: "kitchen" } },
+  ]);
+  const { Cocktails, Desserts } = proposedIds(draft);
+
+  const renamed = await asOwner("patch", `/current/categories/${Cocktails}`).send({ name: " Longdrinks ", station: "bar", vatRate: "NORMAL" });
+  assert.equal(renamed.status, 200, JSON.stringify(renamed.body));
+  assert.deepEqual(renamed.body.proposedCategories[0], { id: Cocktails, name: "Longdrinks", station: "bar", vatRate: "NORMAL", confirmed: true });
+
+  const kept = await asAdmin("patch", `/current/categories/${Desserts}`).send({ station: "bar", vatRate: "NORMAL" });
+  assert.equal(kept.status, 200, JSON.stringify(kept.body));
+  assert.deepEqual((await asOwner("get", "/current")).body.proposedCategories, [
+    { id: Cocktails, name: "Longdrinks", station: "bar", vatRate: "NORMAL", confirmed: true },
+    { id: Desserts, name: "Desserts", station: "bar", vatRate: "NORMAL", confirmed: true },
+  ]);
+
+  const path = `/current/categories/${Desserts}`;
+  for (const body of [{ name: " " }, { name: "x".repeat(41) }, { station: "grill" }, { vatRate: "ZERO" }, { position: 1 }]) {
+    const res = await asOwner("patch", path).send(body);
+    assert.equal(res.status, 400, JSON.stringify(body));
+    assert.equal(res.body.code, "VALIDATION");
+  }
+  for (const name of ["drinks", "LONGDRINKS"]) {
+    const taken = await asOwner("patch", path).send({ name });
+    assert.equal(taken.status, 409, name);
+    assert.equal(taken.body.code, "VALIDATION");
+    assert.ok(taken.body.details.fields.name);
+  }
+  assert.equal((await asOwner("patch", `/current/categories/${drinks._id}`).send({ station: "bar" })).status, 404);
+  assert.equal((await asOwner("patch", "/current/categories/nope").send({ station: "bar" })).status, 404);
+  for (const as of [place1.asBar, place1.asKitchen, place1.asGuest]) {
+    assert.equal((await as("patch", path).send({ station: "kitchen" })).status, 403);
+  }
+  assert.equal((await asOwner("get", "/current")).body.proposedCategories[1].name, "Desserts");
+});
+
+test("an item can be moved into a proposed category, and only a ready draft's categories can be edited", async () => {
+  const place1 = await place();
+  const { restaurant, drinks, asOwner } = place1;
+  const draft = await readyDraft(place1, [
+    { title: "Cola", description: null, priceCents: 350, categoryId: String(drinks._id) },
+    { title: "Tiramisu", description: null, priceCents: 600, categoryId: null, proposedCategory: { name: "Desserts", station: "kitchen" } },
+  ]);
+  const { Desserts } = proposedIds(draft);
+  const { Cola } = itemIds(draft);
+  const moved = await asOwner("patch", `/current/items/${Cola}`).send({ categoryId: Desserts });
+  assert.equal(moved.status, 200, JSON.stringify(moved.body));
+  assert.equal(moved.body.items[0].categoryId, Desserts);
+
+  assert.equal((await asOwner("delete", "/current")).status, 204);
+  assert.equal((await asOwner("patch", `/current/categories/${Desserts}`).send({ station: "bar" })).status, 404);
+  claude.hold();
+  assert.equal((await asOwner("post").send({ sources: [photo(restaurant)] })).status, 202);
+  const reading = await asOwner("patch", `/current/categories/${Desserts}`).send({ station: "bar" });
+  assert.equal(reading.status, 409);
+  assert.equal(reading.body.code, "INVALID_TRANSITION");
+  claude.release();
+  await settled(asOwner);
+});
+
+test("an included item in an unconfirmed proposed category blocks confirming", async () => {
+  const place1 = await place();
+  const { restaurant, drinks, asOwner } = place1;
+  const draft = await readyDraft(place1, [
+    { title: "Cola", description: null, priceCents: 350, categoryId: String(drinks._id) },
+    { title: "Tiramisu", description: null, priceCents: 600, categoryId: null, proposedCategory: { name: "Desserts", station: "kitchen" } },
+  ]);
+  const { Desserts } = proposedIds(draft);
+  const blocked = await asOwner("post", "/current/confirm");
+  assert.equal(blocked.status, 409);
+  assert.equal(blocked.body.code, "IMPORT_DRAFT_CATEGORY_UNCONFIRMED");
+  assert.deepEqual(blocked.body.details.categoryIds, [Desserts]);
+  assert.equal(await MenuItem.countDocuments({ restaurantId: restaurant._id }), 0);
+  assert.equal(await Category.countDocuments({ restaurantId: restaurant._id }), 2);
+  assert.equal((await asOwner("get", "/current")).body.status, "ready");
+
+  // Left out, its proposed category is no longer in use and needs no confirming.
+  assert.equal((await asOwner("patch", `/current/items/${itemIds(draft).Tiramisu}`).send({ included: false })).status, 200);
+  const res = await asOwner("post", "/current/confirm");
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.equal(await Category.countDocuments({ restaurantId: restaurant._id }), 2, "an unused proposed category is not created");
+});
+
+test("confirming creates the used proposed categories after the existing ones, with their items", async () => {
+  const place1 = await place();
+  const { restaurant, drinks, mains, asOwner } = place1;
+  const draft = await readyDraft(place1, [
+    { title: "Aperol Spritz", description: null, priceCents: 750, categoryId: null, proposedCategory: { name: "Cocktails", station: "bar" } },
+    { title: "Bowl", description: null, priceCents: 900, categoryId: null, proposedCategory: { name: "Bowls", station: "kitchen" } },
+    { title: "Tiramisu", description: null, priceCents: 600, categoryId: null, proposedCategory: { name: "Desserts", station: "kitchen" } },
+    { title: "Schnitzel", description: null, priceCents: 1450, categoryId: String(mains._id) },
+  ]);
+  const { Cocktails, Desserts } = proposedIds(draft);
+  assert.equal((await asOwner("patch", `/current/categories/${Cocktails}`).send({ name: "Longdrinks" })).status, 200);
+  assert.equal((await asOwner("patch", `/current/categories/${Desserts}`).send({ station: "bar", vatRate: "NORMAL" })).status, 200);
+  assert.equal((await asOwner("patch", `/current/items/${itemIds(draft).Bowl}`).send({ categoryId: String(mains._id) })).status, 200);
+
+  const res = await asOwner("post", "/current/confirm");
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.deepEqual(res.body, { added: 4, updated: 0, restored: 0, skipped: 0 });
+
+  const categories = await Category.find({ restaurantId: restaurant._id }).sort({ position: 1 }).lean();
+  assert.deepEqual(
+    categories.map(({ name, station, vatRate }) => ({ name, station, vatRate })),
+    [
+      { name: "Drinks", station: "bar", vatRate: "NORMAL" },
+      { name: "Mains", station: "kitchen", vatRate: "REDUCED_1" },
+      { name: "Longdrinks", station: "bar", vatRate: "NORMAL" },
+      { name: "Desserts", station: "bar", vatRate: "NORMAL" },
+    ]
+  );
+  assert.ok(!categories.some((category) => category.name === "Bowls"), "an unused proposed category is not created");
+  const byName = Object.fromEntries(categories.map((category) => [category.name, String(category._id)]));
+  const items = await MenuItem.find({ restaurantId: restaurant._id }).lean();
+  assert.deepEqual(
+    Object.fromEntries(items.map((item) => [item.title, String(item.categoryId)])),
+    { "Aperol Spritz": byName.Longdrinks, Bowl: String(mains._id), Tiramisu: byName.Desserts, Schnitzel: String(mains._id) }
+  );
+  assert.ok(byName.Drinks === String(drinks._id));
+  assert.deepEqual((await guestMenu(place1)).sort(), ["Aperol Spritz", "Bowl", "Schnitzel", "Tiramisu"]);
+});
+
+test("a confirm that fails part-way creates no proposed category", async () => {
+  const place1 = await place();
+  const { restaurant, asOwner } = place1;
+  const draft = await readyDraft(place1, [
+    { title: "Tiramisu", description: null, priceCents: 600, categoryId: null, proposedCategory: { name: "Desserts", station: "kitchen" } },
+  ]);
+  assert.equal((await asOwner("patch", `/current/categories/${proposedIds(draft).Desserts}`).send({})).status, 200);
+
+  const markConfirmed = ImportDraft.findOneAndUpdate;
+  ImportDraft.findOneAndUpdate = async () => {
+    throw new Error("the database went away");
+  };
+  let res;
+  try {
+    res = await asOwner("post", "/current/confirm");
+  } finally {
+    ImportDraft.findOneAndUpdate = markConfirmed;
+  }
+  assert.equal(res.status, 500);
+  assert.equal(await Category.countDocuments({ restaurantId: restaurant._id }), 2);
+  assert.equal(await MenuItem.countDocuments({ restaurantId: restaurant._id }), 0);
+  assert.equal((await asOwner("post", "/current/confirm")).status, 200);
+  assert.equal(await Category.countDocuments({ restaurantId: restaurant._id, name: "Desserts" }), 1);
+});
+
+test("a proposed category whose name was taken meanwhile is not confirmed", async () => {
+  const place1 = await place();
+  const { restaurant, asOwner } = place1;
+  const draft = await readyDraft(place1, [
+    { title: "Tiramisu", description: null, priceCents: 600, categoryId: null, proposedCategory: { name: "Desserts", station: "kitchen" } },
+  ]);
+  assert.equal((await asOwner("patch", `/current/categories/${proposedIds(draft).Desserts}`).send({})).status, 200);
+  await Category.create({ restaurantId: restaurant._id, name: "DESSERTS", station: "kitchen", position: 5 });
+  const res = await asOwner("post", "/current/confirm");
+  assert.equal(res.status, 409);
+  assert.equal(res.body.code, "VALIDATION");
+  assert.ok(res.body.details.fields["proposedCategories.0.name"]);
+  assert.equal(await MenuItem.countDocuments({ restaurantId: restaurant._id }), 0);
+  assert.equal((await asOwner("get", "/current")).body.status, "ready");
+});

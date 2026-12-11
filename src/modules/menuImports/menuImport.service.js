@@ -6,7 +6,7 @@ import mongoose from "mongoose";
 import { z } from "zod";
 import ImportDraft, { DRAFT_LIFETIME_MS, SOURCE_KINDS } from "./importDraft.model.js";
 import SourceDeletion from "./sourceDeletion.model.js";
-import Category from "../categories/category.model.js";
+import Category, { CATEGORY_NAME_COLLATION, STATIONS, VAT_RATES, defaultVatRate } from "../categories/category.model.js";
 import MenuItem from "../menu/menuItem.model.js";
 import { publishMenuItem } from "../menu/menu.service.js";
 import { categoriesById, findCategory } from "../categories/category.service.js";
@@ -132,6 +132,13 @@ export const serializeDraft = (draft) => ({
     categoryId: categoryId ? String(categoryId) : null,
     included: included !== false,
   })),
+  proposedCategories: (draft.proposedCategories || []).map(({ _id, name, station, vatRate, confirmed }) => ({
+    id: String(_id),
+    name,
+    station,
+    vatRate,
+    confirmed: confirmed === true,
+  })),
   createdAt: draft.createdAt,
   expiresAt: draft.expiresAt,
 });
@@ -240,21 +247,25 @@ const editItemSchema = z
   .partial()
   .strict();
 
+const isProposed = (draft, categoryId) =>
+  (draft.proposedCategories || []).some((category) => String(category._id) === String(categoryId));
+
 // Corrects one item of the open, `ready` draft: its title, description,
-// price, category (an existing one of this restaurant) or whether it is left
-// out. Returns the whole draft, as the owner and admins now see it.
+// price, category (an existing one of this restaurant or one the draft
+// proposes) or whether it is left out. Returns the whole draft, as the owner
+// and admins now see it.
 export const editDraftItem = async (restaurantId, itemId, input) => {
   const changes = parseOrThrow(editItemSchema, input || {});
-  if (changes.categoryId) {
+  const draft = await ImportDraft.findOne(openFilter(restaurantId)).lean();
+  if (!draft) throw notFound();
+  if (draft.status !== "ready") throw notEditable(draft);
+  if (changes.categoryId && !isProposed(draft, changes.categoryId)) {
     if (!(await findCategory(restaurantId, changes.categoryId))) {
       throw new AppError("VALIDATION", "Choose a category of this restaurant", 400, {
         fields: { categoryId: "Choose a category of this restaurant" },
       });
     }
   }
-  const draft = await ImportDraft.findOne(openFilter(restaurantId)).lean();
-  if (!draft) throw notFound();
-  if (draft.status !== "ready") throw notEditable(draft);
   if (!mongoose.Types.ObjectId.isValid(String(itemId))) throw missingItem();
 
   const set = Object.fromEntries(Object.entries(changes).map(([field, value]) => [`items.$.${field}`, value]));
@@ -270,10 +281,70 @@ export const editDraftItem = async (restaurantId, itemId, input) => {
   throw missingItem();
 };
 
+const editCategorySchema = z
+  .object({
+    name: z
+      .string({ error: "Name is required" })
+      .trim()
+      .min(1, "Name is required")
+      .max(40, "Name must be at most 40 characters"),
+    station: z.enum(STATIONS, { error: "Station must be kitchen or bar" }),
+    vatRate: z.enum(VAT_RATES, { error: `VAT rate must be ${VAT_RATES.join(" or ")}` }),
+  })
+  .partial()
+  .strict();
+
+const missingCategory = () => new AppError("NOT_FOUND", "This category is not proposed by the menu import");
+
+const nameTaken = (field = "name") =>
+  new AppError("VALIDATION", "A category with this name already exists", 409, {
+    fields: { [field]: "A category with this name already exists" },
+  });
+
+const sameName = (a, b) => a.toLowerCase() === b.toLowerCase();
+
+// Renames a proposed category of the open, `ready` draft or sets its Station
+// and VAT Rate, and marks it confirmed. Its name stays unique among the
+// restaurant's categories and the draft's other proposed ones, ignoring case.
+export const editProposedCategory = async (restaurantId, categoryId, input) => {
+  const changes = parseOrThrow(editCategorySchema, input || {});
+  const draft = await ImportDraft.findOne(openFilter(restaurantId)).lean();
+  if (!draft) throw notFound();
+  if (draft.status !== "ready") throw notEditable(draft);
+  if (!mongoose.Types.ObjectId.isValid(String(categoryId)) || !isProposed(draft, categoryId)) throw missingCategory();
+  if (changes.name) {
+    const others = draft.proposedCategories.filter((category) => String(category._id) !== String(categoryId));
+    const existing = await Category.findOne({ restaurantId, name: changes.name }).collation(CATEGORY_NAME_COLLATION).lean();
+    if (existing || others.some((category) => sameName(category.name, changes.name))) throw nameTaken();
+  }
+
+  const set = Object.fromEntries(
+    Object.entries({ ...changes, confirmed: true }).map(([field, value]) => [`proposedCategories.$.${field}`, value])
+  );
+  const saved = await ImportDraft.findOneAndUpdate(
+    { _id: draft._id, ...openFilter(restaurantId), status: "ready", "proposedCategories._id": categoryId },
+    { $set: set },
+    { new: true }
+  ).lean();
+  if (saved) return serializeDraft(saved);
+  const now = await ImportDraft.findOne(openFilter(restaurantId)).lean();
+  if (!now) throw notFound();
+  if (now.status !== "ready") throw notEditable(now);
+  throw missingCategory();
+};
+
 const chosen = (draft) => draft.items.filter((item) => item.included !== false);
 
-// Every item not left out needs a price and a category of this restaurant
-// before it can reach the menu (GLOSSARY.md, Import Draft).
+// The proposed categories an item not left out uses, in the draft's order:
+// confirming creates these and no others.
+const usedProposals = (draft) => {
+  const used = new Set(chosen(draft).map((item) => String(item.categoryId)));
+  return (draft.proposedCategories || []).filter((category) => used.has(String(category._id)));
+};
+
+// Every item not left out needs a price and a category of this restaurant, or
+// a confirmed proposed one, before it can reach the menu (GLOSSARY.md, Import
+// Draft).
 const assertConfirmable = (draft, categories) => {
   const unpriced = chosen(draft).filter((item) => item.priceCents == null);
   if (unpriced.length > 0) {
@@ -284,19 +355,52 @@ const assertConfirmable = (draft, categories) => {
   const fields = {};
   draft.items.forEach((item, index) => {
     if (item.included === false) return;
-    if (!item.categoryId || !categories.has(String(item.categoryId))) {
+    if (!item.categoryId || !(categories.has(String(item.categoryId)) || isProposed(draft, item.categoryId))) {
       fields[`items.${index}.categoryId`] = "Choose a category";
     }
   });
   if (Object.keys(fields).length > 0) {
     throw new AppError("VALIDATION", "Some items cannot be added to the menu yet", 400, { fields });
   }
+  const proposals = usedProposals(draft);
+  const unconfirmed = proposals.filter((category) => category.confirmed !== true);
+  if (unconfirmed.length > 0) {
+    throw new AppError(
+      "IMPORT_DRAFT_CATEGORY_UNCONFIRMED",
+      "Confirm the Station and VAT rate of every new category",
+      undefined,
+      { categoryIds: unconfirmed.map((category) => String(category._id)) }
+    );
+  }
+  const names = [...categories.values()].map((category) => category.name);
+  const index = draft.proposedCategories.findIndex(
+    (category) => proposals.includes(category) && names.some((name) => sameName(name, category.name))
+  );
+  if (index !== -1) throw nameTaken(`proposedCategories.${index}.name`);
 };
 
-// Adds the open draft's items to the menu and marks it `confirmed`, all in one
-// transaction: on any failure the menu is unchanged and the draft is still
-// `ready`. A title already on the menu is skipped; an archived item with that
-// title is restored with the draft's details. Every added or restored item is
+// Creates the proposed categories in use, with the draft's ids so its items
+// point at them, after the existing categories in menu order.
+const createProposals = async (restaurantId, draft, session) => {
+  const proposals = usedProposals(draft);
+  if (proposals.length === 0) return;
+  const last = await Category.findOne({ restaurantId }).sort({ position: -1 }).session(session).lean();
+  let position = (last?.position ?? 0) + 1;
+  try {
+    await Category.create(
+      proposals.map(({ _id, name, station, vatRate }) => ({ _id, restaurantId, name, station, vatRate, position: position++ })),
+      { session, ordered: true }
+    );
+  } catch (error) {
+    if (isDuplicateKey(error)) throw nameTaken();
+    throw error;
+  }
+};
+
+// Adds the open draft's items, and the proposed categories they use, to the
+// menu and marks it `confirmed`, all in one transaction: on any failure the
+// menu is unchanged and the draft is still `ready`. A title already on the
+// menu is skipped; an archived item with that title is restored with the draft's details. Every added or restored item is
 // in stock, not popular and without image.
 export const confirmCurrentDraft = async (restaurantId) => {
   const draft = await ImportDraft.findOne(openFilter(restaurantId)).lean();
@@ -309,6 +413,7 @@ export const confirmCurrentDraft = async (restaurantId) => {
   await runTransaction(async (session) => {
     counts = { added: 0, updated: 0, restored: 0, skipped: 0 };
     changed = [];
+    await createProposals(restaurantId, draft, session);
     for (const item of chosen(draft)) {
       const fields = {
         description: item.description ?? "",
@@ -342,7 +447,8 @@ export const confirmCurrentDraft = async (restaurantId) => {
     await queueSourceDeletions(draft, session);
   });
 
-  for (const item of changed) publishMenuItem(restaurantId, item, categories);
+  const menuCategories = usedProposals(draft).length > 0 ? await categoriesById(restaurantId) : categories;
+  for (const item of changed) publishMenuItem(restaurantId, item, menuCategories);
   await deleteSourcesOf(draft);
   return counts;
 };
@@ -350,22 +456,43 @@ export const confirmCurrentDraft = async (restaurantId) => {
 const text = (value) => (typeof value === "string" ? value.trim() : "");
 
 // Keeps only what the API can stand behind: a title, a price that is a whole
-// number of cents (or none), and a category of this restaurant (or none).
-export const cleanItems = (raw, categoryIds) =>
-  (Array.isArray(raw) ? raw : []).flatMap((entry) => {
+// number of cents (or none), and a category of this restaurant, a proposed new
+// one, or none. A proposed name matching an existing category ignoring case
+// is that category; proposals with the same name are one proposed category.
+// categories: [{ _id, name }].
+export const cleanItems = (raw, categories) => {
+  const existingIds = new Set(categories.map((category) => String(category._id)));
+  const proposedCategories = [];
+  const categoryFor = (categoryId, proposal) => {
+    if (typeof categoryId === "string" && existingIds.has(categoryId)) return categoryId;
+    const name = text(proposal?.name).slice(0, 40).trim();
+    if (!name) return null;
+    const existing = categories.find((category) => sameName(category.name, name));
+    if (existing) return String(existing._id);
+    let proposed = proposedCategories.find((category) => sameName(category.name, name));
+    if (!proposed) {
+      const station = STATIONS.includes(proposal.station) ? proposal.station : "kitchen";
+      proposed = { _id: new mongoose.Types.ObjectId(), name, station, vatRate: defaultVatRate(station), confirmed: false };
+      proposedCategories.push(proposed);
+    }
+    return String(proposed._id);
+  };
+  const items = (Array.isArray(raw) ? raw : []).flatMap((entry) => {
     if (!entry || typeof entry !== "object") return [];
     const title = text(entry.title);
     if (!title) return [];
-    const { priceCents, categoryId } = entry;
+    const { priceCents } = entry;
     return [
       {
         title,
         description: text(entry.description) || null,
         priceCents: Number.isSafeInteger(priceCents) && priceCents >= 0 ? priceCents : null,
-        categoryId: typeof categoryId === "string" && categoryIds.has(categoryId) ? categoryId : null,
+        categoryId: categoryFor(entry.categoryId, entry.proposedCategory),
       },
     ];
   });
+  return { items, proposedCategories };
+};
 
 // Takes a `reading` draft for this reader unless another reader holds it.
 // The lock time is this reader's token: the result is saved only while it holds.
@@ -401,20 +528,20 @@ export const readImportDraft = async (draftId, { now = new Date() } = {}) => {
     return saved;
   };
 
-  let items;
+  let read;
   try {
     const categories = await Category.find({ restaurantId: draft.restaurantId }).select("name").sort({ position: 1 }).lean();
     const raw = await readMenu({
       sources: draft.sources,
       categories: categories.map((category) => ({ id: String(category._id), name: category.name })),
     });
-    items = cleanItems(raw, new Set(categories.map((category) => String(category._id))));
+    read = cleanItems(raw, categories);
   } catch (error) {
     logger.warn({ ...ids, err: error?.message }, "menu reading failed");
     if (error?.name !== "MenuReaderError") captureException(error);
     return save({ status: "failed" });
   }
-  return save({ status: "ready", items });
+  return save({ status: "ready", ...read });
 };
 
 export const readImportDraftLater = (draftId) => {

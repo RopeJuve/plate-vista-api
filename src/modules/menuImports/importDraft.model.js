@@ -1,5 +1,6 @@
 import { Schema, model } from "mongoose";
 import { tenantPlugin } from "../../shared/tenantPlugin.js";
+import { STATIONS, VAT_RATES } from "../categories/category.model.js";
 
 // A `confirmed` draft is no longer open: its items are on the menu, and the
 // next import replaces it.
@@ -24,12 +25,24 @@ const itemSchema = new Schema(
     description: { type: String, default: null },
     // Null when the menu prints no price; the reviewer must add one.
     priceCents: { type: Number, default: null },
-    // The suggested existing category, or null when none fits.
+    // The suggested existing category or one of the draft's proposed
+    // categories, or null when none fits.
     categoryId: { type: Schema.Types.ObjectId, ref: "Category", default: null },
     // False when the reviewer left the item out: confirming skips it.
     included: { type: Boolean, default: true },
   }
 );
+
+// A heading that fits none of the restaurant's categories (GLOSSARY.md,
+// Import Draft). Confirming the draft creates it, with this id, when an
+// included item uses it; the reviewer must confirm it first.
+const proposedCategorySchema = new Schema({
+  name: { type: String, required: true },
+  station: { type: String, enum: STATIONS, required: true },
+  vatRate: { type: String, enum: VAT_RATES, required: true },
+  // True once the reviewer has confirmed its name, Station and VAT Rate.
+  confirmed: { type: Boolean, default: false },
+});
 
 // The menu items a Menu Import found, waiting for review (GLOSSARY.md). A
 // restaurant has at most one: the unique index makes a second start fail even
@@ -41,6 +54,7 @@ const importDraftSchema = new Schema(
     status: { type: String, enum: DRAFT_STATUSES, required: true, default: "reading" },
     sources: { type: [sourceSchema], required: true },
     items: { type: [itemSchema], default: [] },
+    proposedCategories: { type: [proposedCategorySchema], default: [] },
     expiresAt: { type: Date, required: true },
     // Set by the reader that claimed the draft; another reader leaves it alone
     // until this has passed.

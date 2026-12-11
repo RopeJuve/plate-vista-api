@@ -6,6 +6,7 @@ import {
   confirmCurrentDraft,
   discardCurrentDraft,
   editDraftItem,
+  editProposedCategory,
   getCurrentDraft,
   startMenuImport,
 } from "./menuImport.service.js";
@@ -37,6 +38,12 @@ menuImportRouter.delete("/current", ...manage, asyncRoute(async (req, res) => {
 // Saves the reviewer's correction at once; the owner and admins share it.
 menuImportRouter.patch("/current/items/:itemId", ...manage, asyncRoute(async (req, res) => {
   res.status(200).json(await editDraftItem(req.tenant.restaurantId, req.params.itemId, req.body));
+}));
+
+// Renames a proposed category or sets its Station and VAT Rate, and marks it
+// confirmed.
+menuImportRouter.patch("/current/categories/:categoryId", ...manage, asyncRoute(async (req, res) => {
+  res.status(200).json(await editProposedCategory(req.tenant.restaurantId, req.params.categoryId, req.body));
 }));
 
 // Adds the draft's items to the menu, all or none (GLOSSARY.md, Import Draft).
