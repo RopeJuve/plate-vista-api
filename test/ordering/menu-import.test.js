@@ -92,11 +92,13 @@ const photo = (restaurant, name = "p1", ext = "jpg") => ({
   name: `${name}.${ext}`,
 });
 
-// A draft's items as Claude's reply gives them: each has an id and starts included.
+// A draft's items as Claude's reply gives them: each has an id, starts
+// included and matches no menu item.
 const asRead = (items) =>
-  items.map(({ id, included, ...item }) => {
+  items.map(({ id, included, duplicate, ...item }) => {
     assert.match(id, /^[a-f0-9]{24}$/);
     assert.equal(included, true);
+    assert.equal(duplicate, null);
     return item;
   });
 
@@ -451,6 +453,163 @@ test("items whose title is on the menu are skipped and archived ones are restore
   assert.deepEqual(wasser.map((item) => item.priceCents), [250]);
 });
 
+// A restaurant's menu with an active "Cola 0,3 l" and an archived "Schnitzel".
+const menuWithDuplicates = async ({ restaurant, drinks }) => {
+  const [cola, schnitzel] = await MenuItem.create([
+    { restaurantId: restaurant._id, title: "Cola 0,3 l", description: "alt", priceCents: 300, categoryId: drinks._id, popular: true },
+    {
+      restaurantId: restaurant._id,
+      title: "Schnitzel",
+      description: "alt",
+      priceCents: 1200,
+      categoryId: drinks._id,
+      image: "https://res.cloudinary.com/demo/image/upload/old.jpg",
+      popular: true,
+      inStock: false,
+      archived: true,
+    },
+  ]);
+  return { cola, schnitzel };
+};
+
+test("a draft item whose title is on the menu, ignoring case and surrounding whitespace, is marked", async () => {
+  const place1 = await place();
+  const { drinks, mains, asOwner } = place1;
+  const { cola, schnitzel } = await menuWithDuplicates(place1);
+  const draft = await readyDraft(place1, [
+    { title: "  COLA 0,3 L ", description: null, priceCents: 350, categoryId: String(drinks._id) },
+    { title: "schnitzel", description: "mit Pommes", priceCents: 1450, categoryId: String(mains._id) },
+    { title: "Wasser", description: null, priceCents: 250, categoryId: String(drinks._id) },
+  ]);
+  assert.deepEqual(
+    draft.items.map(({ title, duplicate }) => ({ title, duplicate })),
+    [
+      { title: "COLA 0,3 L", duplicate: { menuItemId: String(cola._id), archived: false, action: "skip" } },
+      { title: "schnitzel", duplicate: { menuItemId: String(schnitzel._id), archived: true, action: "restore" } },
+      { title: "Wasser", duplicate: null },
+    ]
+  );
+  assert.deepEqual((await asOwner("get", "/current")).body.items, draft.items);
+});
+
+test("by default an active match is skipped and an archived one restored with the imported details", async () => {
+  const place1 = await place();
+  const { restaurant, drinks, mains, asOwner } = place1;
+  await menuWithDuplicates(place1);
+  await readyDraft(place1, [
+    { title: "cola 0,3 l", description: "neu", priceCents: 350, categoryId: String(mains._id) },
+    { title: " SCHNITZEL ", description: "mit Pommes", priceCents: 1450, categoryId: String(mains._id) },
+    { title: "Wasser", description: null, priceCents: 250, categoryId: String(drinks._id) },
+  ]);
+
+  const res = await asOwner("post", "/current/confirm");
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.deepEqual(res.body, { added: 1, updated: 0, restored: 1, skipped: 1 });
+
+  const items = await MenuItem.find({ restaurantId: restaurant._id }).sort({ title: 1 }).lean();
+  assert.deepEqual(
+    items.map(({ title, description, priceCents, categoryId, archived, popular, inStock, image }) => ({
+      title,
+      description,
+      priceCents,
+      categoryId: String(categoryId),
+      archived,
+      popular,
+      inStock,
+      image,
+    })),
+    [
+      { title: "Cola 0,3 l", description: "alt", priceCents: 300, categoryId: String(drinks._id), archived: false, popular: true, inStock: true, image: null },
+      { title: "Schnitzel", description: "mit Pommes", priceCents: 1450, categoryId: String(mains._id), archived: false, popular: false, inStock: true, image: null },
+      { title: "Wasser", description: "", priceCents: 250, categoryId: String(drinks._id), archived: false, popular: false, inStock: true, image: null },
+    ]
+  );
+});
+
+test("an active match switched to update has its price and description updated and keeps its title", async () => {
+  const place1 = await place();
+  const { restaurant, drinks, mains, asOwner, asAdmin } = place1;
+  const { cola } = await menuWithDuplicates(place1);
+  const draft = await readyDraft(place1, [
+    { title: "COLA 0,3 l", description: "eiskalt", priceCents: 350, categoryId: String(mains._id) },
+  ]);
+  const path = `/current/items/${draft.items[0].id}`;
+
+  const switched = await asOwner("patch", path).send({ duplicate: { action: "update" } });
+  assert.equal(switched.status, 200, JSON.stringify(switched.body));
+  assert.deepEqual(switched.body.items[0].duplicate, { menuItemId: String(cola._id), archived: false, action: "update" });
+  assert.deepEqual((await asAdmin("get", "/current")).body.items[0].duplicate.action, "update");
+
+  const res = await asAdmin("post", "/current/confirm");
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.deepEqual(res.body, { added: 0, updated: 1, restored: 0, skipped: 0 });
+  const items = await MenuItem.find({ restaurantId: restaurant._id, archived: false }).lean();
+  assert.deepEqual(
+    items.map(({ _id, title, description, priceCents, categoryId, popular }) => ({
+      id: String(_id),
+      title,
+      description,
+      priceCents,
+      categoryId: String(categoryId),
+      popular,
+    })),
+    [{ id: String(cola._id), title: "Cola 0,3 l", description: "eiskalt", priceCents: 350, categoryId: String(drinks._id), popular: true }]
+  );
+});
+
+test("the duplicate action is refused when it does not fit the match", async () => {
+  const place1 = await place();
+  const { drinks, asOwner } = place1;
+  await menuWithDuplicates(place1);
+  const draft = await readyDraft(place1, [
+    { title: "Cola 0,3 l", description: null, priceCents: 350, categoryId: String(drinks._id) },
+    { title: "Schnitzel", description: null, priceCents: 1450, categoryId: String(drinks._id) },
+    { title: "Wasser", description: null, priceCents: 250, categoryId: String(drinks._id) },
+  ]);
+  const { Wasser, Schnitzel } = itemIds(draft);
+  const Cola = itemIds(draft)["Cola 0,3 l"];
+
+  for (const [itemId, body] of [
+    [Wasser, { duplicate: { action: "update" } }],
+    [Cola, { duplicate: { action: "restore" } }],
+    [Cola, { duplicate: { action: "replace" } }],
+    [Cola, { duplicate: "update" }],
+    [Cola, { duplicate: { action: "update", menuItemId: String(drinks._id) } }],
+    [Schnitzel, { duplicate: { action: "skip" } }],
+    [Schnitzel, { duplicate: { action: "update" } }],
+  ]) {
+    const res = await asOwner("patch", `/current/items/${itemId}`).send(body);
+    assert.equal(res.status, 400, JSON.stringify(body));
+    assert.equal(res.body.code, "VALIDATION");
+    assert.ok(res.body.details.fields["duplicate.action"] || res.body.details.fields.duplicate, JSON.stringify(res.body));
+  }
+  assert.deepEqual((await asOwner("get", "/current")).body.items, draft.items);
+
+  assert.equal((await asOwner("patch", `/current/items/${Cola}`).send({ duplicate: { action: "update" } })).status, 200);
+  const back = await asOwner("patch", `/current/items/${Cola}`).send({ duplicate: { action: "skip" } });
+  assert.equal(back.status, 200);
+  assert.equal(back.body.items[0].duplicate.action, "skip");
+});
+
+test("editing an item's title matches it again against the menu", async () => {
+  const place1 = await place();
+  const { drinks, asOwner } = place1;
+  const { cola, schnitzel } = await menuWithDuplicates(place1);
+  const draft = await readyDraft(place1, [{ title: "Limo", description: null, priceCents: 350, categoryId: String(drinks._id) }]);
+  const path = `/current/items/${draft.items[0].id}`;
+
+  const matched = await asOwner("patch", path).send({ title: " cola 0,3 L" });
+  assert.equal(matched.status, 200, JSON.stringify(matched.body));
+  assert.deepEqual(matched.body.items[0].duplicate, { menuItemId: String(cola._id), archived: false, action: "skip" });
+
+  const both = await asOwner("patch", path).send({ title: "Schnitzel", duplicate: { action: "restore" } });
+  assert.equal(both.status, 200, JSON.stringify(both.body));
+  assert.deepEqual(both.body.items[0].duplicate, { menuItemId: String(schnitzel._id), archived: true, action: "restore" });
+
+  const unmatched = await asOwner("patch", path).send({ title: "Limo" });
+  assert.equal(unmatched.body.items[0].duplicate, null);
+});
+
 test("only a ready draft can be confirmed", async () => {
   const place1 = await place();
   const { restaurant, asOwner } = place1;
@@ -563,6 +722,7 @@ test("owner and admin edit a draft item; the edit is saved and shared", async ()
     priceCents: 350,
     categoryId: String(drinks._id),
     included: true,
+    duplicate: null,
   });
 
   const moved = await asAdmin("patch", `/current/items/${Suppe}`).send({ categoryId: String(mains._id), included: false });
@@ -570,8 +730,8 @@ test("owner and admin edit a draft item; the edit is saved and shared", async ()
 
   const seen = await asAdmin("get", "/current");
   assert.deepEqual(seen.body.items, [
-    { id: Cola, title: "Cola 0,3 l", description: "eiskalt", priceCents: 350, categoryId: String(drinks._id), included: true },
-    { id: Suppe, title: "Suppe", description: null, priceCents: 500, categoryId: String(mains._id), included: false },
+    { id: Cola, title: "Cola 0,3 l", description: "eiskalt", priceCents: 350, categoryId: String(drinks._id), included: true, duplicate: null },
+    { id: Suppe, title: "Suppe", description: null, priceCents: 500, categoryId: String(mains._id), included: false, duplicate: null },
   ]);
 
   const cleared = await asOwner("patch", `/current/items/${Cola}`).send({ description: null, included: true });

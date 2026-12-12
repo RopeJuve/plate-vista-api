@@ -19,6 +19,23 @@ const sourceSchema = new Schema(
   { _id: false }
 );
 
+// What confirming does with an item whose title is already on the menu
+// (GLOSSARY.md, Import Draft): an active match is skipped or updated, an
+// archived one restored.
+export const ACTIVE_DUPLICATE_ACTIONS = ["skip", "update"];
+export const DUPLICATE_ACTIONS = [...ACTIVE_DUPLICATE_ACTIONS, "restore"];
+
+// The menu item whose title matches the draft item's, ignoring case and
+// surrounding whitespace, archived ones included.
+const duplicateSchema = new Schema(
+  {
+    menuItemId: { type: Schema.Types.ObjectId, ref: "MenuItem", required: true },
+    archived: { type: Boolean, required: true },
+    action: { type: String, enum: DUPLICATE_ACTIONS, required: true },
+  },
+  { _id: false }
+);
+
 const itemSchema = new Schema(
   {
     title: { type: String, required: true },
@@ -30,6 +47,8 @@ const itemSchema = new Schema(
     categoryId: { type: Schema.Types.ObjectId, ref: "Category", default: null },
     // False when the reviewer left the item out: confirming skips it.
     included: { type: Boolean, default: true },
+    // Null when no menu item has this title.
+    duplicate: { type: duplicateSchema, default: null },
   }
 );
 

@@ -4,7 +4,7 @@
 // Render or in-process, never inside the request (ADR-0005).
 import mongoose from "mongoose";
 import { z } from "zod";
-import ImportDraft, { DRAFT_LIFETIME_MS, SOURCE_KINDS } from "./importDraft.model.js";
+import ImportDraft, { DRAFT_LIFETIME_MS, DUPLICATE_ACTIONS, SOURCE_KINDS } from "./importDraft.model.js";
 import SourceDeletion from "./sourceDeletion.model.js";
 import Category, { CATEGORY_NAME_COLLATION, STATIONS, VAT_RATES, defaultVatRate } from "../categories/category.model.js";
 import MenuItem from "../menu/menuItem.model.js";
@@ -124,13 +124,16 @@ export const serializeDraft = (draft) => ({
   id: String(draft._id),
   status: draft.status,
   sources: draft.sources.map(({ url, kind, bytes, name }) => ({ url, kind, bytes, name })),
-  items: draft.items.map(({ _id, title, description, priceCents, categoryId, included }) => ({
+  items: draft.items.map(({ _id, title, description, priceCents, categoryId, included, duplicate }) => ({
     id: String(_id),
     title,
     description: description ?? null,
     priceCents: priceCents ?? null,
     categoryId: categoryId ? String(categoryId) : null,
     included: included !== false,
+    duplicate: duplicate
+      ? { menuItemId: String(duplicate.menuItemId), archived: duplicate.archived === true, action: duplicate.action }
+      : null,
   })),
   proposedCategories: (draft.proposedCategories || []).map(({ _id, name, station, vatRate, confirmed }) => ({
     id: String(_id),
@@ -142,6 +145,32 @@ export const serializeDraft = (draft) => ({
   createdAt: draft.createdAt,
   expiresAt: draft.expiresAt,
 });
+
+// Titles match ignoring case and surrounding whitespace (GLOSSARY.md, Import
+// Draft).
+const titleKey = (title) => title.trim().toLowerCase();
+
+// The restaurant's menu items, archived ones included, by title key. When two
+// share a key, the active one is the match.
+const menuByTitle = async (restaurantId, session) => {
+  const items = await MenuItem.find({ restaurantId }, "title archived", { session }).lean();
+  const byTitle = new Map();
+  for (const item of items) {
+    const key = titleKey(item.title);
+    const known = byTitle.get(key);
+    if (!known || (known.archived && !item.archived)) byTitle.set(key, item);
+  }
+  return byTitle;
+};
+
+// How a draft item with this title is marked: null when no menu item has it;
+// an active match is skipped by default, an archived one restored.
+const duplicateFor = (menu, title) => {
+  const match = menu.get(titleKey(title));
+  if (!match) return null;
+  const archived = match.archived === true;
+  return { menuItemId: match._id, archived, action: archived ? "restore" : "skip" };
+};
 
 const openFilter = (restaurantId, now = new Date()) => ({
   restaurantId,
@@ -243,6 +272,7 @@ const editItemSchema = z
       .positive("Price must be more than 0"),
     categoryId: objectId,
     included: z.boolean({ error: "Included must be true or false" }),
+    duplicate: z.object({ action: z.enum(DUPLICATE_ACTIONS, { error: "Choose skip or update" }) }).strict(),
   })
   .partial()
   .strict();
@@ -250,10 +280,32 @@ const editItemSchema = z
 const isProposed = (draft, categoryId) =>
   (draft.proposedCategories || []).some((category) => String(category._id) === String(categoryId));
 
+const badDuplicateAction = (message) =>
+  new AppError("VALIDATION", message, 400, { fields: { "duplicate.action": message } });
+
+// The item's duplicate mark after an edit: a new title is matched against the
+// menu again (keeping the chosen action while the match is the same menu item),
+// and the chosen action must fit the match.
+const editedDuplicate = async (restaurantId, item, changes) => {
+  let duplicate = item.duplicate ?? null;
+  if (changes.title !== undefined) {
+    const match = duplicateFor(await menuByTitle(restaurantId), changes.title);
+    const same = match && duplicate && String(match.menuItemId) === String(duplicate.menuItemId);
+    duplicate = same ? { ...match, action: duplicate.action } : match;
+  }
+  const action = changes.duplicate?.action;
+  if (action === undefined) return duplicate;
+  if (!duplicate) throw badDuplicateAction("This item is not on the menu yet");
+  if (duplicate.archived && action !== "restore") throw badDuplicateAction("An archived item can only be restored");
+  if (!duplicate.archived && action === "restore") throw badDuplicateAction("Choose skip or update");
+  return { ...duplicate, action };
+};
+
 // Corrects one item of the open, `ready` draft: its title, description,
 // price, category (an existing one of this restaurant or one the draft
-// proposes) or whether it is left out. Returns the whole draft, as the owner
-// and admins now see it.
+// proposes), whether it is left out, or what confirming does with the menu
+// item of the same title. Returns the whole draft, as the owner and admins now
+// see it.
 export const editDraftItem = async (restaurantId, itemId, input) => {
   const changes = parseOrThrow(editItemSchema, input || {});
   const draft = await ImportDraft.findOne(openFilter(restaurantId)).lean();
@@ -267,8 +319,14 @@ export const editDraftItem = async (restaurantId, itemId, input) => {
     }
   }
   if (!mongoose.Types.ObjectId.isValid(String(itemId))) throw missingItem();
+  const item = draft.items.find((entry) => String(entry._id) === String(itemId));
+  if (!item) throw missingItem();
 
-  const set = Object.fromEntries(Object.entries(changes).map(([field, value]) => [`items.$.${field}`, value]));
+  const { duplicate: _action, ...fields } = changes;
+  if (changes.title !== undefined || changes.duplicate !== undefined) {
+    fields.duplicate = await editedDuplicate(restaurantId, item, changes);
+  }
+  const set = Object.fromEntries(Object.entries(fields).map(([field, value]) => [`items.$.${field}`, value]));
   const saved = await ImportDraft.findOneAndUpdate(
     { _id: draft._id, ...openFilter(restaurantId), status: "ready", "items._id": itemId },
     { $set: set },
@@ -399,9 +457,11 @@ const createProposals = async (restaurantId, draft, session) => {
 
 // Adds the open draft's items, and the proposed categories they use, to the
 // menu and marks it `confirmed`, all in one transaction: on any failure the
-// menu is unchanged and the draft is still `ready`. A title already on the
-// menu is skipped; an archived item with that title is restored with the draft's details. Every added or restored item is
-// in stock, not popular and without image.
+// menu is unchanged and the draft is still `ready`. An item whose title is on
+// the menu (ignoring case and surrounding whitespace) is skipped, unless the
+// reviewer chose to update that menu item's price and description; an
+// archived item with that title is restored with the draft's details. Every
+// added or restored item is in stock, not popular and without image.
 export const confirmCurrentDraft = async (restaurantId) => {
   const draft = await ImportDraft.findOne(openFilter(restaurantId)).lean();
   if (draft?.status !== "ready") throw notReady(draft);
@@ -414,6 +474,10 @@ export const confirmCurrentDraft = async (restaurantId) => {
     counts = { added: 0, updated: 0, restored: 0, skipped: 0 };
     changed = [];
     await createProposals(restaurantId, draft, session);
+    const menu = await menuByTitle(restaurantId, session);
+    // Menu items this confirm already added, updated or restored: another
+    // item with the same title is skipped.
+    const touched = new Set();
     for (const item of chosen(draft)) {
       const fields = {
         description: item.description ?? "",
@@ -424,16 +488,25 @@ export const confirmCurrentDraft = async (restaurantId) => {
         inStock: true,
         archived: false,
       };
-      const existing = await MenuItem.findOne({ restaurantId, title: item.title }).session(session).lean();
+      const key = titleKey(item.title);
+      const existing = menu.get(key);
+      const update = (set) => MenuItem.findOneAndUpdate({ _id: existing._id, restaurantId }, { $set: set }, { new: true, session });
       if (!existing) {
         const [created] = await MenuItem.create([{ restaurantId, title: item.title, ...fields }], { session });
+        menu.set(key, created);
+        touched.add(String(created._id));
         changed.push(created);
         counts.added += 1;
+      } else if (touched.has(String(existing._id))) {
+        counts.skipped += 1;
       } else if (existing.archived) {
-        changed.push(
-          await MenuItem.findOneAndUpdate({ _id: existing._id, restaurantId }, { $set: fields }, { new: true, session })
-        );
+        touched.add(String(existing._id));
+        changed.push(await update(fields));
         counts.restored += 1;
+      } else if (item.duplicate?.action === "update" && String(item.duplicate.menuItemId) === String(existing._id)) {
+        touched.add(String(existing._id));
+        changed.push(await update({ description: fields.description, priceCents: fields.priceCents }));
+        counts.updated += 1;
       } else {
         counts.skipped += 1;
       }
@@ -536,6 +609,8 @@ export const readImportDraft = async (draftId, { now = new Date() } = {}) => {
       categories: categories.map((category) => ({ id: String(category._id), name: category.name })),
     });
     read = cleanItems(raw, categories);
+    const menu = await menuByTitle(draft.restaurantId);
+    for (const item of read.items) item.duplicate = duplicateFor(menu, item.title);
   } catch (error) {
     logger.warn({ ...ids, err: error?.message }, "menu reading failed");
     if (error?.name !== "MenuReaderError") captureException(error);
