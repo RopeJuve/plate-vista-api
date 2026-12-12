@@ -57,9 +57,11 @@ export const signLogoUpload = (restaurantId, now = Date.now()) => {
   return { cloudName, apiKey, folder, timestamp, allowedFormats, maxBytes: LOGO_MAX_BYTES, signature };
 };
 
-export const MENU_SOURCE_FORMATS = ["jpg", "png", "webp"];
-// The largest image the Claude API takes; the browser checks it before uploading.
-export const MENU_SOURCE_MAX_BYTES = 5 * 1024 * 1024;
+// Photos (HEIC is what iPhones take), PDFs and spreadsheets. Cloudinary
+// stores a PDF or HEIC as an image and a spreadsheet as a raw file.
+export const MENU_SOURCE_FORMATS = ["jpg", "png", "webp", "heic", "pdf", "xlsx", "csv"];
+// The browser checks it before uploading; an import refuses a larger source.
+export const MENU_SOURCE_MAX_BYTES = 10 * 1024 * 1024;
 
 export const signMenuSourceUpload = (restaurantId, now = Date.now()) => {
   const { cloudName, apiKey, apiSecret } = credentials();
@@ -72,14 +74,15 @@ export const signMenuSourceUpload = (restaurantId, now = Date.now()) => {
 
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-// True when `url` is an image Cloudinary delivers from `folder` of our cloud,
-// in one of `formats`: what the browser uploaded with our signature.
-export const isUploadIn = (url, { folder, formats }) => {
+// True when `url` is a file Cloudinary delivers from `folder` of our cloud,
+// as one of `resourceTypes` in one of `formats`: what the browser uploaded
+// with our signature.
+export const isUploadIn = (url, { folder, formats, resourceTypes = ["image"] }) => {
   const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
   if (typeof url !== "string" || !cloudName) return false;
   const extensions = formats.includes("jpg") ? [...formats, "jpeg"] : formats;
   return new RegExp(
-    `^https://res\\.cloudinary\\.com/${escapeRegExp(cloudName)}/image/upload/(?:v\\d+/)?` +
+    `^https://res\\.cloudinary\\.com/${escapeRegExp(cloudName)}/(?:${resourceTypes.join("|")})/upload/(?:v\\d+/)?` +
       `${escapeRegExp(folder)}/[^/?#]+\\.(?:${extensions.join("|")})$`,
     "i"
   ).test(url);
@@ -91,6 +94,15 @@ export const publicIdFromUrl = (url) => {
     String(url || "")
   );
   return match ? match[1] : null;
+};
+
+// The URL of a JPEG rendition of an uploaded image, scaled down to fit
+// `maxSide` pixels: .../image/upload/v1712/x/menu.heic ->
+// .../image/upload/c_limit,h_2576,w_2576,q_auto/v1712/x/menu.jpg
+export const jpegRendition = (url, { maxSide }) => {
+  const match = /^(https:\/\/res\.cloudinary\.com\/[^/]+\/image\/upload\/)(.+)\.[a-z0-9]+$/i.exec(String(url || ""));
+  if (!match) return null;
+  return `${match[1]}c_limit,h_${maxSide},w_${maxSide},q_auto/${match[2]}.jpg`;
 };
 
 // .../raw/upload/v1712/plate-vista/abc/imports/menu.pdf -> raw, plate-vista/abc/imports/menu.pdf
