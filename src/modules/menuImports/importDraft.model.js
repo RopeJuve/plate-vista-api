@@ -5,6 +5,10 @@ import { STATIONS, VAT_RATES } from "../categories/category.model.js";
 // A `confirmed` draft is no longer open: its items are on the menu, and the
 // next import replaces it.
 export const DRAFT_STATUSES = ["reading", "ready", "failed", "confirmed"];
+// Why a draft is `failed`: the menu reader found no menu items, Claude could
+// not be used (no API key, or its key, billing or spending limit refused), or
+// the read failed otherwise.
+export const FAILURE_REASONS = ["no_items", "unavailable", "error"];
 // What a Menu Source is (GLOSSARY.md): a photo of the menu, a PDF or a spreadsheet.
 export const SOURCE_KINDS = ["photo", "pdf", "spreadsheet"];
 // An Import Draft not confirmed within this time is discarded (GLOSSARY.md).
@@ -77,6 +81,8 @@ const importDraftSchema = new Schema(
     sources: { type: [sourceSchema], required: true },
     items: { type: [itemSchema], default: [] },
     proposedCategories: { type: [proposedCategorySchema], default: [] },
+    // Set when the draft is `failed`.
+    failureReason: { type: String, enum: FAILURE_REASONS, default: null },
     expiresAt: { type: Date, required: true },
     // Set by the reader that claimed the draft; another reader leaves it alone
     // until this has passed.

@@ -13,6 +13,8 @@ import Employee from "../../src/modules/staff/employee.model.js";
 import Category from "../../src/modules/categories/category.model.js";
 import MenuItem from "../../src/modules/menu/menuItem.model.js";
 import ImportDraft from "../../src/modules/menuImports/importDraft.model.js";
+import MenuImportStart from "../../src/modules/menuImports/menuImportStart.model.js";
+import { capturedLogs, clearCapturedLogs } from "../../src/shared/logger.js";
 import { setMenuReaderClient, setMenuSourceFetch } from "../../src/modules/menuImports/menuReader.js";
 import { menuReading, readImportDraft } from "../../src/modules/menuImports/menuImport.service.js";
 import { setCloudinaryFetch } from "../../src/modules/menuImports/menuImport.service.js";
@@ -417,12 +419,138 @@ test("a read that fails or is refused leaves a failed draft that a new import re
     const failed = await settled(asOwner);
     assert.equal(failed.status, 200);
     assert.equal(failed.body.status, "failed");
+    assert.equal(failed.body.failureReason, "error");
     assert.deepEqual(failed.body.items, []);
   }
   const res = await asOwner("post").send({ sources: [photo(restaurant)] });
   assert.equal(res.status, 202);
-  assert.equal((await settled(asOwner)).body.status, "ready");
+  const ready = await settled(asOwner);
+  assert.equal(ready.body.status, "ready");
+  assert.equal(ready.body.failureReason, null);
   assert.equal((await asOwner("delete", "/current")).status, 204);
+});
+
+test("a read that finds no menu items leaves a draft failed with no_items", async () => {
+  const { restaurant, asOwner } = await place();
+  for (const items of [[], [{ title: "  ", description: null, priceCents: 100, categoryId: null }]]) {
+    claude.replyWith({ items });
+    assert.equal((await asOwner("post").send({ sources: [photo(restaurant)] })).status, 202);
+    const failed = await settled(asOwner);
+    assert.equal(failed.status, 200);
+    assert.equal(failed.body.status, "failed");
+    assert.equal(failed.body.failureReason, "no_items");
+    assert.deepEqual(failed.body.items, []);
+  }
+});
+
+test("a read refused for the key, billing or the spending limit leaves a draft failed as unavailable", async () => {
+  const { restaurant, asOwner } = await place();
+  const outcomes = [
+    { status: 401, type: "authentication_error" },
+    { status: 402, type: "billing_error" },
+    { status: 403, type: "permission_error" },
+    { status: 429, type: "rate_limit_error", errorCode: "enforced_spend_limit_reached" },
+  ];
+  for (const outcome of outcomes) {
+    claude.failNext(outcome);
+    assert.equal((await asOwner("post").send({ sources: [photo(restaurant)] })).status, 202);
+    const failed = await settled(asOwner);
+    assert.equal(failed.body.status, "failed", JSON.stringify(outcome));
+    assert.equal(failed.body.failureReason, "unavailable", JSON.stringify(outcome));
+    await asOwner("delete", "/current");
+  }
+  claude.failNext({ status: 429, type: "rate_limit_error" });
+  assert.equal((await asOwner("post").send({ sources: [photo(restaurant)] })).status, 202);
+  assert.equal((await settled(asOwner)).body.failureReason, "error", "a plain rate limit is a generic failure");
+});
+
+test("a key removed after the import started fails the read as unavailable", async () => {
+  const { restaurant, asOwner } = await place();
+  menuReading.requestReading = () => {};
+  const started = await asOwner("post").send({ sources: [photo(restaurant)] });
+  assert.equal(started.status, 202);
+  const key = process.env.ANTHROPIC_API_KEY;
+  setMenuReaderClient(null);
+  delete process.env.ANTHROPIC_API_KEY;
+  try {
+    await readImportDraft(started.body.id);
+  } finally {
+    if (key !== undefined) process.env.ANTHROPIC_API_KEY = key;
+    setMenuReaderClient(claude);
+  }
+  const failed = await asOwner("get", "/current");
+  assert.equal(failed.body.status, "failed");
+  assert.equal(failed.body.failureReason, "unavailable");
+});
+
+test("without ANTHROPIC_API_KEY starting an import answers 503 MENU_IMPORT_UNAVAILABLE", async () => {
+  const { restaurant, asOwner } = await place();
+  const key = process.env.ANTHROPIC_API_KEY;
+  setMenuReaderClient(null);
+  delete process.env.ANTHROPIC_API_KEY;
+  let res;
+  try {
+    res = await asOwner("post").send({ sources: [photo(restaurant)] });
+  } finally {
+    if (key !== undefined) process.env.ANTHROPIC_API_KEY = key;
+  }
+  assert.equal(res.status, 503, JSON.stringify(res.body));
+  assert.equal(res.body.code, "MENU_IMPORT_UNAVAILABLE");
+  assert.equal(await ImportDraft.countDocuments({ restaurantId: restaurant._id }), 0);
+});
+
+// Starts an import, waits for its read and discards the draft.
+const importOnce = async ({ restaurant, asOwner }, items) => {
+  claude.replyWith({ items });
+  const started = await asOwner("post").send({ sources: [photo(restaurant, randomUUID().slice(0, 8))] });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const read = await settled(asOwner);
+  assert.equal((await asOwner("delete", "/current")).status, 204);
+  return read.body;
+};
+
+test("the 6th import within 24 hours answers 429; imports that found no items don't count", async () => {
+  const kitchen = await place();
+  const pizza = [{ title: "Pizza", description: null, priceCents: 900, categoryId: null }];
+  for (let count = 0; count < 3; count += 1) {
+    assert.equal((await importOnce(kitchen, [])).failureReason, "no_items");
+  }
+  for (let count = 0; count < 5; count += 1) {
+    assert.equal((await importOnce(kitchen, pizza)).status, "ready");
+  }
+  const sixth = await kitchen.asAdmin("post").send({ sources: [photo(kitchen.restaurant)] });
+  assert.equal(sixth.status, 429, JSON.stringify(sixth.body));
+  assert.equal(sixth.body.code, "MENU_IMPORT_LIMIT_REACHED");
+  assert.equal(await ImportDraft.countDocuments({ restaurantId: kitchen.restaurant._id }), 0);
+
+  const other = await place();
+  assert.equal((await importOnce(other, pizza)).status, "ready", "the limit is per restaurant");
+
+  // A day later the first imports no longer count.
+  await MenuImportStart.collection.updateMany(
+    { restaurantId: kitchen.restaurant._id },
+    { $set: { createdAt: new Date(Date.now() - DAY - MINUTE) } }
+  );
+  assert.equal((await importOnce(kitchen, pizza)).status, "ready");
+});
+
+test("a failed draft does not count against nor block a new import, and a failed read logs no file contents", async () => {
+  const { restaurant, asOwner } = await place();
+  const sheet = spreadsheet(restaurant, "geheim", "csv");
+  clearCapturedLogs();
+  for (const fail of [() => claude.replyWith({ items: [] }), () => claude.failNext(), () => claude.failNext({ status: 401, type: "authentication_error" })]) {
+    fail();
+    assert.equal((await asOwner("post").send({ sources: [sheet] })).status, 202);
+    assert.equal((await settled(asOwner)).body.status, "failed");
+  }
+  const logs = JSON.stringify(capturedLogs);
+  for (const reason of ["no_items", "error", "unavailable"]) {
+    assert.ok(logs.includes(`"reason":"${reason}"`), `the ${reason} failure is logged`);
+  }
+  for (const content of ["Pils", "Titel", "4,20"]) assert.equal(logs.includes(content), false, content);
+  claude.replyWith({ items: [{ title: "Pils 0,5 l", description: null, priceCents: 420, categoryId: null }] });
+  assert.equal((await asOwner("post").send({ sources: [sheet] })).status, 202);
+  assert.equal((await settled(asOwner)).body.status, "ready");
 });
 
 test("an expired draft is not open: GET finds nothing and a new import can start", async () => {
@@ -979,7 +1107,9 @@ test("the sweep expires a draft not confirmed within 7 days and deletes its sour
   assert.equal((await asOwner("get", "/current")).status, 200, "still open after 6 days");
   assert.deepEqual(ours(), []);
 
-  await sweepAt(new Date(Date.now() + 7 * DAY + MINUTE));
+  // One sweep expires a batch; the other tests' drafts may need more than one.
+  const later = new Date(Date.now() + 7 * DAY + MINUTE);
+  while ((await sweepAt(later)).expired > 0);
   assert.deepEqual(ours(), [publicId(source)]);
   assert.equal(await ImportDraft.countDocuments({ restaurantId: restaurant._id }), 0);
   assert.equal((await asOwner("post").send({ sources: [photo(restaurant, "new")] })).status, 202);

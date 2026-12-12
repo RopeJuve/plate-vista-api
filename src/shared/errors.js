@@ -43,6 +43,10 @@ export const ErrorCodes = {
   IMPORT_DRAFT_PRICE_MISSING: "IMPORT_DRAFT_PRICE_MISSING",
   // An item of the Import Draft that is not left out uses a proposed category whose Station and VAT Rate are not confirmed yet.
   IMPORT_DRAFT_CATEGORY_UNCONFIRMED: "IMPORT_DRAFT_CATEGORY_UNCONFIRMED",
+  // The restaurant started 5 Menu Imports in the last 24 hours (ADR-0009); one that found no items does not count.
+  MENU_IMPORT_LIMIT_REACHED: "MENU_IMPORT_LIMIT_REACHED",
+  // Menu Import cannot reach Claude: the server has no API key (ADR-0009).
+  MENU_IMPORT_UNAVAILABLE: "MENU_IMPORT_UNAVAILABLE",
   INTERNAL: "INTERNAL",
 };
 
@@ -86,6 +90,8 @@ export const STATUS_BY_CODE = {
   IMPORT_DRAFT_OPEN: 409,
   IMPORT_DRAFT_PRICE_MISSING: 409,
   IMPORT_DRAFT_CATEGORY_UNCONFIRMED: 409,
+  MENU_IMPORT_LIMIT_REACHED: 429,
+  MENU_IMPORT_UNAVAILABLE: 503,
   INTERNAL: 500,
 };
 

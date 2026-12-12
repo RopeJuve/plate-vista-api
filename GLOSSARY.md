@@ -44,7 +44,7 @@ Where a menu item is prepared and its orders are worked: the bar or the kitchen.
 _Avoid_: Department, area
 
 **Menu Import**:
-Adding many menu items at once from one or more menu sources, run by the owner or an admin. It produces an import draft, and nothing reaches the menu until they confirm it. A menu listing one item at several sizes becomes one menu item per size.
+Adding many menu items at once from one or more menu sources, run by the owner or an admin. It produces an import draft, and nothing reaches the menu until they confirm it. A menu listing one item at several sizes becomes one menu item per size. A restaurant can start at most 5 menu imports in 24 hours; one whose menu reader found no menu items does not count. A draft whose reading found no items, could not reach the menu reader (no API key or spending limit reached), or failed otherwise is failed with that reason; it stays visible until the next menu import replaces it.
 _Avoid_: Product import, bulk upload, menu scan
 
 **Import Draft**:

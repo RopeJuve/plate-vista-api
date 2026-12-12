@@ -5,12 +5,16 @@
 //   const fake = createFakeClaude();
 //   fake.replyWith({ items: [...] });   // what Claude reads off the menu next
 //   fake.refuseNext();                  // the next read ends with stop_reason "refusal"
-//   fake.failNext();                    // the next read throws as the SDK does on an API error
+//   fake.failNext();                    // the next read throws as the SDK does on an API error (529 overloaded)
+//   fake.failNext({ status: 429, type: "rate_limit_error", errorCode: "enforced_spend_limit_reached" })
+//                                       // ... on that API error: the SDK's APIError has status, type and
+//                                       // errorCode (the body's error.details.error_code, or null)
 //   fake.hold();                        // reads wait until fake.release()
 //   fake.calls;                         // [params, ...] for every request sent
 
 export const createFakeClaude = () => {
-  let reply = { items: [] };
+  // Until replyWith, every read finds one menu item.
+  let reply = { items: [{ title: "Pizza Margherita", description: null, priceCents: 900, categoryId: null, proposedCategory: null }] };
   let next = null;
   let gate = null;
   const calls = [];
@@ -30,9 +34,11 @@ export const createFakeClaude = () => {
     if (gate) await gate.promise;
     const outcome = next;
     next = null;
-    if (outcome === "fail") {
-      const error = new Error("529 overloaded_error");
-      error.status = 529;
+    if (outcome?.fail) {
+      const { status, type, errorCode = null } = outcome.fail;
+      const error = new Error(`${status} ${type}`);
+      error.name = "APIError";
+      Object.assign(error, { status, type, errorCode });
       throw error;
     }
     if (outcome === "refuse") {
@@ -60,8 +66,8 @@ export const createFakeClaude = () => {
     refuseNext: () => {
       next = "refuse";
     },
-    failNext: () => {
-      next = "fail";
+    failNext: ({ status = 529, type = "overloaded_error", errorCode } = {}) => {
+      next = { fail: { status, type, errorCode } };
     },
     hold: () => {
       let release;
