@@ -220,11 +220,14 @@ export const menuReading = {
 };
 
 // Each restaurant starts at most IMPORT_LIMIT Menu Imports in 24 hours, so
-// one cannot use up the shared Claude budget (ADR-0009).
-const assertUnderImportLimit = async (restaurantId) => {
+// one cannot use up the shared Claude budget (ADR-0009). The start is recorded
+// first and then counted, so concurrent starts cannot all slip under the limit.
+const recordImportStart = async (restaurantId, draftId) => {
+  const start = await MenuImportStart.create({ restaurantId, draftId });
   const since = new Date(Date.now() - IMPORT_LIMIT_WINDOW_MS);
   const started = await MenuImportStart.countDocuments({ restaurantId, createdAt: { $gt: since } });
-  if (started >= IMPORT_LIMIT) {
+  if (started > IMPORT_LIMIT) {
+    await MenuImportStart.deleteOne({ _id: start._id, restaurantId });
     throw new AppError(
       "MENU_IMPORT_LIMIT_REACHED",
       `A restaurant can start at most ${IMPORT_LIMIT} menu imports in 24 hours; try again later`,
@@ -232,6 +235,7 @@ const assertUnderImportLimit = async (restaurantId) => {
       { limit: IMPORT_LIMIT }
     );
   }
+  return start;
 };
 
 export const startMenuImport = async (restaurantId, input) => {
@@ -243,7 +247,6 @@ export const startMenuImport = async (restaurantId, input) => {
     throw new AppError("VALIDATION", message, 400, { fields: { [`sources.${outside}.url`]: message } });
   }
   assertMenuReaderConfigured();
-  await assertUnderImportLimit(restaurantId);
 
   // A failed, confirmed or expired draft is no longer open: it makes way for
   // this one. A confirmed draft's sources were queued when it was confirmed.
@@ -255,7 +258,7 @@ export const startMenuImport = async (restaurantId, input) => {
   // Counted before the draft exists, so a start that is refused for an open
   // draft takes its count back.
   const draftId = new mongoose.Types.ObjectId();
-  const start = await MenuImportStart.create({ restaurantId, draftId });
+  const start = await recordImportStart(restaurantId, draftId);
   let draft;
   try {
     draft = await ImportDraft.create({
