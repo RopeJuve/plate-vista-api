@@ -5,7 +5,8 @@ import { STATIONS, VAT_RATES } from "../categories/category.model.js";
 // A `confirmed` draft is no longer open: its items are on the menu, and the
 // next import replaces it.
 export const DRAFT_STATUSES = ["reading", "ready", "failed", "confirmed"];
-export const SOURCE_KINDS = ["photo"];
+// What a Menu Source is (GLOSSARY.md): a photo of the menu, a PDF or a spreadsheet.
+export const SOURCE_KINDS = ["photo", "pdf", "spreadsheet"];
 // An Import Draft not confirmed within this time is discarded (GLOSSARY.md).
 export const DRAFT_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -15,6 +16,8 @@ const sourceSchema = new Schema(
     kind: { type: String, enum: SOURCE_KINDS, required: true },
     bytes: { type: Number, required: true },
     name: { type: String, required: true },
+    // A PDF's page count, as Cloudinary reported it on upload.
+    pages: { type: Number },
   },
   { _id: false }
 );

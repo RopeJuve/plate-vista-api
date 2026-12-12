@@ -19,7 +19,6 @@ import {
   destroyUpload,
   importsFolder,
   isUploadIn,
-  MENU_SOURCE_FORMATS,
   MENU_SOURCE_MAX_BYTES,
 } from "../../shared/cloudinary.js";
 
@@ -27,20 +26,37 @@ import {
 export const READ_LOCK_MS = 10 * 60 * 1000;
 // After this many readers claimed a draft and none saved, the sweep marks it `failed`.
 export const MAX_READ_ATTEMPTS = 3;
+// The limits of one import, checked before anything is read.
 const MAX_SOURCES = 10;
+const MAX_PDF_PAGES = 10;
+
+// Where Cloudinary keeps each kind of Menu Source, and in which formats: a
+// PDF or HEIC photo is an image, a spreadsheet a raw file.
+const SOURCE_UPLOADS = {
+  photo: { resourceTypes: ["image"], formats: ["jpg", "png", "webp", "heic"] },
+  pdf: { resourceTypes: ["image"], formats: ["pdf"] },
+  spreadsheet: { resourceTypes: ["raw"], formats: ["xlsx", "csv"] },
+};
 
 const startSchema = z.object({
   sources: z
     .array(
-      z.object({
-        url: z.string().min(1),
-        kind: z.enum(SOURCE_KINDS),
-        bytes: z.number().int().positive().max(MENU_SOURCE_MAX_BYTES),
-        name: z.string().trim().min(1).max(200),
-      })
+      z
+        .object({
+          url: z.string().min(1),
+          kind: z.enum(SOURCE_KINDS),
+          bytes: z.number().int().positive().max(MENU_SOURCE_MAX_BYTES, "A menu source can be at most 10 MB"),
+          name: z.string().trim().min(1).max(200),
+          pages: z.number().int().positive().max(MAX_PDF_PAGES, `A PDF can have at most ${MAX_PDF_PAGES} pages`).optional(),
+        })
+        .refine((source) => source.kind !== "pdf" || source.pages !== undefined, {
+          message: "Give the PDF's page count",
+          path: ["pages"],
+        })
+        .transform(({ pages, ...source }) => (source.kind === "pdf" ? { ...source, pages } : source))
     )
-    .min(1, "Add at least one menu photo")
-    .max(MAX_SOURCES, `Add at most ${MAX_SOURCES} menu photos`),
+    .min(1, "Add at least one menu source")
+    .max(MAX_SOURCES, `Add at most ${MAX_SOURCES} menu sources`),
 });
 
 let cloudinaryFetch;
@@ -123,7 +139,13 @@ const removeDraft = async (filter) => {
 export const serializeDraft = (draft) => ({
   id: String(draft._id),
   status: draft.status,
-  sources: draft.sources.map(({ url, kind, bytes, name }) => ({ url, kind, bytes, name })),
+  sources: draft.sources.map(({ url, kind, bytes, name, pages }) => ({
+    url,
+    kind,
+    bytes,
+    name,
+    ...(kind === "pdf" ? { pages } : {}),
+  })),
   items: draft.items.map(({ _id, title, description, priceCents, categoryId, included, duplicate }) => ({
     id: String(_id),
     title,
@@ -198,11 +220,10 @@ export const menuReading = {
 export const startMenuImport = async (restaurantId, input) => {
   const { sources } = parseOrThrow(startSchema, input || {});
   const folder = importsFolder(restaurantId);
-  const outside = sources.findIndex((source) => !isUploadIn(source.url, { folder, formats: MENU_SOURCE_FORMATS }));
+  const outside = sources.findIndex((source) => !isUploadIn(source.url, { folder, ...SOURCE_UPLOADS[source.kind] }));
   if (outside !== -1) {
-    throw new AppError("VALIDATION", "Upload the menu photos here", 400, {
-      fields: { [`sources.${outside}.url`]: "Upload the menu photos here" },
-    });
+    const message = `Upload the menu sources here, as ${SOURCE_UPLOADS[sources[outside].kind].formats.join(", ")}`;
+    throw new AppError("VALIDATION", message, 400, { fields: { [`sources.${outside}.url`]: message } });
   }
   assertMenuReaderConfigured();
 

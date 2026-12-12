@@ -6,6 +6,9 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { AppError } from "../../shared/errors.js";
 import { MENU_READER_DEFAULT_MODEL } from "../../config/env.js";
+import { sourceBlocks } from "./sourceBlocks.js";
+
+export { setMenuSourceFetch } from "./sourceBlocks.js";
 
 let clientOverride = null;
 let defaultClient = null;
@@ -44,7 +47,7 @@ export class MenuReaderError extends Error {
   }
 }
 
-const INSTRUCTIONS = `You read photos of a restaurant's menu card and list the menu items printed on it.
+const INSTRUCTIONS = `You read a restaurant's menu, given as photos, PDFs or spreadsheets, and list the menu items on it.
 
 Rules:
 - Copy only what is printed. Never invent or complete a description or a price. When the menu shows no description, description is null; when it shows no price, priceCents is null.
@@ -54,7 +57,8 @@ Rules:
 - Headings such as "Drinks" or "Pizza" are categories, not items. Never list a heading as an item.
 - For each item, suggest the existing category whose name or meaning fits the heading the item is listed under, including across languages (a "Getränke" heading fits a "Drinks" category). Use its id. When no existing category fits, categoryId is null and proposedCategory names a new category for the heading, in the menu's language, with station "bar" for drinks and "kitchen" for food. When an existing category fits, proposedCategory is null.
 - Keep the menu's language. Do not translate titles or descriptions.
-- When the photos show no menu items, return an empty list.`;
+- A spreadsheet comes as text, one line per row with cells separated by tabs, under the name of its sheet. Its layout is free: read headings, items, descriptions and prices from where they are.
+- When the sources show no menu items, return an empty list.`;
 
 // What Claude must answer (structured outputs).
 const EXTRACTION_SCHEMA = {
@@ -93,20 +97,23 @@ const EXTRACTION_SCHEMA = {
   additionalProperties: false,
 };
 
-// A Cloudinary URL Claude fetches itself. A data: URL (the contract test's
-// tiny image) is sent inline.
-const imageBlock = (url) => {
-  const inline = /^data:(image\/[a-z]+);base64,(.+)$/.exec(url);
-  if (inline) return { type: "image", source: { type: "base64", media_type: inline[1], data: inline[2] } };
-  return { type: "image", source: { type: "url", url } };
-};
-
 export const menuReaderModel = () => process.env.MENU_READER_MODEL || MENU_READER_DEFAULT_MODEL;
 
-// sources: [{ url }]; categories: [{ id, name }]. Resolves to the items array
-// Claude wrote; throws MenuReaderError when there is none to give, and the
-// SDK's errors when the call itself fails.
+// A source that cannot be sent fails the read like a reply that cannot be used.
+const blocksFor = async (sources) => {
+  try {
+    return await sourceBlocks(sources);
+  } catch (error) {
+    if (error?.name === "MenuSourceError") throw new MenuReaderError(error.message);
+    throw error;
+  }
+};
+
+// sources: [{ url, name, bytes }]; categories: [{ id, name }]. Resolves to the
+// items array Claude wrote; throws MenuReaderError when there is none to give,
+// and the SDK's errors when the call itself fails.
 export const readMenu = async ({ sources, categories }) => {
+  const content = await blocksFor(sources);
   const stream = client().beta.messages.stream({
     model: menuReaderModel(),
     max_tokens: 64000,
@@ -120,10 +127,10 @@ export const readMenu = async ({ sources, categories }) => {
       {
         role: "user",
         content: [
-          ...sources.map((source) => imageBlock(source.url)),
+          ...content,
           {
             type: "text",
-            text: `The restaurant's existing categories:\n${JSON.stringify(categories)}\n\nList the menu items on these photos.`,
+            text: `The restaurant's existing categories:\n${JSON.stringify(categories)}\n\nList the menu items in these menu sources.`,
           },
         ],
       },

@@ -49,3 +49,15 @@ test(`the menu reader's request is accepted by ${menuReaderModel()} and answers 
     assert.ok(item.priceCents === null || Number.isInteger(item.priceCents));
   }
 });
+
+test(`the menu reader's request with a spreadsheet is accepted by ${menuReaderModel()} and reads its rows`, { skip, timeout: 300000 }, async () => {
+  const csv = "Titel;Beschreibung;Preis\nPils 0,5 l;;4,20\nSchnitzel;mit Pommes;14,50\n";
+  const items = await readMenu({
+    sources: [{ url: `data:text/csv;base64,${Buffer.from(csv).toString("base64")}`, name: "karte.csv" }],
+    categories: [{ id: "507f1f77bcf86cd799439011", name: "Drinks" }],
+  });
+  assert.deepEqual(
+    items.map((item) => [item.title, item.priceCents]).sort(),
+    [["Pils 0,5 l", 420], ["Schnitzel", 1450]]
+  );
+});
