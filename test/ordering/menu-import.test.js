@@ -13,11 +13,12 @@ import Employee from "../../src/modules/staff/employee.model.js";
 import Category from "../../src/modules/categories/category.model.js";
 import MenuItem from "../../src/modules/menu/menuItem.model.js";
 import ImportDraft from "../../src/modules/menuImports/importDraft.model.js";
-import { setMenuReaderClient } from "../../src/modules/menuImports/menuReader.js";
+import { setMenuReaderClient, setMenuSourceFetch } from "../../src/modules/menuImports/menuReader.js";
 import { menuReading, readImportDraft } from "../../src/modules/menuImports/menuImport.service.js";
 import { setCloudinaryFetch } from "../../src/modules/menuImports/menuImport.service.js";
 import { createMenuImportSweep } from "../../src/jobs/menuImportSweep.js";
 import { createFakeClaude } from "../support/fakeClaude.js";
+import { xlsx } from "../support/xlsx.js";
 
 const CLOUDINARY = {
   CLOUDINARY_CLOUD_NAME: "demo",
@@ -35,10 +36,20 @@ let claude;
 let destroyed;
 let cloudinaryDown;
 const fakeCloudinaryFetch = async (url, init) => {
-  assert.match(url, /^https:\/\/api\.cloudinary\.com\/v1_1\/demo\/image\/destroy$/);
+  assert.match(url, /^https:\/\/api\.cloudinary\.com\/v1_1\/demo\/(image|raw)\/destroy$/);
   if (cloudinaryDown) return { ok: false, status: 503 };
   destroyed.push(init.body.get("public_id"));
   return { ok: true, status: 200 };
+};
+// The spreadsheets the menu reader downloaded; each URL serves a small
+// spreadsheet of its kind.
+let downloaded;
+const fakeSourceFetch = async (url) => {
+  downloaded.push(url);
+  const body = url.endsWith(".csv")
+    ? Buffer.from("Titel;Preis\nPils 0,5 l;4,20\n")
+    : xlsx([{ name: "Getränke", rows: [["Pils 0,5 l", 4.2]] }]);
+  return { ok: true, status: 200, arrayBuffer: async () => Uint8Array.from(body).buffer };
 };
 // A photo's public id: its path in the cloud, without version and extension.
 const publicId = (source) => source.url.replace(/^.*\/v1712\//, "").replace(/\.[a-z]+$/, "");
@@ -91,6 +102,22 @@ const photo = (restaurant, name = "p1", ext = "jpg") => ({
   bytes: 120000,
   name: `${name}.${ext}`,
 });
+// Cloudinary stores a PDF as an image and reports its pages.
+const pdf = (restaurant, name = "karte", pages = 2) => ({
+  url: `https://res.cloudinary.com/demo/image/upload/v1712/plate-vista/${restaurant._id}/imports/${name}.pdf`,
+  kind: "pdf",
+  bytes: 800000,
+  name: `${name}.pdf`,
+  pages,
+});
+// Cloudinary stores a spreadsheet as a raw file, keeping its extension.
+const spreadsheet = (restaurant, name = "karte", ext = "xlsx") => ({
+  url: `https://res.cloudinary.com/demo/raw/upload/v1712/plate-vista/${restaurant._id}/imports/${name}.${ext}`,
+  kind: "spreadsheet",
+  bytes: 9000,
+  name: `${name}.${ext}`,
+});
+const MB = 1024 * 1024;
 
 // A draft's items as Claude's reply gives them: each has an id, starts
 // included and matches no menu item.
@@ -132,22 +159,26 @@ test.beforeEach(() => {
   destroyed = [];
   cloudinaryDown = false;
   setCloudinaryFetch(fakeCloudinaryFetch);
+  downloaded = [];
+  setMenuSourceFetch(fakeSourceFetch);
 });
 
 test.after(async () => {
   setMenuReaderClient(null);
+  setMenuSourceFetch(null);
   setCloudinaryFetch(null);
   await disconnectDatabase();
   await replset?.stop();
 });
 
-test("owner and admin get an upload signature for the restaurant's imports folder, photos only", async () => {
+test("owner and admin get an upload signature for the restaurant's imports folder: photos, PDFs and spreadsheets up to 10 MB", async () => {
   const { restaurant, asOwner, asAdmin } = await place();
   for (const as of [asOwner, asAdmin]) {
     const res = await as("post", "/upload-signature");
     assert.equal(res.status, 200, JSON.stringify(res.body));
     assert.equal(res.body.folder, `plate-vista/${restaurant._id}/imports`);
-    assert.equal(res.body.allowedFormats, "jpg,png,webp");
+    assert.equal(res.body.allowedFormats, "jpg,png,webp,heic,pdf,xlsx,csv");
+    assert.equal(res.body.maxBytes, 10 * MB);
     assert.equal(res.body.cloudName, "demo");
     assert.match(res.body.signature, /^[a-f0-9]{40}$/);
   }
@@ -208,6 +239,63 @@ test("an import starts as reading and becomes ready with the items Claude read",
   assert.deepEqual(images, sources.map((source) => source.url));
   const text = content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
   assert.ok(text.includes(String(drinks._id)) && text.includes("Mains"), "the reader is told the categories");
+});
+
+test("an import from a PDF, an XLSX, a CSV or a HEIC photo becomes ready", async () => {
+  for (const sourceOf of [
+    (restaurant) => pdf(restaurant),
+    (restaurant) => spreadsheet(restaurant, "karte", "xlsx"),
+    (restaurant) => spreadsheet(restaurant, "karte", "csv"),
+    (restaurant) => photo(restaurant, "IMG_0001", "heic"),
+  ]) {
+    const { restaurant, asOwner } = await place();
+    const source = sourceOf(restaurant);
+    claude.replyWith({ items: [{ title: "Pils 0,5 l", description: null, priceCents: 420, categoryId: null }] });
+    const started = await asOwner("post").send({ sources: [source] });
+    assert.equal(started.status, 202, `${source.url}: ${JSON.stringify(started.body)}`);
+    assert.deepEqual(started.body.sources, [source]);
+    const ready = await settled(asOwner);
+    assert.equal(ready.body.status, "ready", source.url);
+    assert.deepEqual(asRead(ready.body.items), [{ title: "Pils 0,5 l", description: null, priceCents: 420, categoryId: null }]);
+    assert.equal((await asOwner("delete", "/current")).status, 204);
+  }
+  assert.equal(claude.calls.length, 4);
+  assert.equal(downloaded.length, 2, "the reader downloads the spreadsheets only");
+});
+
+test("too many sources, a source over 10 MB, a PDF over 10 pages or an unsupported type is refused before reading", async () => {
+  const { restaurant, asOwner } = await place();
+  const refused = {
+    "11 sources": Array.from({ length: 11 }, (_, i) => photo(restaurant, `p${i}`)),
+    "a photo over 10 MB": [{ ...photo(restaurant), bytes: 10 * MB + 1 }],
+    "a spreadsheet over 10 MB": [{ ...spreadsheet(restaurant), bytes: 10 * MB + 1 }],
+    "a PDF over 10 pages": [pdf(restaurant, "long", 11)],
+    "a PDF without its pages": [{ ...pdf(restaurant), pages: undefined }],
+    "a GIF": [photo(restaurant, "p1", "gif")],
+    "a Word file": [{ ...spreadsheet(restaurant), url: spreadsheet(restaurant).url.replace(".xlsx", ".docx") }],
+    "an old Excel file": [spreadsheet(restaurant, "karte", "xls")],
+    "a spreadsheet stored as an image": [{ ...spreadsheet(restaurant), url: spreadsheet(restaurant).url.replace("/raw/", "/image/") }],
+    "a PDF stored as a raw file": [{ ...pdf(restaurant), url: pdf(restaurant).url.replace("/image/", "/raw/") }],
+    "a photo called a spreadsheet": [{ ...photo(restaurant), kind: "spreadsheet" }],
+    "a PDF called a photo": [{ ...pdf(restaurant), kind: "photo" }],
+  };
+  for (const [what, sources] of Object.entries(refused)) {
+    const res = await asOwner("post").send({ sources });
+    assert.equal(res.status, 400, `${what}: ${JSON.stringify(res.body)}`);
+    assert.equal(res.body.code, "VALIDATION", what);
+  }
+  assert.equal(await ImportDraft.countDocuments({ restaurantId: restaurant._id }), 0);
+  assert.equal(claude.calls.length, 0);
+  assert.deepEqual(downloaded, []);
+
+  const atTheLimits = [
+    ...Array.from({ length: 8 }, (_, i) => ({ ...photo(restaurant, `p${i}`), bytes: 10 * MB })),
+    pdf(restaurant, "long", 10),
+    spreadsheet(restaurant),
+  ];
+  assert.equal((await asOwner("post").send({ sources: atTheLimits })).status, 202);
+  assert.equal((await settled(asOwner)).body.status, "ready");
+  assert.equal((await asOwner("delete", "/current")).status, 204);
 });
 
 test("the model comes from configuration", async () => {
@@ -334,6 +422,7 @@ test("a read that fails or is refused leaves a failed draft that a new import re
   const res = await asOwner("post").send({ sources: [photo(restaurant)] });
   assert.equal(res.status, 202);
   assert.equal((await settled(asOwner)).body.status, "ready");
+  assert.equal((await asOwner("delete", "/current")).status, 204);
 });
 
 test("an expired draft is not open: GET finds nothing and a new import can start", async () => {
