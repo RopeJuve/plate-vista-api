@@ -6,6 +6,7 @@ import mongoose from "mongoose";
 import { z } from "zod";
 import ImportDraft, { DRAFT_LIFETIME_MS, DUPLICATE_ACTIONS, SOURCE_KINDS } from "./importDraft.model.js";
 import SourceDeletion from "./sourceDeletion.model.js";
+import MenuImportStart, { IMPORT_LIMIT, IMPORT_LIMIT_WINDOW_MS } from "./menuImportStart.model.js";
 import Category, { CATEGORY_NAME_COLLATION, STATIONS, VAT_RATES, defaultVatRate } from "../categories/category.model.js";
 import MenuItem from "../menu/menuItem.model.js";
 import { publishMenuItem } from "../menu/menu.service.js";
@@ -139,6 +140,7 @@ const removeDraft = async (filter) => {
 export const serializeDraft = (draft) => ({
   id: String(draft._id),
   status: draft.status,
+  failureReason: draft.status === "failed" ? (draft.failureReason ?? "error") : null,
   sources: draft.sources.map(({ url, kind, bytes, name, pages }) => ({
     url,
     kind,
@@ -217,6 +219,21 @@ export const menuReading = {
   },
 };
 
+// Each restaurant starts at most IMPORT_LIMIT Menu Imports in 24 hours, so
+// one cannot use up the shared Claude budget (ADR-0009).
+const assertUnderImportLimit = async (restaurantId) => {
+  const since = new Date(Date.now() - IMPORT_LIMIT_WINDOW_MS);
+  const started = await MenuImportStart.countDocuments({ restaurantId, createdAt: { $gt: since } });
+  if (started >= IMPORT_LIMIT) {
+    throw new AppError(
+      "MENU_IMPORT_LIMIT_REACHED",
+      `A restaurant can start at most ${IMPORT_LIMIT} menu imports in 24 hours; try again later`,
+      undefined,
+      { limit: IMPORT_LIMIT }
+    );
+  }
+};
+
 export const startMenuImport = async (restaurantId, input) => {
   const { sources } = parseOrThrow(startSchema, input || {});
   const folder = importsFolder(restaurantId);
@@ -226,6 +243,7 @@ export const startMenuImport = async (restaurantId, input) => {
     throw new AppError("VALIDATION", message, 400, { fields: { [`sources.${outside}.url`]: message } });
   }
   assertMenuReaderConfigured();
+  await assertUnderImportLimit(restaurantId);
 
   // A failed, confirmed or expired draft is no longer open: it makes way for
   // this one. A confirmed draft's sources were queued when it was confirmed.
@@ -234,15 +252,21 @@ export const startMenuImport = async (restaurantId, input) => {
     $or: [{ status: { $in: ["failed", "confirmed"] } }, { expiresAt: { $lte: new Date() } }],
   });
 
+  // Counted before the draft exists, so a start that is refused for an open
+  // draft takes its count back.
+  const draftId = new mongoose.Types.ObjectId();
+  const start = await MenuImportStart.create({ restaurantId, draftId });
   let draft;
   try {
     draft = await ImportDraft.create({
+      _id: draftId,
       restaurantId,
       status: "reading",
       sources,
       expiresAt: new Date(Date.now() + DRAFT_LIFETIME_MS),
     });
   } catch (error) {
+    await MenuImportStart.deleteOne({ _id: start._id, restaurantId });
     if (isDuplicateKey(error)) {
       throw new AppError("IMPORT_DRAFT_OPEN", "A menu import is already open; discard it to start another");
     }
@@ -633,9 +657,23 @@ export const readImportDraft = async (draftId, { now = new Date() } = {}) => {
     const menu = await menuByTitle(draft.restaurantId);
     for (const item of read.items) item.duplicate = duplicateFor(menu, item.title);
   } catch (error) {
-    logger.warn({ ...ids, err: error?.message }, "menu reading failed");
-    if (error?.name !== "MenuReaderError") captureException(error);
-    return save({ status: "failed" });
+    const reason = error?.name === "MenuReaderUnavailableError" ? "unavailable" : "error";
+    const ours = ["MenuReaderError", "MenuReaderUnavailableError"].includes(error?.name);
+    // What went wrong, never the error object itself: it could carry what was
+    // read from the Menu Sources. Only the reader's own messages are kept.
+    logger.warn(
+      { ...ids, reason, err: ours ? error.message : error?.name, status: error?.status },
+      "menu reading failed"
+    );
+    if (!ours) captureException(error);
+    return save({ status: "failed", failureReason: reason });
+  }
+  if (read.items.length === 0) {
+    logger.info({ ...ids, reason: "no_items" }, "menu reading failed");
+    const saved = await save({ status: "failed", failureReason: "no_items" });
+    // A read that found nothing does not count towards the daily limit.
+    if (saved) await MenuImportStart.deleteOne({ restaurantId: draft.restaurantId, draftId: draft._id });
+    return saved;
   }
   return save({ status: "ready", ...read });
 };
@@ -690,7 +728,7 @@ export const sweepMenuImports = async ({ now = new Date(), limit = 20 } = {}) =>
   };
   const { modifiedCount: failed } = await ImportDraft.updateMany(
     { ...stuck, readAttempts: { $gte: MAX_READ_ATTEMPTS } },
-    { $set: { status: "failed", readLockedUntil: null } }
+    { $set: { status: "failed", failureReason: "error", readLockedUntil: null } }
   ).setOptions({ skipTenant: true });
   if (failed > 0) logger.warn({ count: failed }, "menu readings gave up after repeated timeouts");
 

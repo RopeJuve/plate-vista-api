@@ -19,12 +19,20 @@ export const setMenuReaderClient = (client) => {
   clientOverride = client;
 };
 
-const notConfigured = () => new AppError("INTERNAL", "Menu import is not set up on this server", 503);
+// Why a read could not reach Claude at all: no API key, or Claude refused the
+// key, its billing or its spending limit (ADR-0009). Menu Import is
+// unavailable until someone fixes that; reading again does not help.
+export class MenuReaderUnavailableError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "MenuReaderUnavailableError";
+  }
+}
 
 const client = () => {
   if (clientOverride) return clientOverride;
   const key = process.env.ANTHROPIC_API_KEY;
-  if (!key) throw notConfigured();
+  if (!key) throw new MenuReaderUnavailableError("ANTHROPIC_API_KEY is not set");
   if (!defaultClient || defaultClientKey !== key) {
     defaultClient = new Anthropic({ apiKey: key });
     defaultClientKey = key;
@@ -35,8 +43,26 @@ const client = () => {
 // Throws unless the server can reach Claude, so an import is refused up front
 // rather than failing in the background.
 export const assertMenuReaderConfigured = () => {
-  client();
+  try {
+    client();
+  } catch (error) {
+    if (error?.name !== "MenuReaderUnavailableError") throw error;
+    throw new AppError("MENU_IMPORT_UNAVAILABLE", "Menu import is not available on this server");
+  }
 };
+
+// API errors that mean the key cannot be used: a bad or revoked key (401), a
+// billing problem (402), a key without access (403), or a spending limit
+// reached, which the API marks with an error code (docs/third-party-apis.md).
+const UNAVAILABLE_STATUSES = new Set([401, 402, 403]);
+const SPEND_LIMIT_CODES = new Set([
+  "enforced_spend_limit_reached",
+  "contract_spend_limit_reached",
+  "linked_organization_spend_limit_reached",
+  "organization_on_hold",
+]);
+const isUnavailable = (error) =>
+  UNAVAILABLE_STATUSES.has(error?.status) || SPEND_LIMIT_CODES.has(error?.errorCode);
 
 // Why a read gave no items: Claude declined, ran out of room, or answered
 // something that is not the extraction schema.
@@ -109,11 +135,7 @@ const blocksFor = async (sources) => {
   }
 };
 
-// sources: [{ url, name, bytes }]; categories: [{ id, name }]. Resolves to the
-// items array Claude wrote; throws MenuReaderError when there is none to give,
-// and the SDK's errors when the call itself fails.
-export const readMenu = async ({ sources, categories }) => {
-  const content = await blocksFor(sources);
+const ask = (content, categories) => {
   const stream = client().beta.messages.stream({
     model: menuReaderModel(),
     max_tokens: 64000,
@@ -136,7 +158,10 @@ export const readMenu = async ({ sources, categories }) => {
       },
     ],
   });
-  const message = await stream.finalMessage();
+  return stream.finalMessage();
+};
+
+const itemsOf = (message) => {
   if (message.stop_reason === "refusal") {
     throw new MenuReaderError(`Claude declined to read the menu (${message.stop_details?.category ?? "no category"})`);
   }
@@ -155,4 +180,22 @@ export const readMenu = async ({ sources, categories }) => {
   }
   if (!Array.isArray(reply?.items)) throw new MenuReaderError("Claude's reply had no items list");
   return reply.items;
+};
+
+// sources: [{ url, name, bytes }]; categories: [{ id, name }]. Resolves to the
+// items array Claude wrote; throws MenuReaderError when there is none to give,
+// MenuReaderUnavailableError when Claude cannot be used, and the SDK's other
+// errors when the call itself fails.
+export const readMenu = async ({ sources, categories }) => {
+  const content = await blocksFor(sources);
+  let message;
+  try {
+    message = await ask(content, categories);
+  } catch (error) {
+    if (isUnavailable(error)) {
+      throw new MenuReaderUnavailableError(`Claude cannot be used: ${error.status} ${error.errorCode ?? error.type}`);
+    }
+    throw error;
+  }
+  return itemsOf(message);
 };
