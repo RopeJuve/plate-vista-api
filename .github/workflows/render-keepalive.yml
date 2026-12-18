@@ -19,4 +19,5 @@ jobs:
             echo "RENDER_HEALTH_URL is not set; skipping"
             exit 0
           fi
-          curl --fail --silent --show-error --max-time 20 "$RENDER_HEALTH_URL"
+          # Free instances can take 20s+ to wake and /health returns 503 until Mongo connects.
+          curl --fail --silent --show-error --retry 5 --retry-delay 10 --retry-all-errors --max-time 60 "$RENDER_HEALTH_URL"
