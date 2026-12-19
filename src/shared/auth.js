@@ -14,8 +14,8 @@ export const ACCESS_TOKEN_TTL_SECONDS = 60 * 60;
 export const generateToken = (user) => {
   const isEmployee = Boolean(user.position) || user.role === "owner";
   const payload = isEmployee
-    ? { id: user._id, role: "employee", position: user.position || user.role }
-    : { id: user._id, role: "user" };
+    ? { typ: "access", id: user._id, role: "employee", position: user.position || user.role }
+    : { typ: "access", id: user._id, role: "user" };
   if (user.restaurantId) {
     payload.restaurantId = String(user.restaurantId);
   }
@@ -28,9 +28,18 @@ export const generateToken = (user) => {
 export const verifyToken = (token) =>
   jwt.verify(token, process.env.JWT_SECRET, { algorithms: ["HS256"] });
 
+// Each token carries its kind in `typ`. Tokens issued before `typ` existed
+// are classified from their other claims (a realtime ticket always had
+// purpose "ws"); they expire within hours, after which the fallback can go.
+export const tokenType = (payload) => {
+  if (payload?.purpose === "ws") return "ws";
+  if (payload?.typ) return payload.typ;
+  return payload?.role === "guest" ? "guest" : "access";
+};
+
 export const generateWsTicket = (claims) => {
-  const { iat, exp, nbf, purpose, ...rest } = claims || {};
-  return jwt.sign({ ...rest, purpose: "ws" }, process.env.JWT_SECRET, {
+  const { iat, exp, nbf, purpose, typ, ...rest } = claims || {};
+  return jwt.sign({ ...rest, typ: "ws", purpose: "ws" }, process.env.JWT_SECRET, {
     algorithm: "HS256",
     expiresIn: 60,
   });
@@ -40,6 +49,7 @@ export const generateWsTicket = (claims) => {
 // the token unusable even if it has not expired yet.
 export const generateTableToken = ({ restaurantId, tableId, sessionId, user }) => {
   const payload = {
+    typ: "guest",
     role: "guest",
     restaurantId: String(restaurantId),
     tableId: String(tableId),
