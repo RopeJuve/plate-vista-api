@@ -73,6 +73,8 @@ The token is an employee JWT or a guest table JWT from `POST /api/v1/auth/table/
 
 The server pings every 30 seconds. A socket that misses one pong is terminated on the next sweep and removed from all rooms (about 60 seconds).
 
+A socket with more than 1 MiB of unsent data (`MAX_BUFFERED_BYTES` in `rooms.js`) is terminated when the next event would be sent to it, and removed from all rooms. The client sees an abnormal close (`1006`) and should reconnect with backoff.
+
 ## Close codes
 
 | Code | Meaning | Client action |
