@@ -9,6 +9,7 @@ import {
   sanitizedUser,
   sanitizedUsers,
   generateTableToken,
+  tokenType,
   verifyToken,
 } from "../../shared/auth.js";
 import { AppError, isDuplicateKey } from "../../shared/errors.js";
@@ -160,7 +161,7 @@ export const issueTableToken = async (qrCode, authHeader, input = {}) => {
 
   const previous = decodeOrNull(body.guestToken);
   const rejoining =
-    previous?.role === "guest" &&
+    tokenType(previous) === "guest" &&
     previous.sessionId === String(session._id) &&
     previous.restaurantId === String(table.restaurantId);
   if (!opened && !rejoining) {
@@ -174,7 +175,7 @@ export const issueTableToken = async (qrCode, authHeader, input = {}) => {
 
   const bearer = decodeOrNull(authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : "");
   let user;
-  if (bearer?.role === "user") user = { _id: bearer.id };
+  if (bearer?.role === "user" && tokenType(bearer) === "access") user = { _id: bearer.id };
   else if (rejoining && previous.userId) user = { _id: previous.userId };
 
   const token = generateTableToken({

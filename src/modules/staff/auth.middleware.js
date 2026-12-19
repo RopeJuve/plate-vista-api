@@ -1,5 +1,9 @@
 import mongoose from "mongoose";
-import { verifyToken } from "../../shared/auth.js";
+import { tokenType, verifyToken } from "../../shared/auth.js";
+
+// Realtime tickets only open a WebSocket. They must not sign in to HTTP
+// routes, where one could be traded for a fresh ticket forever.
+const HTTP_TOKEN_TYPES = new Set(["access", "guest"]);
 
 export const requireAuth = (req, res, next) => {
   const authHeader = req.headers.authorization;
@@ -8,6 +12,9 @@ export const requireAuth = (req, res, next) => {
   if (!token) return res.status(401).json({ message: "Unauthorized" });
   try {
     const payload = verifyToken(token);
+    if (!HTTP_TOKEN_TYPES.has(tokenType(payload))) {
+      return res.status(401).json({ message: "Unauthorized" });
+    }
     req.token = token;
     req.user = payload;
     req.auth = payload;

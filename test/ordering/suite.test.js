@@ -801,6 +801,31 @@ test("an open table needs its join code; the first guest and a returning guest d
   assert.notEqual(String(nextMeal.body.sessionId), String(first.body.sessionId));
 });
 
+test("a ws ticket cannot mint another ws ticket, so it cannot outlive the token it came from", async () => {
+  const place = await fixture();
+  const mint = (token) => request(app).post("/api/v1/ws-ticket").set("Authorization", `Bearer ${token}`);
+  const first = await mint(place.token);
+  assert.equal(first.status, 200);
+  const again = await mint(first.body.ticket);
+  assert.equal(again.status, 401);
+});
+
+test("a realtime ticket is not a guest token: it does not let a scan skip the join code", async () => {
+  const place = await fixture();
+  const scan = (body = {}) => request(app).post(`/api/v1/auth/table/${place.table.qrCode}`).send(body);
+  const first = await scan();
+  assert.equal(first.body.opened, true);
+
+  const minted = await request(app)
+    .post("/api/v1/ws-ticket")
+    .set("Authorization", `Bearer ${first.body.token}`);
+  assert.equal(minted.status, 200);
+
+  const withTicket = await scan({ guestToken: minted.body.ticket });
+  assert.equal(withTicket.status, 403);
+  assert.equal(withTicket.body.code, "JOIN_CODE_REQUIRED");
+});
+
 test("a guest's scan that opens a table tells staff screens already open, once", async () => {
   const place = await fixture();
   const staff = await connect(place.token);

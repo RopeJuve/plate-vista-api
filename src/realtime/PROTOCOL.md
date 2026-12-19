@@ -62,7 +62,7 @@ GET /ws?v=2&ticket=<ws-jwt>
 GET /ws?v=2&token=<jwt>     # deprecated for one release; prefer ticket
 ```
 
-`POST /api/v1/ws-ticket` (authenticated) returns `{ "ticket": "<jwt>", "expiresIn": 60 }`. The ticket is a JWT with `purpose: "ws"`, the same claims as the caller, and a 60 second expiry. `/ws?ticket=` accepts only tokens whose `purpose` is `"ws"`. A normal API JWT is rejected. A ticket older than 60 seconds is rejected at connect time; once connected, the socket stays open after the ticket expires.
+`POST /api/v1/ws-ticket` (authenticated) returns `{ "ticket": "<jwt>", "expiresIn": 60 }`. The caller must send an employee, owner or customer access token or a guest table token; a ticket is not accepted, there or on any other HTTP route. The ticket is a JWT with `typ: "ws"` and `purpose: "ws"`, the same other claims as the caller, and a 60 second expiry. `/ws?ticket=` accepts only tokens whose `purpose` is `"ws"`. A normal API JWT is rejected. A ticket older than 60 seconds is rejected at connect time; once connected, the socket stays open after the ticket expires.
 
 `?token=` still accepts an employee or guest API JWT while `ALLOW_LEGACY_WS_TOKEN` is not `false`. With `ALLOW_LEGACY_WS_TOKEN=false` it is closed with `4003`. Do not send long-lived tokens in the URL after clients move to tickets.
 
