@@ -2,6 +2,11 @@ import { WebSocket } from "ws";
 
 const rooms = new Map();
 
+// A client that stops reading (backgrounded tab, stalled network) makes ws
+// queue every event in memory. Past this many unsent bytes the socket is
+// dropped so one slow client cannot grow the server's memory without bound.
+export const MAX_BUFFERED_BYTES = 1024 * 1024;
+
 export const staffRoom = (restaurantId) => `r:${restaurantId}:staff`;
 
 export const sessionRoom = (restaurantId, sessionId) =>
@@ -28,6 +33,11 @@ export const leaveAll = (socket) => {
 
 const deliver = (socket, message) => {
   if (socket.readyState !== WebSocket.OPEN) return;
+  if (socket.bufferedAmount > MAX_BUFFERED_BYTES) {
+    leaveAll(socket);
+    socket.terminate();
+    return;
+  }
   socket.send(JSON.stringify(message));
 };
 
