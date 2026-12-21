@@ -84,6 +84,7 @@ POST /sessions/:id/payments
   { method: 'CASH' | 'CARD_TERMINAL', clientPaymentId: string, expectedTotalCents: int }
   -> 201 Payment
   -> 200 Payment                         same clientPaymentId again (replay)
+  -> 400 VALIDATION                      clientPaymentId starts with `cs_` or `pi_` (Stripe's ids, kept for ONLINE and CARD_READER)
   -> 409 BILL_PAID
   -> 409 BILL_CHANGED { totalCents }     a new order or cancel changed the total
   -> 412 TSE_NOT_ACTIVE
@@ -227,6 +228,8 @@ Stripe sends the guest back to their own table page, so the app finds the guest 
 
 **Staff win:** recording cash or card (`POST /sessions/:id/payments`) or closing the table on a frozen bill unfreezes it first. When the guest has already paid online, the paid Checkout Session is read from Stripe and recorded as the online Payment right there (the webhook may never arrive), so cash answers 409 `BILL_PAID` and close goes ahead; only if Stripe cannot be read then do they answer 409 `BILL_PAYING_ONLINE`. When Stripe cannot be reached, staff still win: the bill unfreezes and the payment or close goes ahead; a guest payment that completes anyway is a Late Payment and is refunded. A close that would fail with `BILL_UNPAID` fails before touching the guest's payment.
 
+**Delayed payment methods** (a bank debit, for example): the guest finishes Stripe Checkout before the money is taken, and the bill stays frozen while Stripe says the payment is processing. Stripe's `checkout.session.async_payment_succeeded` records it like a paid `checkout.session.completed`; `checkout.session.async_payment_failed` unfreezes the bill with `bill.unfrozen` reason `FAILED`. Staff still win while it is processing: recording cash or card or closing the table unfreezes the bill (reason `STAFF_PAYMENT`), and a delayed payment that succeeds afterwards is a Late Payment and is refunded. The guest cancelling a processing payment answers 409 `BILL_PAYING_ONLINE`.
+
 When the webhook records the online Payment (or the server records it after reading the paid Checkout Session from Stripe: on a `receipt-token` poll, an unfreeze, a staff payment or a close), `bill.paid` arrives with `method: 'ONLINE'`, and the Payment, receipt and TSE signing are the same as for cash.
 
 ### Late Payments (owner, admin)
@@ -281,6 +284,8 @@ Every route here answers 503 `STRIPE_NOT_CONFIGURED` when the server has no Stri
 | `payment_intent.amount_capturable_updated` | an authorized card is captured and recorded only when the server asks Stripe (a `receipt-token` poll, a cancel, a staff payment, a close, or expiry) |
 | `payment_intent.payment_failed` | a declined card is not reported; the attempt runs until it expires |
 | `terminal.reader.action_failed` | a reader that fails (offline, timed out, cancelled on the reader) is not reported; the attempt runs until it expires |
+| `checkout.session.async_payment_succeeded` | a delayed online payment that succeeds is recorded only when the server asks Stripe (a `receipt-token` poll) |
+| `checkout.session.async_payment_failed` | a delayed online payment that fails leaves the bill frozen until staff record a payment or close the table |
 
 ### Shapes
 
@@ -644,7 +649,7 @@ bill.paid           { sessionId, paymentId, receiptToken, method: 'CARD_READER',
 bill.paymentFailed  { sessionId, tableNumber, readerName, amountCents, reason: PaymentFailureReason, message, failedAt }  // staff room only
 ```
 
-- `bill.frozen` and `bill.unfrozen` gain fields for online payments too: `kind: 'ONLINE'` with `readerName: null`; the guest going back or staff cancelling is `CANCELLED`, the Checkout Session expiring is `EXPIRED`, staff recording a payment or closing the table is `STAFF_PAYMENT`. `FAILED` is only for card readers. Clients on v2.5/2.6 ignore the new fields.
+- `bill.frozen` and `bill.unfrozen` gain fields for online payments too: `kind: 'ONLINE'` with `readerName: null`; the guest going back or staff cancelling is `CANCELLED`, the Checkout Session expiring is `EXPIRED`, staff recording a payment or closing the table is `STAFF_PAYMENT`, a delayed online payment failing is `FAILED`. Clients on v2.5/2.6 ignore the new fields.
 - `bill.paymentFailed` goes to the staff room only, so the decline reason never shows on the guests' table devices; it is always followed by `bill.unfrozen` with reason `FAILED`, which goes to both.
 - Table devices (session room) learn that the bill is being paid on a card reader from `bill.frozen` (`kind`, `readerName`, `totalCents`), and that it is over from `bill.unfrozen` or `bill.paid`.
 
