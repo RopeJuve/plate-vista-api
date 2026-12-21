@@ -70,7 +70,15 @@ export const rotateRefreshToken = async (input) => {
     await revokeFamily(record.familyId, now);
     throw invalidToken();
   }
-  return issueTokens(account, record.familyId);
+  const tokens = await issueTokens(account, record.familyId);
+  // A revocation that ran while this rotation was in flight could not see the
+  // new token. Revocation marks the used token too, so checking the family
+  // after storing the new token catches it, whichever write came first.
+  if (await RefreshToken.exists({ familyId: record.familyId, revokedAt: { $ne: null } })) {
+    await revokeFamily(record.familyId);
+    throw invalidToken();
+  }
+  return tokens;
 };
 
 // Every device the account is logged in on has to log in again, e.g. after its

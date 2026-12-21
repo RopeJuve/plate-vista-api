@@ -3,7 +3,7 @@ process.env.INTERNAL_SECRET = "internal-secret-value";
 process.env.NODE_ENV = "test";
 process.env.DEPLOY_TARGET = "local";
 
-import test from "node:test";
+import test, { mock } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import jwt from "jsonwebtoken";
@@ -33,6 +33,7 @@ import MenuItem from "../../src/modules/menu/menuItem.model.js";
 import Table from "../../src/modules/tables/table.model.js";
 import Employee from "../../src/modules/staff/employee.model.js";
 import User from "../../src/modules/staff/user.model.js";
+import RefreshToken from "../../src/modules/staff/refreshToken.model.js";
 import Restaurant from "../../src/modules/restaurants/restaurant.model.js";
 import Category from "../../src/modules/categories/category.model.js";
 import ImportDraft from "../../src/modules/menuImports/importDraft.model.js";
@@ -749,6 +750,32 @@ test("changing a password revokes the account's refresh-token families", async (
     .post("/api/v1/auth/refresh")
     .send({ refreshToken: userLogin.body.refreshToken });
   assert.equal(userRefused.status, 401);
+});
+
+test("revoking a family also stops a rotation that is in flight", async () => {
+  const place = await fixture();
+  const login = await request(app)
+    .post("/api/v1/auth/employee/login")
+    .send({ restaurant: place.restaurant.slug, employee: place.employee.employee, password: "supersecret1" });
+  assert.equal(login.status, 200);
+
+  // The logout lands after the refresh has used the old token but before it
+  // has stored the new one.
+  const create = RefreshToken.create.bind(RefreshToken);
+  const racing = mock.method(RefreshToken, "create", async (...args) => {
+    racing.mock.restore();
+    const logout = await request(app)
+      .post("/api/v1/auth/logout")
+      .send({ refreshToken: login.body.refreshToken });
+    assert.equal(logout.status, 204);
+    return create(...args);
+  });
+  const refreshed = await request(app)
+    .post("/api/v1/auth/refresh")
+    .send({ refreshToken: login.body.refreshToken });
+  racing.mock.restore();
+  assert.equal(racing.mock.callCount(), 1);
+  assert.equal(refreshed.status, 401);
 });
 
 test("employees can only manage staff ranked below them", async () => {
