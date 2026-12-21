@@ -164,8 +164,8 @@ test.after(async () => {
 
 // Delivers a late completed event for `checkoutSessionId` and checks the one
 // refund, the one record, the event, and that no ONLINE Payment exists.
-const assertRefunded = async (place, checkoutSessionId, reason) => {
-  const res = await deliver(checkoutEvent(place, checkoutSessionId));
+const assertRefunded = async (place, checkoutSessionId, reason, type = "checkout.session.completed") => {
+  const res = await deliver({ ...checkoutEvent(place, checkoutSessionId), type });
   assert.equal(res.status, 200, JSON.stringify(res.body));
 
   const calls = refundCalls();
@@ -337,4 +337,13 @@ test("owner and admin list refunds newest first; bar, kitchen and guest get 403"
     assert.equal((await list(generateToken(await staffOf(place.restaurant, position)))).status, 403, position);
   }
   assert.equal((await list(place.guestToken)).status, 403);
+});
+
+test("a delayed payment that succeeds after staff won is refunded as BILL_ALREADY_PAID", async () => {
+  const place = await fixture();
+  const checkoutSessionId = await place.start();
+  stripe.processCheckoutSession(checkoutSessionId);
+  await place.payCash();
+  await assertRefunded(place, checkoutSessionId, "BILL_ALREADY_PAID", "checkout.session.async_payment_succeeded");
+  assert.equal((await place.payments()).length, 1);
 });

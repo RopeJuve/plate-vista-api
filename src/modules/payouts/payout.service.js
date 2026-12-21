@@ -3,7 +3,7 @@ import { AppError } from "../../shared/errors.js";
 import { logger } from "../../shared/logger.js";
 import { parseOrThrow } from "../../shared/validate.js";
 import { isTseActive } from "../tse/tse.service.js";
-import { completeOnlinePayment, expireOnlinePayment } from "../payments/onlinePayment.service.js";
+import { completeOnlinePayment, expireOnlinePayment, failOnlinePayment } from "../payments/onlinePayment.service.js";
 import { captureCardReaderAuthorization } from "../payments/cardReaderCapture.service.js";
 import { failCardReaderAttempt } from "../payments/cardReaderFailure.service.js";
 import { updatePayoutAccountSchema } from "./payout.schemas.js";
@@ -133,6 +133,8 @@ export const startPayoutOnboarding = async (restaurantId) => {
 // with the online payments harmless whichever module loads first.
 const HANDLERS = {
   "checkout.session.completed": (event) => completeOnlinePayment(event),
+  "checkout.session.async_payment_succeeded": (event) => completeOnlinePayment(event),
+  "checkout.session.async_payment_failed": (event) => failOnlinePayment(event),
   "checkout.session.expired": (event) => expireOnlinePayment(event),
   "payment_intent.amount_capturable_updated": (event) => captureCardReaderAuthorization(event),
   "payment_intent.payment_failed": (event) => failCardReaderAttempt(event),

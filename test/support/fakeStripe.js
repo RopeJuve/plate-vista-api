@@ -11,6 +11,7 @@
 //   fake.refundsCreated();                                // refunds Stripe actually made (idempotent replays not counted)
 //   fake.completeCheckoutSession(id);                     // the guest paid: expiring it now fails as Stripe does
 //   fake.completeCheckoutSession(id, { type: "paypal" }); // ... with these payment_method_details (default: a Visa card)
+//   fake.processCheckoutSession(id);                      // the guest finished Checkout with a delayed method (a bank debit): complete, still unpaid
 //   fake.pairingCode({ deviceType: "stripe_s700" });     // a code a real reader shows on screen; returns it
 //   fake.setReaderStatus(readerId, "offline");           // what the reader reports to Stripe now
 //   fake.readersOn(stripeAccount);                       // readers Stripe has registered on that account
@@ -209,6 +210,17 @@ export const createFakeStripe = () => {
             payment_method_details: paymentMethodDetails,
           },
         },
+      });
+    },
+    // Stripe keeps a Checkout Session paid with a delayed method `complete`
+    // with payment_status `unpaid` until the payment succeeds (then
+    // completeCheckoutSession) or fails (it stays so), and it can no longer be
+    // expired.
+    processCheckoutSession(id) {
+      Object.assign(checkouts.get(id), {
+        status: "complete",
+        payment_status: "unpaid",
+        payment_intent: { id: `pi_${randomBytes(8).toString("hex")}`, object: "payment_intent", latest_charge: null },
       });
     },
     failNext(op) {

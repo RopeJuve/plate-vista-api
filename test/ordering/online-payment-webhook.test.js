@@ -12,6 +12,7 @@ import { cancelOrder, createOrder } from "../../src/modules/ordering/order.servi
 import TableSession from "../../src/modules/ordering/session.model.js";
 import Payment from "../../src/modules/payments/payment.model.js";
 import { signing } from "../../src/modules/payments/signing.js";
+import { recordPayment } from "../../src/modules/payments/payment.service.js";
 import MenuItem from "../../src/modules/menu/menuItem.model.js";
 import Table from "../../src/modules/tables/table.model.js";
 import Employee from "../../src/modules/staff/employee.model.js";
@@ -405,4 +406,122 @@ test("Stripe failing to give the details still records the payment; a redelivere
   assert.equal((await place.payments()).length, 1);
   assert.equal(payment.card.type, "card");
   assert.equal(payment.card.last4, "4242");
+});
+
+test("a Checkout event from another connected account changes nothing on this restaurant's bill", async () => {
+  const place = await fixture();
+  const checkoutSessionId = await place.start();
+  clearPublished();
+  signed = [];
+  const fromElsewhere = (type) => ({ ...checkoutEvent(place, type, checkoutSessionId), account: "acct_someoneelse" });
+
+  for (const type of [
+    "checkout.session.completed",
+    "checkout.session.async_payment_succeeded",
+    "checkout.session.async_payment_failed",
+    "checkout.session.expired",
+  ]) {
+    const res = await deliver(fromElsewhere(type));
+    assert.equal(res.status, 200, `${type}: ${JSON.stringify(res.body)}`);
+  }
+  // Without an account (a platform event) it names no restaurant either.
+  const platform = checkoutEvent(place, "checkout.session.completed", checkoutSessionId);
+  delete platform.account;
+  assert.equal((await deliver(platform)).status, 200);
+
+  assert.equal((await place.payments()).length, 0);
+  assert.equal((await place.session()).status, "paying");
+  assert.equal(eventsNamed("bill.paid").length, 0);
+  assert.equal(eventsNamed("bill.unfrozen").length, 0);
+  assert.equal(stripe.refundsCreated(), 0);
+  assert.deepEqual(signed, []);
+
+  // The restaurant's own account still records it.
+  assert.equal((await completed(place, checkoutSessionId)).status, 200);
+  assert.equal((await place.payments()).length, 1);
+});
+
+const asyncSucceeded = (place, checkoutSessionId) =>
+  deliver(checkoutEvent(place, "checkout.session.async_payment_succeeded", checkoutSessionId));
+const asyncFailed = (place, checkoutSessionId) =>
+  deliver(
+    checkoutEvent(place, "checkout.session.async_payment_failed", checkoutSessionId, { payment_status: "unpaid" })
+  );
+
+test("a delayed payment that succeeds later records the ONLINE Payment", async () => {
+  const place = await fixture();
+  const checkoutSessionId = await place.start();
+  stripe.processCheckoutSession(checkoutSessionId);
+  assert.equal((await completed(place, checkoutSessionId, { payment_status: "unpaid" })).status, 200);
+  assert.equal((await place.session()).status, "paying");
+  // Polling while it processes: still paying.
+  assert.equal((await place.pollReceipt()).status, 202);
+
+  stripe.completeCheckoutSession(checkoutSessionId);
+  clearPublished();
+  const res = await asyncSucceeded(place, checkoutSessionId);
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  const [payment] = await place.payments();
+  assert.equal(payment.method, "ONLINE");
+  assert.equal(payment.clientPaymentId, checkoutSessionId);
+  assert.equal(payment.amountCents, 1450);
+  assert.equal((await place.session()).status, "open");
+  assert.equal(eventsNamed("bill.paid").length, 1);
+
+  // Delivered again: still one Payment.
+  assert.equal((await asyncSucceeded(place, checkoutSessionId)).status, 200);
+  assert.equal((await place.payments()).length, 1);
+});
+
+test("a delayed payment that fails unfreezes the bill with reason FAILED", async () => {
+  const place = await fixture();
+  const checkoutSessionId = await place.start();
+  stripe.processCheckoutSession(checkoutSessionId);
+  assert.equal((await completed(place, checkoutSessionId, { payment_status: "unpaid" })).status, 200);
+  clearPublished();
+
+  const res = await asyncFailed(place, checkoutSessionId);
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  const session = await place.session();
+  assert.equal(session.status, "open");
+  assert.equal(session.paymentInProgress, undefined);
+  assert.equal((await place.payments()).length, 0);
+  const unfrozen = eventsNamed("bill.unfrozen");
+  assert.equal(unfrozen.length, 1);
+  assert.deepEqual(unfrozen[0].message.data, { sessionId: place.sessionId, reason: "FAILED" });
+
+  // Again, or for another Checkout Session: nothing more.
+  assert.equal((await asyncFailed(place, checkoutSessionId)).status, 200);
+  assert.equal(eventsNamed("bill.unfrozen").length, 1);
+  await createOrder(place.guestCtx, { clientOrderId: randomUUID(), items: place.items });
+});
+
+test("staff win over a delayed payment still processing: the bill unfreezes and cash is recorded", async () => {
+  const place = await fixture();
+  const checkoutSessionId = await place.start();
+  stripe.processCheckoutSession(checkoutSessionId);
+  clearPublished();
+
+  const res = await recordPayment(place.ctx, place.sessionId, {
+    method: "CASH",
+    clientPaymentId: randomUUID(),
+    expectedTotalCents: 1450,
+  });
+  assert.equal(res.payment.method, "CASH");
+  const unfrozen = eventsNamed("bill.unfrozen");
+  assert.equal(unfrozen.length, 1);
+  assert.deepEqual(unfrozen[0].message.data, { sessionId: place.sessionId, reason: "STAFF_PAYMENT" });
+  assert.equal((await place.session()).status, "open");
+});
+
+test("the guest cancelling a delayed payment still processing answers 409 BILL_PAYING_ONLINE", async () => {
+  const place = await fixture();
+  const checkoutSessionId = await place.start();
+  stripe.processCheckoutSession(checkoutSessionId);
+  const res = await request(app)
+    .post(`/api/v1/sessions/${place.sessionId}/online-payment/cancel`)
+    .set("Authorization", `Bearer ${generateTableToken({ restaurantId: place.restaurant._id, tableId: place.table._id, sessionId: place.sessionId })}`);
+  assert.equal(res.status, 409, JSON.stringify(res.body));
+  assert.equal(res.body.code, "BILL_PAYING_ONLINE");
+  assert.equal((await place.session()).status, "paying");
 });

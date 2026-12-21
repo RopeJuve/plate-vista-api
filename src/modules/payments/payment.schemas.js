@@ -6,7 +6,10 @@ export const recordPaymentSchema = z.object({
     .string({ error: "clientPaymentId is required" })
     .trim()
     .min(1, "clientPaymentId is required")
-    .max(100, "clientPaymentId must be at most 100 characters"),
+    .max(100, "clientPaymentId must be at most 100 characters")
+    // Stripe's Checkout Session and PaymentIntent ids are the clientPaymentId
+    // of ONLINE and CARD_READER Payments; staff ids must never take one's place.
+    .refine((id) => !/^(cs|pi)_/.test(id), "clientPaymentId must not start with cs_ or pi_"),
   expectedTotalCents: z
     .number({ error: "expectedTotalCents must be a whole number of cents" })
     .int("expectedTotalCents must be a whole number of cents")
