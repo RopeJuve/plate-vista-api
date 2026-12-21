@@ -5,7 +5,7 @@ import TableSession, { PAYMENT_IN_PROGRESS_KIND } from "../ordering/session.mode
 // payment.
 
 // bill.unfrozen's reason: why a frozen bill opened again without being paid.
-// FAILED is for card readers only.
+// FAILED is a card reader payment, or a delayed online payment, that failed.
 export const UNFREEZE_REASON = Object.freeze({
   CANCELLED: "CANCELLED",
   EXPIRED: "EXPIRED",

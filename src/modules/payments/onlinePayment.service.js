@@ -160,6 +160,24 @@ const billOf = (checkout) => {
   return { restaurantId, sessionId };
 };
 
+// The bill an event's Checkout Session was made for, only when the event
+// comes from that restaurant's own Payout Account: any connected account can
+// make a Checkout Session whose metadata names someone else's bill. Null
+// otherwise, logged.
+const verifiedBillOf = async (event) => {
+  const checkout = event.data?.object;
+  const bill = billOf(checkout);
+  const log = { eventId: event.id, type: event.type, checkoutSessionId: checkout?.id, account: event.account, ...bill };
+  if (!bill) {
+    logger.warn(log, "Checkout Session names no bill; ignored");
+    return null;
+  }
+  if (!event.account || (await stripeAccountOf(bill.restaurantId)) !== event.account) {
+    logger.warn(log, "Checkout Session event from another account than the bill's Payout Account; ignored");
+    return null;
+  }
+  return bill;
+};
 
 // Keeps how the guest paid (card, wallet, PayPal, ...) on the Payment for the
 // receipt. Best effort: the payment stands without it, and the receipt then
@@ -192,18 +210,17 @@ const refundLate = async (event, bill, checkout, reason, log) => {
   }
 };
 
-// Stripe's `checkout.session.completed`: the guest has paid, so the webhook,
-// and only the webhook, records the online Payment. A payment that cannot
-// pay the bill is a Late Payment and is refunded.
+// Stripe's `checkout.session.completed`, or for a delayed payment method
+// `checkout.session.async_payment_succeeded`: the guest has paid, so the
+// webhook, and only the webhook, records the online Payment. A payment that
+// cannot pay the bill is a Late Payment and is refunded. A completed one
+// still processing (unpaid) waits for the async event.
 export const completeOnlinePayment = async (event) => {
   const checkout = event.data?.object;
   if (checkout?.payment_status !== "paid") return;
-  const bill = billOf(checkout);
+  const bill = await verifiedBillOf(event);
+  if (!bill) return;
   const log = { eventId: event.id, checkoutSessionId: checkout.id, ...bill };
-  if (!bill) {
-    logger.warn(log, "paid Checkout Session names no bill; ignored");
-    return;
-  }
   // Refunded already: a redelivered event changes nothing.
   if (await isRefunded(bill.restaurantId, checkout.id)) return;
   const ctx = { restaurantId: bill.restaurantId, requestId: event.id, actor: STRIPE_ACTOR };
@@ -224,13 +241,14 @@ export const completeOnlinePayment = async (event) => {
   await keepCardDetails(recorded?.payment, event.account, log);
 };
 
-// Stripe's `checkout.session.expired`: the guest never paid, so the bill
-// frozen for this Checkout Session opens again. An old or other Checkout
-// Session changes nothing.
-export const expireOnlinePayment = async (event) => {
+// Opens the bill frozen for this event's Checkout Session again and
+// publishes bill.unfrozen with `reason`. An old or other Checkout Session
+// changes nothing.
+const releaseOnlinePayment = async (event, reason) => {
   const checkout = event.data?.object;
-  const bill = billOf(checkout);
-  if (!bill || !checkout.id) return;
+  if (!checkout?.id) return;
+  const bill = await verifiedBillOf(event);
+  if (!bill) return;
   const result = await TableSession.updateOne(
     {
       _id: bill.sessionId,
@@ -241,8 +259,17 @@ export const expireOnlinePayment = async (event) => {
     },
     { $set: { status: "open" }, $unset: { paymentInProgress: 1 } }
   );
-  if (result.modifiedCount > 0) publishBillUnfrozen({ ...bill, reason: UNFREEZE_REASON.EXPIRED });
+  if (result.modifiedCount > 0) publishBillUnfrozen({ ...bill, reason });
 };
+
+// Stripe's `checkout.session.expired`: the guest never paid, so the bill
+// frozen for this Checkout Session opens again.
+export const expireOnlinePayment = (event) => releaseOnlinePayment(event, UNFREEZE_REASON.EXPIRED);
+
+// Stripe's `checkout.session.async_payment_failed`: a delayed payment the
+// guest started (a bank debit) failed after Checkout completed, so the bill
+// frozen for it opens again.
+export const failOnlinePayment = (event) => releaseOnlinePayment(event, UNFREEZE_REASON.FAILED);
 
 // The bill is frozen for a Checkout Session the guest may have paid while the
 // `checkout.session.completed` webhook never arrived (not set up, not

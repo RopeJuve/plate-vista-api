@@ -20,7 +20,9 @@ const payingOnline = () =>
 // Staff always win: with `evenIfStripeFails` a Stripe failure is logged and
 // the bill unfreezes anyway; a payment that still completes is a Late
 // Payment and is refunded. Without it the failure throws
-// PAYMENT_PROVIDER_ERROR and the bill stays frozen.
+// PAYMENT_PROVIDER_ERROR and the bill stays frozen. A delayed payment that
+// Stripe says is still processing is the same: staff unfreeze the bill,
+// the guest gets BILL_PAYING_ONLINE.
 // `reason` is bill.unfrozen's: CANCELLED, or STAFF_PAYMENT for a staff
 // payment or close. A card reader payment is left alone here
 // (cardReaderPaymentEnd.js ends those; endPaymentInProgress ends either).
@@ -63,14 +65,20 @@ export const unfreezeBill = async (
     }
     if (outcome === "complete") {
       let recorded = false;
+      let unknown = false;
       try {
         recorded = await reconcileOnlinePayment(ctx.restaurantId, sessionId);
       } catch (error) {
+        unknown = true;
         logger.error({ ...log, err: error }, "recording the completed online payment failed");
         captureException(error);
       }
-      if (!recorded) throw payingOnline();
-      return { status: await sessionStatusOf(ctx.restaurantId, sessionId) };
+      if (recorded) return { status: await sessionStatusOf(ctx.restaurantId, sessionId) };
+      // Stripe said it is not paid: a delayed payment (a bank debit) still
+      // processing. Staff win over it; if it succeeds later it is a Late
+      // Payment and is refunded. The guest waits for it.
+      if (unknown || !evenIfStripeFails) throw payingOnline();
+      logger.warn(log, "online payment still processing on Stripe; staff win and the bill unfreezes");
     }
   }
 

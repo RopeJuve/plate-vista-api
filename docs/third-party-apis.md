@@ -19,7 +19,7 @@ Stripe, fiskaly and the Claude API change their APIs faster than an agent's trai
 
   | Route | Payload | Events | Secret |
   |---|---|---|---|
-  | `POST /api/v1/webhooks/stripe` | **snapshot**, API version as above | `checkout.session.completed`, `checkout.session.expired`, `payment_intent.amount_capturable_updated`, `payment_intent.payment_failed`, `terminal.reader.action_failed`, from connected accounts | `STRIPE_WEBHOOK_SECRET` |
+  | `POST /api/v1/webhooks/stripe` | **snapshot**, API version as above | `checkout.session.completed`, `checkout.session.expired`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`, `payment_intent.amount_capturable_updated`, `payment_intent.payment_failed`, `terminal.reader.action_failed`, from connected accounts | `STRIPE_WEBHOOK_SECRET` |
   | `POST /api/v1/webhooks/stripe/accounts` | **thin** | `v2.core.account[requirements].updated`, `v2.core.account[configuration.merchant].capability_status_updated` | `STRIPE_ACCOUNT_WEBHOOK_SECRET` |
 
   A destination with the other payload style is answered 400 `STRIPE_WEBHOOK_WRONG_PAYLOAD`; a new event type goes in the table, the destination, and `HANDLERS` in `payout.service.js`. `test/stripe/stripe-webhook-sdk.test.js` checks our parsing against the real SDK offline.

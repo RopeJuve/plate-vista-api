@@ -269,6 +269,22 @@ test("TSE not active is 412, an empty bill 422, another restaurant's session 404
   assert.equal(guest.status, 401);
 });
 
+test("a clientPaymentId shaped like a Stripe Checkout Session or PaymentIntent id is refused", async () => {
+  const place = await fixture();
+  const ours = await place.order(1);
+  for (const clientPaymentId of ["cs_test_a1b2c3", "cs_live_a1b2c3", "pi_3Abc", " cs_test_padded"]) {
+    const res = await pay(place, ours.sessionId, { clientPaymentId, expectedTotalCents: 1000 });
+    assert.equal(res.status, 400, clientPaymentId);
+    assert.equal(res.body.code, "VALIDATION");
+    assert.ok(res.body.details.fields.clientPaymentId, JSON.stringify(res.body));
+  }
+  assert.equal(await Payment.countDocuments({ restaurantId: place.restaurant._id }), 0);
+
+  // Other ids that only contain those letters are fine.
+  const ok = await pay(place, ours.sessionId, { clientPaymentId: "cash-cs_1", expectedTotalCents: 1000 });
+  assert.equal(ok.status, 201, JSON.stringify(ok.body));
+});
+
 test("a paid bill takes no new order, edit or cancel", async () => {
   const place = await fixture();
   const placed = await place.order(1);
