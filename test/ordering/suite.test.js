@@ -778,6 +778,29 @@ test("revoking a family also stops a rotation that is in flight", async () => {
   assert.equal(refreshed.status, 401);
 });
 
+test("a refresh-token family ends 90 days after login however often it rotates", async (t) => {
+  const place = await fixture();
+  const day = 24 * 60 * 60 * 1000;
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const login = await request(app)
+    .post("/api/v1/auth/employee/login")
+    .send({ restaurant: place.restaurant.slug, employee: place.employee.employee, password: "supersecret1" });
+  assert.equal(login.status, 200);
+
+  let { refreshToken } = login.body;
+  for (let elapsed = 29; elapsed <= 87; elapsed += 29) {
+    t.mock.timers.tick(29 * day);
+    const refreshed = await request(app).post("/api/v1/auth/refresh").send({ refreshToken });
+    assert.equal(refreshed.status, 200, `refresh on day ${elapsed}`);
+    ({ refreshToken } = refreshed.body);
+  }
+
+  // Day 91: the newest token is only four days old, but its login is too old.
+  t.mock.timers.tick(4 * day);
+  const tooOld = await request(app).post("/api/v1/auth/refresh").send({ refreshToken });
+  assert.equal(tooOld.status, 401);
+});
+
 test("employees can only manage staff ranked below them", async () => {
   const place = await fixture();
   const hire = (position, name) =>
