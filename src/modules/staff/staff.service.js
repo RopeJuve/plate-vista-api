@@ -18,6 +18,7 @@ import { anonymizeUser } from "../ordering/order.service.js";
 import { findByQrCode } from "../tables/table.service.js";
 import { announceSessionOpened, openOrJoinSessionWithRetry } from "../ordering/session.service.js";
 import { ensureDefaultCategories } from "../categories/category.service.js";
+import { revokeRefreshTokensOf } from "./token.service.js";
 
 const registerSchema = z.object({
   restaurantName: z.string().trim().min(2),
@@ -216,6 +217,7 @@ export const updateUser = async (id, input) => {
   if (data.password) data.password = await hashPassword(data.password);
   const user = await User.findByIdAndUpdate(id, data, { new: true, runValidators: true });
   if (!user) throw new AppError("NOT_FOUND", "User not found", 404);
+  if (data.password) await revokeRefreshTokensOf(user);
   return sanitizedUser(user);
 };
 
@@ -332,6 +334,7 @@ export const updateEmployee = async (restaurantId, actorId, id, input) => {
     throw isDuplicateKey(error) ? duplicateEmployee(error) : error;
   });
   if (!employee) throw new AppError("NOT_FOUND", "Not found", 404);
+  if (data.password) await revokeRefreshTokensOf(employee);
   return sanitizedUser(employee);
 };
 

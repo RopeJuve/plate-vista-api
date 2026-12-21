@@ -73,6 +73,14 @@ export const rotateRefreshToken = async (input) => {
   return issueTokens(account, record.familyId);
 };
 
+// Every device the account is logged in on has to log in again, e.g. after its
+// password changed.
+export const revokeRefreshTokensOf = (account, at = new Date()) =>
+  RefreshToken.updateMany(
+    { subjectType: subjectTypeOf(account), subjectId: account._id, revokedAt: null },
+    { $set: { revokedAt: at } }
+  );
+
 export const revokeRefreshToken = async (input) => {
   const { refreshToken } = parseOrThrow(refreshSchema, input);
   const known = await RefreshToken.findOne({ tokenHash: hashToken(refreshToken) });

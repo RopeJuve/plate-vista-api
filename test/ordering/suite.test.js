@@ -696,6 +696,61 @@ test("refresh tokens rotate, detect reuse, and stop working after logout", async
   assert.equal(garbage.status, 400);
 });
 
+test("changing a password revokes the account's refresh-token families", async () => {
+  const place = await fixture();
+  const staffLogin = () =>
+    request(app)
+      .post("/api/v1/auth/employee/login")
+      .send({ restaurant: place.restaurant.slug, employee: place.employee.employee, password: "supersecret1" });
+  const phone = await staffLogin();
+  const tablet = await staffLogin();
+  const rotated = await request(app)
+    .post("/api/v1/auth/refresh")
+    .send({ refreshToken: tablet.body.refreshToken });
+  assert.equal(rotated.status, 200);
+
+  // A change that leaves the password alone keeps everyone logged in.
+  const renamed = await request(app)
+    .put(`/api/v1/employee/${place.employee._id}`)
+    .set("Authorization", `Bearer ${place.token}`)
+    .send({ employee: `${place.employee.employee}-x` });
+  assert.equal(renamed.status, 200);
+  const stillIn = await request(app)
+    .post("/api/v1/auth/refresh")
+    .send({ refreshToken: phone.body.refreshToken });
+  assert.equal(stillIn.status, 200);
+
+  const changed = await request(app)
+    .put(`/api/v1/employee/${place.employee._id}`)
+    .set("Authorization", `Bearer ${place.token}`)
+    .send({ password: "brandnewpass1" });
+  assert.equal(changed.status, 200);
+  for (const refreshToken of [stillIn.body.refreshToken, rotated.body.refreshToken]) {
+    const refused = await request(app).post("/api/v1/auth/refresh").send({ refreshToken });
+    assert.equal(refused.status, 401);
+  }
+
+  // Customer accounts too.
+  const tag = randomUUID().slice(0, 8);
+  const created = await request(app)
+    .post("/api/v1/users")
+    .send({ username: `guest${tag}`, email: `guest-${tag}@example.com`, password: "supersecret1" });
+  assert.equal(created.status, 201);
+  const userLogin = await request(app)
+    .post("/api/v1/auth/login")
+    .send({ username: `guest${tag}`, password: "supersecret1" });
+  assert.equal(userLogin.status, 200);
+  const userChanged = await request(app)
+    .put(`/api/v1/users/${created.body._id}`)
+    .set("Authorization", `Bearer ${userLogin.body.accessToken}`)
+    .send({ password: "brandnewpass1" });
+  assert.equal(userChanged.status, 200);
+  const userRefused = await request(app)
+    .post("/api/v1/auth/refresh")
+    .send({ refreshToken: userLogin.body.refreshToken });
+  assert.equal(userRefused.status, 401);
+});
+
 test("employees can only manage staff ranked below them", async () => {
   const place = await fixture();
   const hire = (position, name) =>
