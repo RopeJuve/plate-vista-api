@@ -7,7 +7,10 @@ import Employee from "./employee.model.js";
 import RefreshToken from "./refreshToken.model.js";
 import User from "./user.model.js";
 
-export const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+export const REFRESH_TOKEN_TTL_MS = 30 * DAY_MS;
+// How long one login lasts at most, however often its refresh token rotates.
+export const REFRESH_FAMILY_MAX_LIFETIME_MS = 90 * DAY_MS;
 
 const refreshSchema = z.object({
   refreshToken: z.string().min(1, "refreshToken is required").max(200),
@@ -32,14 +35,21 @@ const loadAccount = async ({ subjectType, subjectId }) => {
 const revokeFamily = (familyId, at = new Date()) =>
   RefreshToken.updateMany({ familyId, revokedAt: null }, { $set: { revokedAt: at } });
 
-export const issueTokens = async (account, familyId = randomUUID()) => {
+const newFamily = () => ({
+  familyId: randomUUID(),
+  familyExpiresAt: new Date(Date.now() + REFRESH_FAMILY_MAX_LIFETIME_MS),
+});
+
+export const issueTokens = async (account, family = newFamily()) => {
   const refreshToken = randomBytes(48).toString("base64url");
+  const expiresAt = Math.min(Date.now() + REFRESH_TOKEN_TTL_MS, family.familyExpiresAt.getTime());
   await RefreshToken.create({
     tokenHash: hashToken(refreshToken),
-    familyId,
+    familyId: family.familyId,
+    familyExpiresAt: family.familyExpiresAt,
     subjectType: subjectTypeOf(account),
     subjectId: account._id,
-    expiresAt: new Date(Date.now() + REFRESH_TOKEN_TTL_MS),
+    expiresAt: new Date(expiresAt),
   });
   return {
     tokenType: "Bearer",
@@ -70,8 +80,29 @@ export const rotateRefreshToken = async (input) => {
     await revokeFamily(record.familyId, now);
     throw invalidToken();
   }
-  return issueTokens(account, record.familyId);
+  const tokens = await issueTokens(account, {
+    familyId: record.familyId,
+    // Tokens stored before families had an end start their lifetime now.
+    familyExpiresAt:
+      record.familyExpiresAt ?? new Date(now.getTime() + REFRESH_FAMILY_MAX_LIFETIME_MS),
+  });
+  // A revocation that ran while this rotation was in flight could not see the
+  // new token. Revocation marks the used token too, so checking the family
+  // after storing the new token catches it, whichever write came first.
+  if (await RefreshToken.exists({ familyId: record.familyId, revokedAt: { $ne: null } })) {
+    await revokeFamily(record.familyId);
+    throw invalidToken();
+  }
+  return tokens;
 };
+
+// Every device the account is logged in on has to log in again, e.g. after its
+// password changed.
+export const revokeRefreshTokensOf = (account, at = new Date()) =>
+  RefreshToken.updateMany(
+    { subjectType: subjectTypeOf(account), subjectId: account._id, revokedAt: null },
+    { $set: { revokedAt: at } }
+  );
 
 export const revokeRefreshToken = async (input) => {
   const { refreshToken } = parseOrThrow(refreshSchema, input);

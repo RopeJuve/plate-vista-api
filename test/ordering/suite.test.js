@@ -3,7 +3,7 @@ process.env.INTERNAL_SECRET = "internal-secret-value";
 process.env.NODE_ENV = "test";
 process.env.DEPLOY_TARGET = "local";
 
-import test from "node:test";
+import test, { mock } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import jwt from "jsonwebtoken";
@@ -33,6 +33,7 @@ import MenuItem from "../../src/modules/menu/menuItem.model.js";
 import Table from "../../src/modules/tables/table.model.js";
 import Employee from "../../src/modules/staff/employee.model.js";
 import User from "../../src/modules/staff/user.model.js";
+import RefreshToken from "../../src/modules/staff/refreshToken.model.js";
 import Restaurant from "../../src/modules/restaurants/restaurant.model.js";
 import Category from "../../src/modules/categories/category.model.js";
 import ImportDraft from "../../src/modules/menuImports/importDraft.model.js";
@@ -694,6 +695,110 @@ test("refresh tokens rotate, detect reuse, and stop working after logout", async
 
   const garbage = await request(app).post("/api/v1/auth/refresh").send({});
   assert.equal(garbage.status, 400);
+});
+
+test("changing a password revokes the account's refresh-token families", async () => {
+  const place = await fixture();
+  const staffLogin = () =>
+    request(app)
+      .post("/api/v1/auth/employee/login")
+      .send({ restaurant: place.restaurant.slug, employee: place.employee.employee, password: "supersecret1" });
+  const phone = await staffLogin();
+  const tablet = await staffLogin();
+  const rotated = await request(app)
+    .post("/api/v1/auth/refresh")
+    .send({ refreshToken: tablet.body.refreshToken });
+  assert.equal(rotated.status, 200);
+
+  // A change that leaves the password alone keeps everyone logged in.
+  const renamed = await request(app)
+    .put(`/api/v1/employee/${place.employee._id}`)
+    .set("Authorization", `Bearer ${place.token}`)
+    .send({ employee: `${place.employee.employee}-x` });
+  assert.equal(renamed.status, 200);
+  const stillIn = await request(app)
+    .post("/api/v1/auth/refresh")
+    .send({ refreshToken: phone.body.refreshToken });
+  assert.equal(stillIn.status, 200);
+
+  const changed = await request(app)
+    .put(`/api/v1/employee/${place.employee._id}`)
+    .set("Authorization", `Bearer ${place.token}`)
+    .send({ password: "brandnewpass1" });
+  assert.equal(changed.status, 200);
+  for (const refreshToken of [stillIn.body.refreshToken, rotated.body.refreshToken]) {
+    const refused = await request(app).post("/api/v1/auth/refresh").send({ refreshToken });
+    assert.equal(refused.status, 401);
+  }
+
+  // Customer accounts too.
+  const tag = randomUUID().slice(0, 8);
+  const created = await request(app)
+    .post("/api/v1/users")
+    .send({ username: `guest${tag}`, email: `guest-${tag}@example.com`, password: "supersecret1" });
+  assert.equal(created.status, 201);
+  const userLogin = await request(app)
+    .post("/api/v1/auth/login")
+    .send({ username: `guest${tag}`, password: "supersecret1" });
+  assert.equal(userLogin.status, 200);
+  const userChanged = await request(app)
+    .put(`/api/v1/users/${created.body._id}`)
+    .set("Authorization", `Bearer ${userLogin.body.accessToken}`)
+    .send({ password: "brandnewpass1" });
+  assert.equal(userChanged.status, 200);
+  const userRefused = await request(app)
+    .post("/api/v1/auth/refresh")
+    .send({ refreshToken: userLogin.body.refreshToken });
+  assert.equal(userRefused.status, 401);
+});
+
+test("revoking a family also stops a rotation that is in flight", async () => {
+  const place = await fixture();
+  const login = await request(app)
+    .post("/api/v1/auth/employee/login")
+    .send({ restaurant: place.restaurant.slug, employee: place.employee.employee, password: "supersecret1" });
+  assert.equal(login.status, 200);
+
+  // The logout lands after the refresh has used the old token but before it
+  // has stored the new one.
+  const create = RefreshToken.create.bind(RefreshToken);
+  const racing = mock.method(RefreshToken, "create", async (...args) => {
+    racing.mock.restore();
+    const logout = await request(app)
+      .post("/api/v1/auth/logout")
+      .send({ refreshToken: login.body.refreshToken });
+    assert.equal(logout.status, 204);
+    return create(...args);
+  });
+  const refreshed = await request(app)
+    .post("/api/v1/auth/refresh")
+    .send({ refreshToken: login.body.refreshToken });
+  racing.mock.restore();
+  assert.equal(racing.mock.callCount(), 1);
+  assert.equal(refreshed.status, 401);
+});
+
+test("a refresh-token family ends 90 days after login however often it rotates", async (t) => {
+  const place = await fixture();
+  const day = 24 * 60 * 60 * 1000;
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const login = await request(app)
+    .post("/api/v1/auth/employee/login")
+    .send({ restaurant: place.restaurant.slug, employee: place.employee.employee, password: "supersecret1" });
+  assert.equal(login.status, 200);
+
+  let { refreshToken } = login.body;
+  for (let elapsed = 29; elapsed <= 87; elapsed += 29) {
+    t.mock.timers.tick(29 * day);
+    const refreshed = await request(app).post("/api/v1/auth/refresh").send({ refreshToken });
+    assert.equal(refreshed.status, 200, `refresh on day ${elapsed}`);
+    ({ refreshToken } = refreshed.body);
+  }
+
+  // Day 91: the newest token is only four days old, but its login is too old.
+  t.mock.timers.tick(4 * day);
+  const tooOld = await request(app).post("/api/v1/auth/refresh").send({ refreshToken });
+  assert.equal(tooOld.status, 401);
 });
 
 test("employees can only manage staff ranked below them", async () => {
