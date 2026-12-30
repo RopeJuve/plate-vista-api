@@ -17,6 +17,7 @@
     "migrate:tickets": "node scripts/migrate-tickets.js",
     "migrate:drop-menu-price": "node scripts/migrate-drop-menu-price.js",
     "migrate:card-payments": "node scripts/migrate-card-payments.js",
+    "migrate:session-table-index": "node scripts/migrate-session-table-index.js",
     "seed:sample-menu": "node scripts/seed-sample-menu.js",
     "vercel-build": "echo hello",
     "lint": "eslint .",

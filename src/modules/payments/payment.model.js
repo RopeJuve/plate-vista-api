@@ -65,7 +65,8 @@ const paymentSchema = new Schema(
   {
     restaurantId: { type: Schema.Types.ObjectId, ref: "Restaurant", required: true },
     sessionId: { type: Schema.Types.ObjectId, ref: "TableSession", required: true },
-    tableId: { type: Schema.Types.ObjectId, ref: "Table", required: true },
+    // Absent when the session has no table (ADR-0010).
+    tableId: { type: Schema.Types.ObjectId, ref: "Table" },
     method: { type: String, enum: PAYMENT_METHODS, required: true },
     amountCents: { type: Number, required: true, min: 1 },
     paidAt: { type: Date, required: true },

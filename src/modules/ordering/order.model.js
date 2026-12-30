@@ -98,7 +98,8 @@ const orderSchema = new Schema(
       required: true,
       index: true,
     },
-    tableId: { type: Schema.Types.ObjectId, ref: "Table", required: true },
+    // Absent when the session has no table (ADR-0010).
+    tableId: { type: Schema.Types.ObjectId, ref: "Table" },
     sessionId: { type: Schema.Types.ObjectId, ref: "TableSession", required: true },
     clientOrderId: { type: String, required: true },
     userId: { type: Schema.Types.ObjectId, ref: "User" },

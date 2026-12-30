@@ -9,7 +9,8 @@ const onlinePaymentRefundSchema = new Schema(
   {
     restaurantId: { type: Schema.Types.ObjectId, ref: "Restaurant", required: true },
     sessionId: { type: Schema.Types.ObjectId, ref: "TableSession", required: true },
-    tableId: { type: Schema.Types.ObjectId, ref: "Table", required: true },
+    // Absent when the session has no table (ADR-0010).
+    tableId: { type: Schema.Types.ObjectId, ref: "Table" },
     // Kept here so the list still shows it after the table is renumbered.
     tableNumber: { type: Number },
     checkoutSessionId: { type: String, required: true },
