@@ -16,6 +16,9 @@ export const centsToDecimal = (cents) => {
   return `${Math.trunc(cents / 100)}.${String(cents % 100).padStart(2, "0")}`;
 };
 
+// The same, as a refund is signed: 1250 → "-12.50" (ADR-0012).
+export const centsToNegativeDecimal = (cents) => (cents === 0 ? "0.00" : `-${centsToDecimal(cents)}`);
+
 const percentOf = (vatRate) => {
   const percent = VAT_PERCENT[vatRate];
   if (percent === undefined) throw new RangeError(`Unknown VAT rate ${vatRate}`);

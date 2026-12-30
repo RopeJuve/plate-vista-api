@@ -1,9 +1,10 @@
 import Payment from "./payment.model.js";
+import Refund, { REFUND_STATUS } from "./refund.model.js";
+import { paidLinesOf } from "./paidLines.js";
 import Restaurant from "../restaurants/restaurant.model.js";
 import TableSession from "../ordering/session.model.js";
 import { tableNumberOf } from "../tables/tableNumbers.js";
 import { serializeLegalDetails } from "../restaurants/legal.js";
-import { getBillLines } from "../ordering/order.service.js";
 import { mergeReceiptLines, totalsByVat } from "./money.js";
 import { AppError } from "../../shared/errors.js";
 import { toIso as iso } from "../../shared/iso.js";
@@ -53,7 +54,7 @@ const serializeCard = (card) => {
   return paymentDetails ? { paymentDetails } : {};
 };
 
-// The lines are rebuilt from the orders on every read, while the total is the
+// A table's lines are rebuilt from the orders on every read, while the total is the
 // one stored on the payment. They agree by construction; if they ever don't,
 // say so loudly rather than hand out a receipt that doesn't add up unnoticed.
 const warnIfTotalsDrift = (payment, totals) => {
@@ -70,6 +71,9 @@ const warnIfTotalsDrift = (payment, totals) => {
   );
 };
 
+// The Receipt Number is the TSE's transaction number (ADR-0007).
+const receiptNumberOf = ({ tse } = {}) => (tse?.status === "SIGNED" ? (tse.txNumber ?? null) : null);
+
 // The guest's Receipt, found by its token alone: the token is the only
 // credential, so this reads across restaurants.
 export const getReceipt = async (receiptToken) => {
@@ -81,7 +85,7 @@ export const getReceipt = async (receiptToken) => {
   const [restaurant, tableNumber, billLines] = await Promise.all([
     Restaurant.findById(payment.restaurantId).select("name legal").lean(),
     tableNumberOf(payment.restaurantId, payment.tableId),
-    getBillLines(payment.restaurantId, payment.sessionId),
+    paidLinesOf(payment),
   ]);
   if (!restaurant) throw notFound();
   const lines = mergeReceiptLines(billLines);
@@ -92,8 +96,7 @@ export const getReceipt = async (receiptToken) => {
   warnIfTotalsDrift(payment, totals);
   return {
     restaurant: serializeRestaurant(restaurant),
-    // The Receipt Number is the TSE's transaction number (ADR-0007).
-    receiptNumber: payment.tse?.status === "SIGNED" && payment.tse.txNumber != null ? payment.tse.txNumber : null,
+    receiptNumber: receiptNumberOf(payment),
     ...(tableNumber != null ? { tableNumber } : {}),
     servicePeriod: { start: iso(servedFrom) ?? iso(payment.paidAt), end: iso(payment.paidAt) },
     lines,
@@ -103,6 +106,35 @@ export const getReceipt = async (receiptToken) => {
     ...serializeCard(payment.card),
     paidAt: iso(payment.paidAt),
     signature: serializeSignature(payment.tse),
+  };
+};
+
+// The receipt of a Refund that is done, found by its own token alone. The
+// amounts are positive; the TSE signed them as negative.
+export const getRefundReceipt = async (receiptToken) => {
+  if (typeof receiptToken !== "string" || !RECEIPT_TOKEN_PATTERN.test(receiptToken)) throw notFound();
+  const refund = await Refund.findOne({ receiptToken, status: REFUND_STATUS.DONE }).setOptions({ skipTenant: true }).lean();
+  if (!refund) throw notFound();
+  const { restaurantId } = refund;
+  const [restaurant, payment, session] = await Promise.all([
+    Restaurant.findById(restaurantId).select("name legal").lean(),
+    Payment.findOne({ _id: refund.paymentId, restaurantId }).select("paidAt tse.status tse.txNumber").lean(),
+    TableSession.findOne({ _id: refund.sessionId, restaurantId }).select("pickup.number").lean(),
+  ]);
+  if (!restaurant || !payment) throw notFound();
+  const lines = mergeReceiptLines(refund.lines);
+  return {
+    restaurant: serializeRestaurant(restaurant),
+    receiptNumber: receiptNumberOf(refund),
+    originalReceiptNumber: receiptNumberOf(payment),
+    pickupNumber: session?.pickup?.number ?? null,
+    lines,
+    totalsByVat: totalsByVat(lines),
+    totalCents: refund.amountCents,
+    method: refund.method,
+    paidAt: iso(payment.paidAt),
+    refundedAt: iso(refund.refundedAt),
+    signature: serializeSignature(refund.tse),
   };
 };
 

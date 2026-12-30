@@ -1,31 +1,38 @@
 import Payment from "../payments/payment.model.js";
+import Refund from "../payments/refund.model.js";
 import { tableNumbersOf } from "../tables/tableNumbers.js";
 import { countFailedOrderSignatures, listFailedOrderSignatures } from "../ordering/order.signing.js";
 
 // The signatures of a restaurant that failed, for the owner to see and push
-// through by hand (#29): a payment's Kassenbeleg, an order's Bestellung, or
-// one of its corrections. A correction is listed as kind ORDER under its
+// through by hand (#29): a payment's or a refund's Kassenbeleg, an order's
+// Bestellung, or one of its corrections. A correction is listed as kind ORDER under its
 // order's id, since retrying the order signs its corrections too.
 
 export const FAILED_LIST_LIMIT = 100;
 
-// Failed payments + failed orders + failed corrections.
+// Failed payments + failed refunds + failed orders + failed corrections.
 export const countFailedSignatures = async (restaurantId) => {
-  const [payments, orders] = await Promise.all([
+  const [payments, refunds, orders] = await Promise.all([
     Payment.countDocuments({ restaurantId, "tse.status": "FAILED" }),
+    Refund.countDocuments({ restaurantId, "tse.status": "FAILED" }),
     countFailedOrderSignatures(restaurantId),
   ]);
-  return payments + orders;
+  return payments + refunds + orders;
 };
 
 // Newest first, at most FAILED_LIST_LIMIT. `error` is the stored
 // `lastError`: fiskaly's code and message, never a secret.
 export const listFailedSignatures = async (restaurantId) => {
-  const [payments, orders] = await Promise.all([
+  const [payments, refunds, orders] = await Promise.all([
     Payment.find({ restaurantId, "tse.status": "FAILED" })
       .sort({ paidAt: -1 })
       .limit(FAILED_LIST_LIMIT)
       .select("tableId paidAt amountCents tse.lastError tse.retryCount")
+      .lean(),
+    Refund.find({ restaurantId, "tse.status": "FAILED" })
+      .sort({ refundedAt: -1 })
+      .limit(FAILED_LIST_LIMIT)
+      .select("refundedAt amountCents tse.lastError tse.retryCount")
       .lean(),
     listFailedOrderSignatures(restaurantId),
   ]);
@@ -38,6 +45,14 @@ export const listFailedSignatures = async (restaurantId) => {
       amountCents: payment.amountCents,
       error: payment.tse.lastError,
       retryCount: payment.tse.retryCount,
+    })),
+    ...refunds.map((refund) => ({
+      kind: "REFUND",
+      id: refund._id,
+      at: refund.refundedAt,
+      amountCents: -refund.amountCents,
+      error: refund.tse.lastError,
+      retryCount: refund.tse.retryCount,
     })),
     ...orders.map((order) => ({ kind: "ORDER", ...order })),
   ]

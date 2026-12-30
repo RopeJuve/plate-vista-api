@@ -1,6 +1,6 @@
 import mongoose from "mongoose";
 import Order from "./order.model.js";
-import { linesOnActiveTickets, ticketsOf } from "./tickets.js";
+import { linesOnActiveTickets, remainingQuantity, ticketsOf } from "./tickets.js";
 import { centsToDecimal } from "../payments/money.js";
 import { captureException, logger } from "../../shared/logger.js";
 import {
@@ -29,17 +29,17 @@ import {
 
 const SIGNABLE = ["PENDING", "FAILED"];
 
-// The lines a Bestellung records: those on tickets still being worked, one
-// per menu item title and unit price.
+// The lines a Bestellung records: those on tickets still being worked, without
+// refunded items, one per menu item title and unit price.
 export const linesToSign = (order) => {
   const merged = new Map();
   for (const line of linesOnActiveTickets(order.items || [], ticketsOf(order))) {
     const key = `${line.unitPriceCents}:${line.title}`;
     const entry = merged.get(key) || { text: line.title, unitPriceCents: line.unitPriceCents, quantity: 0 };
-    entry.quantity += line.quantity;
+    entry.quantity += remainingQuantity(line);
     merged.set(key, entry);
   }
-  return [...merged.values()];
+  return [...merged.values()].filter((line) => line.quantity > 0);
 };
 
 const keyOf = (line) => `${line.unitPriceCents}:${line.text}`;
@@ -79,9 +79,10 @@ export const correctionFor = (order, { station } = {}) => {
 
 // An order cancelled whole before its Bestellung was started at fiskaly has
 // nothing to sign. Once a transaction was started it is finished and then
-// corrected, so the TSE's record has no gap.
+// corrected, so the TSE's record has no gap. So is a paid order that was
+// refunded first: its lines were fixed then (refundedOrder.js).
 export const dropsSignature = (order) =>
-  Boolean(order.tse) && order.tse.status !== "SIGNED" && !order.tse.txId && linesToSign(order).length === 0;
+  Boolean(order.tse) && order.tse.status !== "SIGNED" && !order.tse.txId && !order.tse.lines && linesToSign(order).length === 0;
 
 // fiskaly reads every line item value as a string, the quantity included;
 // a number is rejected with E_PARSER (#58).
@@ -190,13 +191,15 @@ export const signOrder = async (orderId) => {
       try {
         device = await signingDevice(order.restaurantId);
         // The lines go with the transaction id: a transaction started
-        // earlier is finished with what it was started for.
+        // earlier is finished with what it was started for, and an order
+        // refunded before it was signed is signed as it was paid.
+        const fixed = order.tse.txId ? null : order.tse.lines;
         let lines = order.tse.txId ? order.tse.lines || [] : linesToSign(order);
         const { tx } = await finishTransaction({
           ...device,
           txId: order.tse.txId,
           saveTxId: async (txId) => {
-            lines = linesToSign(order);
+            lines = fixed ?? linesToSign(order);
             await save({}, { $set: { "tse.txId": txId, "tse.lines": lines } });
           },
           schema: () => orderSchema(lines),

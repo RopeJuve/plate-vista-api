@@ -65,6 +65,8 @@ const sessionSchema = new Schema(
           guestName: { type: String },
           number: { type: Number },
           businessDay: { type: String },
+          // What its Refunds that are done gave back.
+          refundedCents: { type: Number },
         },
         { _id: false }
       ),

@@ -9,7 +9,7 @@ import { publishBillPaid } from "./events.js";
 import { endPaymentInProgress } from "./unfreeze.js";
 import { isCardReaderAttempt, reopenFrozenBill } from "./billFreeze.js";
 import { isTseActive } from "../tse/tse.service.js";
-import { getSessionBill } from "../ordering/order.service.js";
+import { billLinesOf, getSessionBill } from "../ordering/order.service.js";
 import { findSession, touchSession } from "../ordering/session.service.js";
 import { announceRelease, isPickup, pickupNumberDraw, releaseHeldOrder } from "../ordering/pickup.service.js";
 import { AppError, duplicateKeyOn, isDuplicateKey } from "../../shared/errors.js";
@@ -88,6 +88,7 @@ const payBill = async (ctx, sessionId, { method, clientPaymentId, settle }, atte
             paidAt: new Date(),
             paidBy: ctx.actor?.type === "employee" ? ctx.actor.id : undefined,
             clientPaymentId,
+            ...(isPickup(bill.session) ? { lines: billLinesOf(bill.orders) } : {}),
             tse: { status: "PENDING" },
           },
         ],

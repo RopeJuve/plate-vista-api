@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import Payment, { PAYMENT_METHODS } from "./payment.model.js";
+import Refund, { REFUND_STATUS } from "./refund.model.js";
 import { parseDateRange } from "../ordering/order.stats.js";
 
 // How the dashboard groups payment methods: a card is a card, whether it was
@@ -12,7 +13,8 @@ const GROUPS = [
 
 // What the restaurant took per payment method group in the range (by paidAt),
 // each group naming the exact methods in it. Every group is listed, empty
-// ones with 0; a method appears only when it was used.
+// ones with 0; a method appears only when it was used. A Refund comes off the
+// Payment it gives back, and a Payment refunded in full is not counted.
 export const getSalesByPaymentMethod = async (restaurantId, query) => {
   const { query: range, error } = parseDateRange(query.start_date, query.end_date);
   if (error) return { error };
@@ -23,7 +25,18 @@ export const getSalesByPaymentMethod = async (restaurantId, query) => {
         ...(range.createdAt ? { paidAt: range.createdAt } : {}),
       },
     },
-    { $group: { _id: "$method", count: { $sum: 1 }, totalCents: { $sum: "$amountCents" } } },
+    {
+      $lookup: {
+        from: Refund.collection.name,
+        localField: "_id",
+        foreignField: "paymentId",
+        pipeline: [{ $match: { status: REFUND_STATUS.DONE } }, { $project: { amountCents: 1 } }],
+        as: "refunds",
+      },
+    },
+    { $set: { keptCents: { $subtract: ["$amountCents", { $sum: "$refunds.amountCents" }] } } },
+    { $match: { keptCents: { $gt: 0 } } },
+    { $group: { _id: "$method", count: { $sum: 1 }, totalCents: { $sum: "$keptCents" } } },
   ]);
   const byMethod = new Map(rows.map((row) => [row._id, row]));
   return GROUPS.map(({ group, methods }) => {

@@ -1,0 +1,612 @@
+process.env.JWT_SECRET = "test-secret-pickup-refund";
+process.env.NODE_ENV = "test";
+process.env.DEPLOY_TARGET = "local";
+process.env.ENCRYPTION_KEY = Buffer.alloc(32, 5).toString("base64");
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { WebSocket } from "ws";
+import { MongoMemoryReplSet } from "mongodb-memory-server";
+import { connectToDatabase, disconnectDatabase } from "../../src/db/db.js";
+import { generateTableToken, generateToken } from "../../src/shared/auth.js";
+import TableSession from "../../src/modules/ordering/session.model.js";
+import { createTseSweep } from "../../src/jobs/tseSweep.js";
+import Payment from "../../src/modules/payments/payment.model.js";
+import Refund from "../../src/modules/payments/refund.model.js";
+import { signing } from "../../src/modules/payments/signing.js";
+import Order from "../../src/modules/ordering/order.model.js";
+import MenuItem from "../../src/modules/menu/menuItem.model.js";
+import Table from "../../src/modules/tables/table.model.js";
+import Employee from "../../src/modules/staff/employee.model.js";
+import Restaurant from "../../src/modules/restaurants/restaurant.model.js";
+import Category from "../../src/modules/categories/category.model.js";
+import { createFiskalyClient } from "../../src/modules/tse/fiskaly.client.js";
+import { setFiskalyClient, setupTse } from "../../src/modules/tse/tse.service.js";
+import { createFakeFiskaly } from "../support/fakeFiskaly.js";
+
+// An owner or admin refunds a paid Pickup in full (#161, ADR-0012). Everything
+// goes over HTTP and the WebSocket; what the TSE recorded is read at the fake.
+
+const LEGAL = {
+  legalName: "Pizza Eck GmbH",
+  address: { street: "Hauptstraße 1", zip: "10115", city: "Berlin", country: "DE" },
+  taxNumber: "27/123/45678",
+};
+
+let replset;
+let app;
+let request;
+let server;
+let sockets;
+let port;
+let fiskaly;
+const realRequestSigning = signing.requestSigning;
+
+const waitFor = async (messages, predicate, timeout = 3000) => {
+  const start = Date.now();
+  while (Date.now() - start < timeout) {
+    const found = messages.find(predicate);
+    if (found) return found;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`timed out; messages=${JSON.stringify(messages)}`);
+};
+
+const connect = (token) =>
+  new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(token)}`);
+    const messages = [];
+    ws.on("message", (buf) => messages.push(JSON.parse(buf.toString())));
+    ws.on("error", reject);
+    ws.on("open", () =>
+      resolve({
+        messages,
+        event: async (name, match = () => true) =>
+          (await waitFor(messages, (message) => message.event === name && match(message.data))).data,
+        ask: async (type, payload) => {
+          const requestId = randomUUID();
+          ws.send(JSON.stringify({ type, requestId, payload }));
+          return waitFor(messages, (message) => message.type === "ack" && message.requestId === requestId);
+        },
+      })
+    );
+  });
+
+// A restaurant with pickup on, an active TSE, table 4, a pizza (10.00 €,
+// kitchen), a beer (4.50 €, bar), and a bar and a kitchen screen connected.
+const place = async (settings = {}) => {
+  const suffix = randomUUID().slice(0, 8);
+  const restaurant = await Restaurant.create({
+    name: `R${suffix}`,
+    slug: `r-${suffix}`,
+    legal: LEGAL,
+    pickupEnabled: true,
+    ...settings,
+  });
+  const restaurantId = restaurant._id;
+  await setupTse(restaurantId);
+  const hire = (position) =>
+    Employee.create({
+      restaurantId,
+      employee: `${position}-${suffix}`,
+      email: `${position}-${suffix}@example.com`,
+      password: "x".repeat(60),
+      position,
+      role: position === "bar" ? "staff" : position,
+    });
+  const table = await Table.create({ restaurantId, tableNumber: 4, capacity: 4 });
+  const food = await Category.create({ restaurantId, name: "food", station: "kitchen", vatRate: "REDUCED_1", position: 1 });
+  const drinks = await Category.create({ restaurantId, name: "drinks", station: "bar", vatRate: "NORMAL", position: 2 });
+  const pizza = await MenuItem.create({ restaurantId, title: "Pizza", priceCents: 1000, categoryId: food._id, inStock: true });
+  const beer = await MenuItem.create({ restaurantId, title: "Beer", priceCents: 450, categoryId: drinks._id, inStock: true });
+  const tokens = {};
+  for (const position of ["owner", "admin", "bar", "kitchen"]) tokens[position] = generateToken(await hire(position));
+  const bar = await connect(tokens.bar);
+  const kitchen = await connect(tokens.kitchen);
+  const as = (token) => (method, path, body) =>
+    request(app)[method](`/api/v1${path}`).set("Authorization", `Bearer ${token}`).send(body);
+  const api = as(tokens.owner);
+  const pizzaAndBeer = [{ productId: String(pizza._id), quantity: 1 }, { productId: String(beer._id), quantity: 1 }];
+  const enter = (payload = {}, screen = bar) =>
+    screen.ask("order.create", { clientOrderId: randomUUID(), items: pizzaAndBeer, pickup: {}, ...payload });
+  const pay = (sessionId, body = {}) =>
+    api("post", `/sessions/${sessionId}/payments`, {
+      method: "CASH",
+      clientPaymentId: randomUUID(),
+      expectedTotalCents: 1450,
+      ...body,
+    });
+  // A paid Pickup with a pizza and a beer (14.50 €): its order, and its Payment.
+  const paidPickup = async (body) => {
+    const ack = await enter();
+    assert.equal(ack.ok, true, JSON.stringify(ack));
+    const paid = await pay(ack.data.order.sessionId, body);
+    assert.equal(paid.status, 201, JSON.stringify(paid.body));
+    return { order: ack.data.order, sessionId: ack.data.order.sessionId, payment: paid.body };
+  };
+  const refund = (sessionId, body = {}, token = tokens.owner) =>
+    as(token)("post", `/sessions/${sessionId}/refunds`, { reason: "Oven broke", clientRefundId: randomUUID(), ...body });
+  const move = async (order, station, statuses) => {
+    const screen = await connect(tokens.bar);
+    for (const status of statuses) {
+      const moved = await screen.ask("order.status", { orderId: order._id, status, station });
+      assert.equal(moved.ok, true, JSON.stringify(moved));
+    }
+  };
+  return {
+    restaurantId,
+    table,
+    tokens,
+    bar,
+    kitchen,
+    // Another bar screen: one socket takes 10 messages in 10 seconds.
+    screen: () => connect(tokens.bar),
+    as,
+    api,
+    enter,
+    pay,
+    paidPickup,
+    refund,
+    move,
+    board: async () => (await api("get", "/staff/board")).body,
+    bill: async (sessionId) => (await api("get", `/sessions/${sessionId}/bill`)).body,
+    failed: async () => (await api("get", "/tse/failed")).body.items,
+    // What this restaurant sold, as every statistic tells it.
+    sales: async () => {
+      const [total, summary, byItem, byDate, byCategory, byMethod] = await Promise.all(
+        ["sales", "summary", "sales/menu-items", "orders/by-date", "sales/categories", "sales/payment-methods"].map(
+          async (path) => (await api("get", `/statistics/${path}`)).body
+        )
+      );
+      const items = await MenuItem.find({ restaurantId }).lean();
+      return {
+        total: total.totalCents,
+        summary: [summary.ordersCount, summary.totalCents, summary.itemsSold],
+        byItem: byItem.length,
+        byDate: byDate.length,
+        byCategory: byCategory.length,
+        byMethod: byMethod.flatMap(({ methods }) => methods),
+        itemsSold: items.reduce((sum, item) => sum + item.numSold, 0),
+      };
+    },
+  };
+};
+
+// The token of a guest bound to this Pickup.
+const guestOf = ({ restaurantId }, { sessionId }) => generateTableToken({ restaurantId, tableId: "", sessionId });
+
+const STARTED = ["accepted", "preparing"];
+const HANDED_OVER = ["accepted", "preparing", "ready", "served"];
+const NO_SALES = { total: 0, summary: [0, 0, 0], byItem: 0, byDate: 0, byCategory: 0, byMethod: [], itemsSold: 0 };
+
+// Longer than any event takes to arrive.
+const settle = () => new Promise((resolve) => setTimeout(resolve, 100));
+const eventsOf = (screen, { order, sessionId }) =>
+  screen.messages
+    .filter((message) => message.type === "event")
+    .filter(({ data }) =>
+      [data.sessionId, data.session?._id, data.order?.sessionId, data.refund?.sessionId].includes(sessionId) || data.orderId === order._id
+    )
+    .map((message) => message.event);
+
+const sweep = () => createTseSweep().runOnce();
+// What the TSE recorded, oldest first: each finished transaction's receipt or
+// order lines.
+const recorded = () =>
+  fiskaly.allTss().flatMap((tss) =>
+    [...tss.transactions.values()]
+      .filter((tx) => tx.state === "FINISHED")
+      .map(({ schema }) => schema.standard_v1.receipt ?? schema.standard_v1.order.line_items)
+  );
+const lines = (quantity) => [
+  { quantity, text: "Pizza", price_per_unit: "10.00" },
+  { quantity, text: "Beer", price_per_unit: "4.50" },
+];
+const kassenbeleg = (sign, type = "CASH") => ({
+  receipt_type: "RECEIPT",
+  amounts_per_vat_rate: [
+    { vat_rate: "NORMAL", amount: `${sign}4.50` },
+    { vat_rate: "REDUCED_1", amount: `${sign}10.00` },
+  ],
+  amounts_per_payment_type: [{ payment_type: type, amount: `${sign}14.50` }],
+});
+const sortedRecord = () => recorded().map((entry) => JSON.stringify(entry)).sort();
+const sorted = (entries) => entries.map((entry) => JSON.stringify(entry)).sort();
+
+test.before(async () => {
+  replset = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
+  process.env.MONGO_DB_URL = replset.getUri();
+  await connectToDatabase();
+  ({ default: request } = await import("supertest"));
+  ({ default: app } = await import("../../src/app.js"));
+  await Promise.all([Payment.init(), Refund.init(), TableSession.init(), Order.init()]);
+  server = app.listen(0);
+  await new Promise((resolve) => server.once("listening", resolve));
+  port = server.address().port;
+  const { attachWebSocket } = await import("../../src/realtime/wsServer.js");
+  sockets = attachWebSocket(server);
+}, { timeout: 180000 });
+
+let asked;
+test.beforeEach(async () => {
+  // The sweep looks across restaurants: leave it only this test's.
+  for (const model of [Order, Payment, Refund]) await model.deleteMany({}).setOptions({ skipTenant: true });
+  fiskaly = createFakeFiskaly();
+  setFiskalyClient(createFiskalyClient({ apiKey: "key", apiSecret: "secret", fetch: fiskaly.fetch }));
+  // The tests sign with the sweep.
+  asked = [];
+  signing.requestSigning = async ({ kind, id }) => {
+    asked.push({ kind, id: String(id) });
+  };
+});
+
+test.afterEach(() => {
+  setFiskalyClient(null);
+  signing.requestSigning = realRequestSigning;
+});
+
+test.after(async () => {
+  for (const client of sockets?.clients || []) client.terminate();
+  if (sockets) await new Promise((resolve) => sockets.close(() => resolve()));
+  if (server) await new Promise((resolve) => server.close(() => resolve()));
+  await disconnectDatabase();
+  await replset?.stop();
+});
+
+for (const method of ["CASH", "CARD_TERMINAL"]) {
+  test(`the owner refunds a Pickup paid by ${method}: the tickets are cancelled live and it closes`, async () => {
+    const p = await place();
+    const pickup = await p.paidPickup({ method });
+    // Also a ticket that is being made, which nobody can cancel otherwise.
+    await p.move(pickup.order, "kitchen", STARTED);
+    const res = await p.refund(pickup.sessionId, { reason: " Oven broke " });
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+    const { id, createdAt, refundedAt, receiptToken, refundedBy, lines: refunded, ...rest } = res.body;
+    assert.deepEqual(rest, {
+      sessionId: pickup.sessionId,
+      paymentId: pickup.payment.id,
+      status: "done",
+      method,
+      amountCents: 1450,
+      reason: "Oven broke",
+      signature: { status: "PENDING" },
+    });
+    assert.ok(id && createdAt && refundedAt && refundedBy);
+    assert.match(receiptToken, /^[0-9a-f]{32}$/);
+    assert.notEqual(receiptToken, pickup.payment.receiptToken);
+    assert.deepEqual(
+      refunded.map(({ title, quantity, unitPriceCents, lineTotalCents, vatRate }) => [title, quantity, unitPriceCents, lineTotalCents, vatRate]),
+      [["Pizza", 1, 1000, 1000, "REDUCED_1"], ["Beer", 1, 450, 450, "NORMAL"]]
+    );
+
+    for (const screen of [p.bar, p.kitchen]) {
+      await screen.event("session.closed");
+      assert.deepEqual(eventsOf(screen, pickup).slice(-4), ["order.updated", "bill.refunded", "refund.updated", "session.closed"]);
+      const { order } = await screen.event("order.updated");
+      assert.equal(order.status, "cancelled");
+      assert.deepEqual(order.tickets, [
+        { station: "kitchen", status: "cancelled", cancelReason: "Refunded" },
+        { station: "bar", status: "cancelled", cancelReason: "Refunded" },
+      ]);
+      assert.deepEqual(order.items.map((item) => [item.quantity, item.refundedQuantity]), [[1, 1], [1, 1]]);
+      assert.deepEqual(await screen.event("bill.refunded"), {
+        sessionId: pickup.sessionId, refundId: id, amountCents: 1450, refundedCents: 1450, receiptToken,
+      });
+      assert.deepEqual((await screen.event("refund.updated")).refund, res.body);
+    }
+    const board = await p.board();
+    assert.deepEqual([board.sessions, board.orders], [[], []]);
+    assert.equal(board.recentlyClosed[0]._id, pickup.sessionId);
+    assert.equal(board.recentlyClosed[0].refundedCents, 1450);
+    const bill = await p.bill(pickup.sessionId);
+    assert.deepEqual(bill.refunds, [res.body]);
+    assert.equal(bill.payment.amountCents, 1450);
+  });
+}
+
+test("only the owner and admins refund", async () => {
+  const p = await place();
+  const pickup = await p.paidPickup();
+  const scan = await request(app).post(`/api/v1/auth/table/${p.table.qrCode}`).send({});
+  const guestToken = guestOf(p, pickup);
+  for (const token of [p.tokens.bar, p.tokens.kitchen, scan.body.token, guestToken]) {
+    assert.equal((await p.refund(pickup.sessionId, {}, token)).status, 403);
+  }
+  assert.deepEqual((await p.bill(pickup.sessionId)).refunds, []);
+  // Another restaurant's owner does not find it.
+  assert.equal((await p.refund(pickup.sessionId, {}, (await place()).tokens.owner)).status, 404);
+  assert.equal((await p.refund(pickup.sessionId, {}, p.tokens.admin)).status, 201);
+});
+
+test("a refund needs a reason and an id of its own", async () => {
+  const p = await place();
+  const pickup = await p.paidPickup();
+  for (const [body, field] of [
+    [{ reason: undefined }, "reason"],
+    [{ reason: "  " }, "reason"],
+    [{ reason: "x".repeat(501) }, "reason"],
+    [{ clientRefundId: undefined }, "clientRefundId"],
+    [{ clientRefundId: "x".repeat(101) }, "clientRefundId"],
+  ]) {
+    const res = await p.refund(pickup.sessionId, body);
+    assert.equal(res.status, 400);
+    assert.equal(res.body.code, "VALIDATION");
+    assert.ok(res.body.details.fields[field], JSON.stringify(res.body));
+  }
+  const clientRefundId = randomUUID();
+  assert.equal((await p.refund(pickup.sessionId, { clientRefundId })).status, 201);
+  const other = await p.paidPickup();
+  assert.equal((await p.refund(other.sessionId, { clientRefundId })).body.code, "VALIDATION");
+});
+
+test("a table's bill, an unpaid Pickup and a payment Stripe took are not refunded", async () => {
+  const p = await place();
+  const seated = await p.enter({ pickup: undefined, tableId: String(p.table._id) });
+  const tableSession = seated.data.order.sessionId;
+  const refused = async (sessionId, code, details) => {
+    const res = await p.refund(sessionId);
+    assert.equal(res.status, 409, JSON.stringify(res.body));
+    assert.deepEqual([res.body.code, res.body.details], [code, details]);
+  };
+  await refused(tableSession, "REFUND_UNAVAILABLE", { reason: "TABLE_BILL" });
+  assert.equal((await p.pay(tableSession)).status, 201);
+  await refused(tableSession, "REFUND_UNAVAILABLE", { reason: "TABLE_BILL" });
+  assert.equal((await p.bill(tableSession)).totalCents, 1450);
+
+  const held = (await p.enter()).data.order;
+  await refused(held.sessionId, "BILL_UNPAID", undefined);
+  assert.equal((await p.board()).sessions.find(({ _id }) => _id === held.sessionId).heldOrder._id, held._id);
+
+  const byReader = await p.paidPickup();
+  await Payment.updateOne({ _id: byReader.payment.id, restaurantId: p.restaurantId }, { $set: { method: "CARD_READER" } });
+  await refused(byReader.sessionId, "REFUND_UNAVAILABLE", { reason: "PAYMENT_METHOD" });
+});
+
+test("a repeated request, also at the same moment, results in one refund", async () => {
+  const p = await place();
+  const pickup = await p.paidPickup();
+  const body = { clientRefundId: randomUUID() };
+  const answers = await Promise.all(Array.from({ length: 4 }, () => p.refund(pickup.sessionId, body)));
+  answers.push(await p.refund(pickup.sessionId, body));
+  assert.deepEqual(answers.map((res) => res.status).sort(), [200, 200, 200, 200, 201], JSON.stringify(answers.map((res) => res.body)));
+  assert.equal(new Set(answers.map((res) => res.body.id)).size, 1);
+  await settle();
+  assert.equal(eventsOf(p.bar, pickup).filter((name) => name === "bill.refunded").length, 1);
+  assert.equal((await p.bill(pickup.sessionId)).refunds.length, 1);
+  assert.deepEqual(await p.sales(), NO_SALES);
+});
+
+test("two refunds at the same moment give the money back once", async () => {
+  const p = await place();
+  for (let round = 0; round < 6; round += 1) {
+    const screen = await p.screen();
+    const held = (await p.enter({}, screen)).data.order;
+    await p.pay(held.sessionId);
+    const answers = await Promise.all([p.refund(held.sessionId), p.refund(held.sessionId, {}, p.tokens.admin)]);
+    assert.deepEqual(answers.map((res) => res.status).sort(), [201, 409]);
+    assert.equal(answers.find((res) => res.status === 409).body.code, "NOTHING_TO_REFUND");
+    assert.equal((await p.bill(held.sessionId)).refunds.length, 1);
+  }
+  assert.deepEqual(await p.sales(), NO_SALES);
+});
+
+test("a refund at the same moment as a hand-over: both see what the other did", async () => {
+  const p = await place();
+  for (let round = 0; round < 6; round += 1) {
+    const screen = await p.screen();
+    const held = (await p.enter({}, screen)).data.order;
+    await p.pay(held.sessionId);
+    await p.move(held, "kitchen", ["accepted", "preparing", "ready"]);
+    const [res, moved] = await Promise.all([
+      p.refund(held.sessionId),
+      new Promise((resolve) => setTimeout(resolve, round * 3)).then(() =>
+        screen.ask("order.status", { orderId: held._id, status: "served", station: "kitchen" })
+      ),
+    ]);
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+    const { order } = await p.bar.event("order.updated", (data) => data.order._id === held._id);
+    assert.equal(order.tickets[0].status, moved.ok ? "served" : "cancelled");
+    assert.equal((await p.board()).recentlyClosed.some(({ _id }) => _id === held.sessionId), true);
+  }
+  assert.deepEqual(await p.sales(), NO_SALES);
+});
+
+test("the TSE gets the negative receipt and the order's correction, once", async () => {
+  const p = await place();
+  const pickup = await p.paidPickup({ method: "CARD_TERMINAL" });
+  assert.equal((await sweep()).attempted, 2);
+  asked.length = 0;
+  const { body: refund } = await p.refund(pickup.sessionId);
+  assert.deepEqual(asked, [{ kind: "ORDER", id: pickup.order._id }, { kind: "REFUND", id: refund.id }]);
+  assert.equal((await sweep()).attempted, 2);
+  assert.equal((await sweep()).attempted, 0);
+  assert.deepEqual(sortedRecord(), sorted([
+    lines("1"), kassenbeleg("", "NON_CASH"), lines("-1"), kassenbeleg("-", "NON_CASH"),
+  ]));
+  const [signed] = (await p.bill(pickup.sessionId)).refunds;
+  assert.deepEqual(signed, { ...refund, signature: { status: "SIGNED" } });
+  assert.deepEqual((await p.bar.event("refund.updated", ({ refund: shown }) => shown.signature.status === "SIGNED")).refund, signed);
+  assert.deepEqual(await p.failed(), []);
+});
+
+test("a Pickup refunded before anything was signed is signed as it was paid, then corrected", async () => {
+  const p = await place();
+  const pickup = await p.paidPickup();
+  await p.refund(pickup.sessionId);
+  await sweep();
+  assert.equal((await sweep()).attempted, 0);
+  assert.deepEqual(sortedRecord(), sorted([lines("1"), kassenbeleg(""), lines("-1"), kassenbeleg("-")]));
+});
+
+test("a refund that lands while the order is being signed is corrected by the same signer", async () => {
+  const p = await place();
+  const pickup = await p.paidPickup();
+  let refunded;
+  fiskaly.afterNext(({ op, body }) => op === "finishTx" && Boolean(body.schema.standard_v1.order), async () => {
+    refunded = await p.refund(pickup.sessionId);
+  });
+  await sweep();
+  assert.equal(refunded.status, 201, JSON.stringify(refunded.body));
+  await sweep();
+  assert.deepEqual(sortedRecord(), sorted([lines("1"), kassenbeleg(""), lines("-1"), kassenbeleg("-")]));
+});
+
+test("refund signatures that fail are listed and can be retried; the refund stands", async () => {
+  const p = await place();
+  const pickup = await p.paidPickup();
+  await sweep();
+  const { body: refund } = await p.refund(pickup.sessionId);
+  fiskaly.failNext("startTx", { status: 500, code: "E_DOWN", message: "down" });
+  fiskaly.failNext("startTx", { status: 500, code: "E_DOWN", message: "down" });
+  await sweep();
+  const failed = await p.failed();
+  assert.deepEqual(
+    failed.map(({ kind, id, tableNumber, amountCents, error, retryCount }) => [kind, id, tableNumber, amountCents, error, retryCount]).sort(),
+    [
+      ["ORDER", pickup.order._id, null, -1450, "fiskaly 500 E_DOWN: down", 1],
+      ["REFUND", refund.id, null, -1450, "fiskaly 500 E_DOWN: down", 1],
+    ]
+  );
+  assert.equal(failed.find(({ kind }) => kind === "REFUND").at, refund.refundedAt);
+  assert.equal((await p.api("get", "/tse")).body.failedSignatures, 2);
+  await p.bar.event("refund.updated", (data) => data.refund.signature.status === "FAILED");
+  const [shown] = (await p.bill(pickup.sessionId)).refunds;
+  assert.deepEqual([shown.status, shown.signature.status], ["done", "FAILED"]);
+
+  for (const { kind, id } of failed) {
+    const retried = await p.api("post", `/tse/failed/${kind}/${id}/retry`);
+    assert.deepEqual([retried.status, retried.body], [200, { status: "SIGNED" }]);
+    assert.equal((await p.api("post", `/tse/failed/${kind}/${id}/retry`)).status, 404);
+  }
+  assert.deepEqual(await p.failed(), []);
+  assert.deepEqual(sortedRecord(), sorted([lines("1"), kassenbeleg(""), lines("-1"), kassenbeleg("-")]));
+});
+
+test("two signers at the same moment sign a refund once", async () => {
+  const p = await place();
+  const pickup = await p.paidPickup();
+  await sweep();
+  await p.refund(pickup.sessionId);
+  await Promise.all([sweep(), sweep(), sweep()]);
+  assert.equal(recorded().length, 4);
+});
+
+const receipt = (path, token) => request(app).get(`/api/v1/${path}/${token}`);
+
+test("the original Receipt stays as it was; the refund has its own, with VAT per rate", async () => {
+  const p = await place();
+  const pickup = await p.paidPickup();
+  await sweep();
+  const before = (await receipt("receipts", pickup.payment.receiptToken)).body;
+  const { body: refund } = await p.refund(pickup.sessionId);
+
+  const unsigned = await receipt("refund-receipts", refund.receiptToken);
+  assert.equal(unsigned.status, 200, JSON.stringify(unsigned.body));
+  assert.equal(unsigned.body.receiptNumber, null);
+  assert.deepEqual(unsigned.body.signature, { status: "PENDING" });
+  await sweep();
+  assert.deepEqual((await receipt("receipts", pickup.payment.receiptToken)).body, before);
+
+  const { signature, receiptNumber, ...rest } = (await receipt("refund-receipts", refund.receiptToken)).body;
+  assert.deepEqual(rest, {
+    restaurant: before.restaurant,
+    originalReceiptNumber: before.receiptNumber,
+    pickupNumber: 1,
+    lines: [
+      { title: "Pizza", quantity: 1, unitPriceCents: 1000, lineTotalCents: 1000, vatRate: "REDUCED_1" },
+      { title: "Beer", quantity: 1, unitPriceCents: 450, lineTotalCents: 450, vatRate: "NORMAL" },
+    ],
+    totalsByVat: [
+      { vatRate: "NORMAL", netCents: 378, vatCents: 72, grossCents: 450 },
+      { vatRate: "REDUCED_1", netCents: 935, vatCents: 65, grossCents: 1000 },
+    ],
+    totalCents: 1450,
+    method: "CASH",
+    paidAt: before.paidAt,
+    refundedAt: refund.refundedAt,
+  });
+  assert.equal(signature.status, "SIGNED");
+  assert.equal(signature.txNumber, receiptNumber);
+  assert.ok(receiptNumber > before.receiptNumber && signature.value && signature.qrCodeData);
+
+  // Neither token opens the other's receipt.
+  assert.equal((await receipt("receipts", refund.receiptToken)).status, 404);
+  assert.equal((await receipt("refund-receipts", pickup.payment.receiptToken)).status, 404);
+  assert.equal((await receipt("refund-receipts", "not-a-token")).status, 404);
+});
+
+test("the Receipt is unchanged too when the payment was not signed yet", async () => {
+  const p = await place();
+  const pickup = await p.paidPickup();
+  const before = (await receipt("receipts", pickup.payment.receiptToken)).body;
+  await p.refund(pickup.sessionId);
+  assert.deepEqual((await receipt("receipts", pickup.payment.receiptToken)).body, before);
+  await sweep();
+  assert.equal((await receipt("receipts", pickup.payment.receiptToken)).body.signature.status, "SIGNED");
+});
+
+test("every statistic takes the refund off, and leaves other sales alone", async () => {
+  const p = await place();
+  const kept = await p.paidPickup();
+  const one = await p.sales();
+  assert.deepEqual(one, {
+    total: 1450, summary: [1, 1450, 2], byItem: 2, byDate: 1, byCategory: 2,
+    byMethod: [{ method: "CASH", count: 1, totalCents: 1450 }], itemsSold: 2,
+  });
+  const cooking = await p.paidPickup({ method: "CARD_TERMINAL" });
+  const handedOver = await p.paidPickup();
+  await p.move(handedOver.order, "kitchen", HANDED_OVER);
+  await p.move(handedOver.order, "bar", HANDED_OVER);
+  assert.equal((await p.sales()).total, 4350);
+  assert.equal((await p.refund(cooking.sessionId)).status, 201);
+  assert.equal((await p.refund(handedOver.sessionId)).status, 201);
+  assert.deepEqual(await p.sales(), one);
+  assert.equal((await p.bill(kept.sessionId)).totalCents, 1450);
+});
+
+test("a Pickup that was handed over is refunded without touching its tickets or opening it again", async () => {
+  const p = await place();
+  const pickup = await p.paidPickup();
+  await p.move(pickup.order, "kitchen", HANDED_OVER);
+  await p.move(pickup.order, "bar", HANDED_OVER);
+  await p.bar.event("session.closed");
+  await sweep();
+  assert.equal((await p.refund(pickup.sessionId)).status, 201);
+  await sweep();
+  await settle();
+  assert.deepEqual(eventsOf(p.bar, pickup).slice(-4), ["session.closed", "bill.refunded", "refund.updated", "refund.updated"]);
+  const bill = await p.bill(pickup.sessionId);
+  assert.deepEqual(bill.orders[0].tickets.map(({ status }) => status), ["served", "served"]);
+  assert.deepEqual([bill.totalCents, bill.payment.amountCents, bill.session.refundedCents], [0, 1450, 1450]);
+  assert.deepEqual(sortedRecord(), sorted([lines("1"), kassenbeleg(""), lines("-1"), kassenbeleg("-")]));
+});
+
+test("what was handed over stays so when only the rest is still being made", async () => {
+  const p = await place();
+  const pickup = await p.paidPickup();
+  await p.move(pickup.order, "bar", HANDED_OVER);
+  await p.refund(pickup.sessionId);
+  const { order } = await p.kitchen.event("order.updated");
+  assert.deepEqual(order.tickets.map(({ station, status }) => [station, status]), [["kitchen", "cancelled"], ["bar", "served"]]);
+  assert.equal(order.totalCents, 0);
+  await p.kitchen.event("session.closed");
+  assert.deepEqual(await p.sales(), NO_SALES);
+});
+
+test("a guest of the Pickup sees the refund but never the reason", async () => {
+  const p = await place();
+  const pickup = await p.paidPickup();
+  const token = guestOf(p, pickup);
+  const guest = await connect(token);
+  await settle();
+  const { body: refund } = await p.refund(pickup.sessionId, { reason: "Guest was rude" });
+  await guest.event("session.closed");
+  assert.equal(JSON.stringify(guest.messages).includes("rude"), false);
+  assert.deepEqual(eventsOf(guest, pickup), ["order.updated", "bill.refunded", "session.closed"]);
+  const bill = await p.as(token)("get", `/sessions/${pickup.sessionId}/bill`);
+  assert.equal(bill.status, 200, JSON.stringify(bill.body));
+  const { reason, refundedBy, signature, ...shown } = refund;
+  assert.ok(reason && refundedBy && signature);
+  assert.deepEqual(bill.body.refunds, [shown]);
+});

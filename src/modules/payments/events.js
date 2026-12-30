@@ -1,5 +1,6 @@
 import { publish } from "../../realtime/events.js";
 import { captureException, logger } from "../../shared/logger.js";
+import { serializeRefund } from "./serialize.js";
 
 // Payment events for staff screens and the guest's table page
 // (src/realtime/PROTOCOL.md 2.3). Fire-and-forget: a failed emit is logged,
@@ -95,6 +96,29 @@ export const publishBillPaymentFailed = ({ restaurantId, sessionId, tableNumber,
       message: failure.message,
       failedAt: failedAt.toISOString(),
     }),
+  });
+
+// A Refund is done (PROTOCOL 2.8). It goes to the guest too, so it doesn't say why.
+export const publishBillRefunded = (refund, { refundedCents }) =>
+  send({
+    restaurantId: refund.restaurantId,
+    sessionId: refund.sessionId,
+    message: event("bill.refunded", {
+      sessionId: String(refund.sessionId),
+      refundId: String(refund._id),
+      amountCents: refund.amountCents,
+      refundedCents,
+      receiptToken: refund.receiptToken,
+    }),
+  });
+
+// A Refund changed (PROTOCOL 2.8); staff only.
+export const publishRefundUpdated = (refund) =>
+  send({
+    restaurantId: refund.restaurantId,
+    sessionId: refund.sessionId,
+    audience: "staff",
+    message: event("refund.updated", { refund: serializeRefund(refund) }),
   });
 
 // A Late Payment was refunded (PROTOCOL 2.5); staff only.
