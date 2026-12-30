@@ -376,6 +376,7 @@ test("a bill without a table cannot be paid through the table's online payment; 
 test("a Late Payment for a bill without a table is refunded and listed with no table number", async () => {
   const p = await place();
   const { sessionId } = await p.pickup();
+  stripe.addPaidIntent("pi_cs_test_no_table", { stripeAccount: p.restaurant.payoutAccount.stripeAccountId, amount: 1450 });
   const delivered = await deliver(p, "checkout.session.completed", {
     id: "cs_test_no_table",
     object: "checkout.session",

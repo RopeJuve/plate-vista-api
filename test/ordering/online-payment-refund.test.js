@@ -96,28 +96,32 @@ const fixture = async () => {
   return { restaurant, table, sessionId, guestToken, start, payCash, close, payments, refunds };
 };
 
-const checkoutEvent = (place, checkoutSessionId, overrides = {}) => ({
-  id: `evt_${randomUUID()}`,
-  object: "event",
-  type: "checkout.session.completed",
-  account: place.restaurant.payoutAccount.stripeAccountId,
-  livemode: false,
-  created: Math.floor(Date.now() / 1000),
-  data: {
-    object: {
-      id: checkoutSessionId,
-      object: "checkout.session",
-      mode: "payment",
-      status: "complete",
-      payment_status: "paid",
-      payment_intent: `pi_${checkoutSessionId}`,
-      amount_total: 1450,
-      currency: "eur",
-      metadata: { restaurantId: String(place.restaurant._id), sessionId: place.sessionId, amountCents: "1450" },
-      ...overrides,
+// `fee` is the platform fee Stripe took with the payment.
+const checkoutEvent = (place, checkoutSessionId, { fee = 0 } = {}) => {
+  const stripeAccount = place.restaurant.payoutAccount.stripeAccountId;
+  stripe.addPaidIntent(`pi_${checkoutSessionId}`, { stripeAccount, amount: 1450, fee });
+  return {
+    id: `evt_${randomUUID()}`,
+    object: "event",
+    type: "checkout.session.completed",
+    account: stripeAccount,
+    livemode: false,
+    created: Math.floor(Date.now() / 1000),
+    data: {
+      object: {
+        id: checkoutSessionId,
+        object: "checkout.session",
+        mode: "payment",
+        status: "complete",
+        payment_status: "paid",
+        payment_intent: `pi_${checkoutSessionId}`,
+        amount_total: 1450,
+        currency: "eur",
+        metadata: { restaurantId: String(place.restaurant._id), sessionId: place.sessionId, amountCents: "1450" },
+      },
     },
-  },
-});
+  };
+};
 
 const deliver = (event) => {
   const { body, signature } = stripe.signedEvent(event, WEBHOOK_SECRET);
@@ -164,14 +168,15 @@ test.after(async () => {
 
 // Delivers a late completed event for `checkoutSessionId` and checks the one
 // refund, the one record, the event, and that no ONLINE Payment exists.
-const assertRefunded = async (place, checkoutSessionId, reason, type = "checkout.session.completed") => {
-  const res = await deliver({ ...checkoutEvent(place, checkoutSessionId), type });
+const assertRefunded = async (place, checkoutSessionId, reason, { type = "checkout.session.completed", fee = 0 } = {}) => {
+  const res = await deliver({ ...checkoutEvent(place, checkoutSessionId, { fee }), type });
   assert.equal(res.status, 200, JSON.stringify(res.body));
 
   const calls = refundCalls();
   assert.equal(calls.length, 1);
   const [, params, options] = calls[0];
-  assert.deepEqual(params, { payment_intent: `pi_${checkoutSessionId}`, refund_application_fee: true });
+  // Stripe refuses to give back a platform fee that was never taken.
+  assert.deepEqual(params, { payment_intent: `pi_${checkoutSessionId}`, ...(fee > 0 ? { refund_application_fee: true } : {}) });
   assert.deepEqual(options, {
     stripeAccount: place.restaurant.payoutAccount.stripeAccountId,
     idempotencyKey: checkoutSessionId,
@@ -219,6 +224,12 @@ test("a completed payment for a bill staff already paid is refunded as BILL_ALRE
   assert.equal((await place.payments()).length, 1);
 });
 
+test("a Late Payment the platform took a fee from is refunded with that fee", async () => {
+  const place = await fixture();
+  await place.payCash();
+  await assertRefunded(place, "cs_test_withFee", "BILL_ALREADY_PAID", { fee: 15 });
+});
+
 test("a completed payment for a bill that is not frozen for it is refunded as BILL_NOT_FROZEN", async () => {
   const place = await fixture();
   await assertRefunded(place, "cs_test_neverFrozen", "BILL_NOT_FROZEN");
@@ -254,6 +265,22 @@ test("a redelivered late event refunds once and records once", async () => {
   assert.equal((await place.refunds()).length, 1);
   assert.equal(eventsNamed("online_payment.refunded").length, 0);
 });
+
+for (const fee of [0, 15]) {
+  test(`Stripe refunded but its reply was lost: the next delivery asks for the same refund (fee ${fee})`, async () => {
+    const place = await fixture();
+    await place.payCash();
+    const event = checkoutEvent(place, `cs_test_lost_${fee}`, { fee });
+    stripe.loseReply("refunds.create");
+    assert.equal((await deliver(event)).status, 500);
+    assert.equal((await deliver(event)).status, 200);
+    const [first, second, ...more] = refundCalls();
+    assert.deepEqual(second, first);
+    assert.deepEqual(more, []);
+    assert.equal(stripe.refundsCreated(), 1);
+    assert.equal((await place.refunds()).length, 1);
+  });
+}
 
 test("a failed refund answers 500 and records nothing; the next delivery refunds", async () => {
   const place = await fixture();
@@ -350,6 +377,6 @@ test("a delayed payment that succeeds after staff won is refunded as BILL_ALREAD
   const checkoutSessionId = await place.start();
   stripe.processCheckoutSession(checkoutSessionId);
   await place.payCash();
-  await assertRefunded(place, checkoutSessionId, "BILL_ALREADY_PAID", "checkout.session.async_payment_succeeded");
+  await assertRefunded(place, checkoutSessionId, "BILL_ALREADY_PAID", { type: "checkout.session.async_payment_succeeded" });
   assert.equal((await place.payments()).length, 1);
 });

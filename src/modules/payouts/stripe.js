@@ -274,12 +274,21 @@ export const constructWebhookEvent = (rawBody, signature) => {
   }
 };
 
+// Has a refund give the platform fee back too, in proportion. Stripe refuses to
+// give back a fee that was never taken. The fee of a paid PaymentIntent never
+// changes, so the same refund is always asked for with the same parameters.
+const feeRefundOf = async (paymentIntentId, options) => {
+  const intent = await client().paymentIntents.retrieve(paymentIntentId, {}, options);
+  return intent.application_fee_amount > 0 ? { refund_application_fee: true } : {};
+};
+
 // Refunds a Late Payment in full on the restaurant's Payout Account, with the
 // platform fee given back too. The Checkout Session id is the idempotency
 // key, so a retried webhook never refunds twice.
 export const refundOnlinePayment = async ({ stripeAccountId, paymentIntentId, checkoutSessionId }) => {
+  const feeRefund = await feeRefundOf(paymentIntentId, { stripeAccount: stripeAccountId });
   const refund = await client().refunds.create(
-    { payment_intent: paymentIntentId, refund_application_fee: true },
+    { payment_intent: paymentIntentId, ...feeRefund },
     { stripeAccount: stripeAccountId, idempotencyKey: checkoutSessionId }
   );
   return { refundId: refund.id };
@@ -326,14 +335,13 @@ const REFUND_TIMEOUT = { timeout: 20_000, maxNetworkRetries: 1 };
 // when Stripe said no. Anything else throws, and then the money may have left.
 export const sendRefund = async ({ stripeAccountId, paymentIntentId, restaurantId, refundId, attempt, amountCents }) => {
   const options = onAccount(stripeAccountId);
-  // Stripe refuses to give back a fee that was never taken.
-  const intent = await client().paymentIntents.retrieve(paymentIntentId, {}, options);
+  const feeRefund = await feeRefundOf(paymentIntentId, options);
   try {
     const refund = await client().refunds.create(
       {
         payment_intent: paymentIntentId,
         amount: amountCents,
-        ...(intent.application_fee_amount > 0 ? { refund_application_fee: true } : {}),
+        ...feeRefund,
         metadata: { restaurantId: String(restaurantId), refundId: String(refundId), attempt: String(attempt) },
       },
       { ...options, ...REFUND_TIMEOUT, idempotencyKey: `refund-${refundId}-${attempt}` }

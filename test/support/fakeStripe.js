@@ -12,6 +12,7 @@
 //   fake.nextRefund({ status: "pending", pending_reason: "processing" }); // how the next refund Stripe makes comes out (default: succeeded)
 //   fake.changeRefund(id, { status: "failed", failure_reason: "declined" }); // Stripe changes a refund later; returns it (for webhook events)
 //   fake.refundsOn(stripeAccount);                       // refunds Stripe has on that account, oldest first
+//   fake.addPaidIntent("pi_1", { stripeAccount, amount: 1450, fee: 0 }); // a paid PaymentIntent of a made-up Checkout Session
 //   fake.forgetIdempotencyKeys();                        // a day later: a repeated refund key is a new request
 //   fake.afterNext("refunds.create", async () => {});     // runs once Stripe did the next such call, before the reply arrives
 //   fake.loseReply("refunds.create");                     // Stripe does the next such call, but the reply never arrives
@@ -194,30 +195,33 @@ export const createFakeStripe = () => {
 
   const makeRefund = (params, options) => {
     const payment = paymentOf(params.payment_intent, options.stripeAccount);
+    if (!payment) {
+      throw invalidRequest(`No such payment_intent: '${params.payment_intent}'`, {
+        code: "resource_missing",
+        param: "payment_intent",
+        statusCode: 404,
+      });
+    }
     const sentBack = refunds
       .filter((refund) => refund.payment_intent === params.payment_intent && !["failed", "canceled"].includes(refund.status))
       .reduce((sum, refund) => sum + refund.amount, 0);
-    // The Late Payment tests make up their PaymentIntents: those are refunded as asked.
-    if (payment) {
-      const left = payment.amount - sentBack;
-      if (left <= 0) {
-        throw invalidRequest(`Charge for ${params.payment_intent} has already been refunded.`, { code: "charge_already_refunded" });
-      }
-      if ((params.amount ?? left) > left) {
-        throw invalidRequest("Refund amount is greater than unrefunded amount on charge", { param: "amount" });
-      }
-      if (params.refund_application_fee && !payment.fee) {
-        throw invalidRequest(
-          `Attempting to refund_application_fee on ${params.payment_intent}, but it has no application fee`,
-          { param: "refund_application_fee" }
-        );
-      }
-      params = { ...params, amount: params.amount ?? left };
+    const left = payment.amount - sentBack;
+    if (left <= 0) {
+      throw invalidRequest(`Charge for ${params.payment_intent} has already been refunded.`, { code: "charge_already_refunded" });
+    }
+    if ((params.amount ?? left) > left) {
+      throw invalidRequest("Refund amount is greater than unrefunded amount on charge", { param: "amount" });
+    }
+    if (params.refund_application_fee && !payment.fee) {
+      throw invalidRequest(
+        `Attempting to refund_application_fee on ${params.payment_intent}, but it has no application fee`,
+        { param: "refund_application_fee" }
+      );
     }
     const refund = {
       id: `re_${randomBytes(12).toString("hex")}`,
       object: "refund",
-      amount: params.amount,
+      amount: params.amount ?? left,
       created: Math.floor(Date.now() / 1000),
       metadata: { ...params.metadata },
       payment_intent: params.payment_intent,
@@ -265,6 +269,18 @@ export const createFakeStripe = () => {
     changeRefund(id, fields) {
       const refund = refunds.find((found) => found.id === id);
       return withoutAccount(structuredClone(Object.assign(refund, fields)));
+    },
+    addPaidIntent(id, { stripeAccount, amount, fee = null }) {
+      intents.set(id, {
+        id,
+        object: "payment_intent",
+        amount,
+        amount_received: amount,
+        application_fee_amount: fee,
+        status: "succeeded",
+        latest_charge: null,
+        stripeAccount,
+      });
     },
     forgetIdempotencyKeys() {
       refundReplies.clear();
