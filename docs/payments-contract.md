@@ -52,6 +52,38 @@ LegalDetails = {
 // taxNumber or vatId is required
 ```
 
+## Restaurant type and switches (#153)
+
+```
+GET   /restaurant/settings  -> 200 RestaurantSettings            // owner, admin, bar, kitchen; guest → 403
+PATCH /restaurant/settings  Partial<RestaurantSettings>          // owner, admin; bar, kitchen, guest → 403
+                            -> 200 RestaurantSettings
+                            -> 400 VALIDATION
+                            -> 409 TABLES_IN_USE
+```
+
+```ts
+RestaurantType = 'restaurant' | 'imbiss'
+
+RestaurantSettings = {
+  type: RestaurantType,
+  tablesEnabled: boolean,
+  pickupEnabled: boolean,
+}
+```
+
+- `PATCH` changes only the fields it is sent. Changing `type` never changes the switches.
+- Switching both off is `400 VALIDATION`, with a message for each switch in the request under `details.fields`.
+- Switching tables off while a table session is live (`open` or `paying`) is `409 TABLES_IN_USE`.
+- A restaurant stored without these fields reads as `{ type: 'restaurant', tablesEnabled: true, pickupEnabled: false }`.
+- `POST /auth/register` takes an optional `type`. `imbiss` starts with pickup on and tables off; `restaurant`, or no type, with tables on and pickup off. An unknown type is a 400.
+- While tables are off no table session opens: `POST /auth/table/:qrCode` answers `409 TABLES_DISABLED`, and so does the ack of a staff `order.create` with a `tableId`.
+
+| Code | HTTP | When |
+|---|---|---|
+| `TABLES_IN_USE` | 409 | switching tables off while a table session is live |
+| `TABLES_DISABLED` | 409 | scanning a table's QR code, or staff ordering on a table, while tables are off |
+
 ## TSE (owner, admin)
 
 ```

@@ -18,6 +18,10 @@ _Avoid_: About page, branding, public details
 The times in a restaurant's own timezone, per weekday, when it is open; a day has up to three ranges, and a range that closes before it opens runs past midnight.
 _Avoid_: Business hours, service times
 
+**Restaurant Type**:
+What kind of business a restaurant is: a Restaurant, or an Imbiss (a counter such as pizza by the slice). The owner chooses it at registration, where it decides which ways of ordering start switched on: tables for a Restaurant, pickup for an Imbiss. After that the two switches alone decide what is possible; changing the type later never changes them.
+_Avoid_: Business type, category, plan
+
 **Owner**:
 The person who registered the restaurant and manages it from the dashboard; signs in with their email.
 _Avoid_: Admin (an admin is a staff role below the owner)
