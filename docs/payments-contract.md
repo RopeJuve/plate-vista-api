@@ -207,12 +207,6 @@ POST /r/:slug/pickups  { clientOrderId: uuid, guestName: string, items: [{ produ
   -> 422 BILL_EMPTY                       the total is 0
   -> 409 BILL_PAYING_ONLINE               this clientOrderId's payment is still being processed (see Abandoned, below): don't start another
   -> 502 PAYMENT_PROVIDER_ERROR           Stripe failed; send the same clientOrderId again
-
-POST /r/:slug/pickups/:pickupToken/cancel   the guest gives up; no body. Safe to repeat (#158)
-  -> 200 PickupCancellation               where the Pickup stands now: abandoned, or paid after all
-  -> 404 NOT_FOUND                        unknown token, or another restaurant's
-  -> 409 BILL_PAYING_ONLINE               a delayed payment is still being processed; nothing changed
-  -> 502 PAYMENT_PROVIDER_ERROR           Stripe failed; nothing changed. Try again, or let the checkout expire
 ```
 
 ```ts
@@ -228,17 +222,11 @@ PickupCheckout = {
   expiresAt: string | null,     // about 30 min after the start
   totalCents: int,
 }
-
-PickupCancellation = {
-  paid: bool,                   // true: the payment went through first, so the order is placed; go to the status page
-                                // false: abandoned, nothing was ordered; go back to the cart
-  latePaymentRefund: { amountCents: int, refundedAt: string } | null,   // money that arrived after it was abandoned and was given back
-}
 ```
 
 - **Prices come from the menu.** A price in the request is ignored. Show `totalCents` if it differs from the cart's.
 - **One `clientOrderId` per attempt.** Repeat it after a double tap, a lost connection or a `502`: it answers the same checkout, or starts Stripe's again if that never finished. The items and name of a repeat are not read, so a changed cart needs a new `clientOrderId`.
-- **Back from Stripe.** Both addresses are the Pickup's status page: `${GUEST_APP_URL}/r/:slug/pickup/:pickupToken?payment=return` after paying, `...?payment=cancelled` after going back. On `cancelled`, call `POST .../cancel` and follow its answer.
+- **Back from Stripe.** Both addresses are the Pickup's status page: `${GUEST_APP_URL}/r/:slug/pickup/:pickupToken?payment=return` after paying, `...?payment=cancelled` after going back. On `cancelled`, call `POST /pickups/:pickupToken/cancel` (Following a Pickup, below) and follow its answer.
 - **Paid** means Stripe's webhook recorded the Payment, on the restaurant's own Payout Account, with a Receipt, in the same way as at a table. That releases the order, once, however often or concurrently Stripe reports it (Paying a Pickup, above).
 - **Until then it is invisible to staff:** not on the board, in events, order history, statistics or items-sold counts, not signed, without a Pickup Number; every `/sessions/:id/…` route answers staff `404` for it.
 - **Abandoned (#158).** A Pickup that is not paid closes when the guest cancels it, when its checkout expires, or when a delayed payment fails. A sweep closes the expired ones where the other jobs run (`ENABLE_JOBS=true`, within a minute), so it needs neither the guest nor Stripe's webhook. It is never opened again: trying again is a new Pickup with a new `clientOrderId`.
@@ -263,6 +251,13 @@ POST /pickups/:pickupToken/guest-token
   -> 404 NOT_FOUND
   -> 409 SESSION_CLOSED                   the Pickup is over, nothing more will happen: read the status
   -> 429 RATE_LIMITED
+
+POST /pickups/:pickupToken/cancel           the guest gives up paying; no body, safe to repeat (#158)
+  -> 200 PickupCancellation               where the Pickup stands now: abandoned, or paid after all
+  -> 404 NOT_FOUND
+  -> 409 BILL_PAYING_ONLINE               a delayed payment is still being processed; nothing changed
+  -> 429 RATE_LIMITED
+  -> 502 PAYMENT_PROVIDER_ERROR           Stripe failed; nothing changed. Try again, or let the checkout expire
 ```
 
 ```ts
@@ -277,13 +272,24 @@ PickupStatus = {
   totalCents: int,
   receiptToken: string | null,          // GET /receipts/:receiptToken; null until it is paid
   closedAt: string | null,              // set once the Pickup is over
+  latePaymentRefund: LatePaymentRefund | null,   // (#158)
 }
+
+PickupCancellation = {
+  paid: bool,                           // true: the payment went through first, so the order is placed; go to the status page
+                                        // false: abandoned, nothing was ordered; go back to the cart
+  latePaymentRefund: LatePaymentRefund | null,
+}
+
+// Money that arrived after the Pickup was abandoned and was given back in full.
+LatePaymentRefund = { amountCents: int, refundedAt: string }
 ```
 
-- **Status.** `awaiting_payment`: the payment is not confirmed yet; nothing was ordered so far. `abandoned`: it ended unpaid, nothing was ordered. `pending` and `accepted` are "received", `served` is "handed over". A drink can be `ready` before the food: `tickets` tells them apart, while `status` is the slowest of them.
+- **Status.** `awaiting_payment`: the payment is not confirmed yet; nothing was ordered so far. `abandoned`: it ended unpaid, nothing was ordered; with a `latePaymentRefund`, tell the guest their money came too late and was given back. `pending` and `accepted` are "received", `served` is "handed over". A drink can be `ready` before the food: `tickets` tells them apart, while `status` is the slowest of them.
 - While it is `awaiting_payment`, each read also asks Stripe, so a paid Pickup shows as paid even when the webhook is late. If Stripe cannot be asked it stays `awaiting_payment`; read again.
 - **Live.** Exchange the token, get a ticket with `POST /ws-ticket` and connect; see [`PROTOCOL.md` → A Pickup's guest](../src/realtime/PROTOCOL.md#a-pickups-guest). The guest token opens the socket and nothing else: every other route answers it `403`, so it can't read or pay a bill.
-- Both share one limit of 120 requests a minute per IP, so several guests on the same Wi-Fi fit.
+- Abandoning sends no event to the guest's socket either: while it is `awaiting_payment`, read the status from time to time.
+- They share one limit of 120 requests a minute per IP, so several guests on the same Wi-Fi fit.
 - **Names are deleted.** A Pickup's guest name, online or from the counter, is deleted 30 days after the Pickup closed; for one that never closed, 30 days after it was opened. `guestName` is then `null` everywhere. The Pickup Number, the order, the Payment, the Receipt and everything signed stay as they are.
 
 ## Refunds (#161)

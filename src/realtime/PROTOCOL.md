@@ -300,6 +300,7 @@ The guest of an online Pickup (#159) exchanges the pickup token for a guest toke
 - Every message is answered with a `FORBIDDEN` ack, whatever its type, and the rate limit still counts it.
 - The socket is in the Pickup's own session room, so it gets the events of that Pickup and `menu.updated`, and none of any other session.
 - Paid: `order.created`, then `bill.paid`. Neither has the Pickup Number: read `GET /pickups/:pickupToken` again on them.
+- Abandoned instead (#158): no event, and the socket stays connected. While it is `awaiting_payment`, read the status from time to time, and disconnect once it is `abandoned`.
 - Then `order.statusChanged` for every ticket moved, whose `status`, `tickets` and `rev` are those of `PickupStatus`. The last one, `served`, is followed by `session.closed` and close code `4004`, always in this order.
 - After connecting or reconnecting, read the status again: events sent meanwhile are not repeated. After `4004` don't reconnect; the status stays readable.
 
