@@ -248,6 +248,44 @@ PickupCancellation = {
 - An abandoned Pickup stays invisible to staff for good. Only the refund of a Late Payment shows, to staff and in the owner's list.
 - A checkout already started is honoured when pickup is switched off or an item sells out meanwhile.
 
+## Following a Pickup (public, no auth, rate-limited, #159)
+
+The guest follows an online Pickup from its status page. The `pickupToken` is the only key, as the `receiptToken` is for a Receipt: no slug, no sign-in, and nothing about any other order.
+
+```
+GET  /pickups/:pickupToken
+  -> 200 PickupStatus                     also after the Pickup closed
+  -> 404 NOT_FOUND                        no such Pickup
+  -> 429 RATE_LIMITED
+
+POST /pickups/:pickupToken/guest-token
+  -> 200 { token }                        a read-only guest token for the socket, valid 4 h
+  -> 404 NOT_FOUND
+  -> 409 SESSION_CLOSED                   the Pickup is over, nothing more will happen: read the status
+  -> 429 RATE_LIMITED
+```
+
+```ts
+PickupStatus = {
+  status: 'awaiting_payment' | 'abandoned'                                                // no Payment
+        | 'pending' | 'accepted' | 'preparing' | 'ready' | 'served' | 'cancelled',        // paid: the Order's own status
+  pickupNumber: number | null,          // null until it is paid
+  guestName: string | null,             // null once deleted
+  items: [{ title, quantity, unitPriceCents, lineTotalCents, notes, station: 'kitchen' | 'bar' }],
+  tickets: [{ station: 'kitchen' | 'bar', status }],   // the Order's tickets; each item belongs to its station's
+  rev: int,                             // the Order's, to compare with events
+  totalCents: int,
+  receiptToken: string | null,          // GET /receipts/:receiptToken; null until it is paid
+  closedAt: string | null,              // set once the Pickup is over
+}
+```
+
+- **Status.** `awaiting_payment`: the payment is not confirmed yet; nothing was ordered so far. `abandoned`: it ended unpaid, nothing was ordered. `pending` and `accepted` are "received", `served` is "handed over". A drink can be `ready` before the food: `tickets` tells them apart, while `status` is the slowest of them.
+- While it is `awaiting_payment`, each read also asks Stripe, so a paid Pickup shows as paid even when the webhook is late. If Stripe cannot be asked it stays `awaiting_payment`; read again.
+- **Live.** Exchange the token, get a ticket with `POST /ws-ticket` and connect; see [`PROTOCOL.md` → A Pickup's guest](../src/realtime/PROTOCOL.md#a-pickups-guest). The guest token opens the socket and nothing else: every other route answers it `403`, so it can't read or pay a bill.
+- Both share one limit of 120 requests a minute per IP, so several guests on the same Wi-Fi fit.
+- **Names are deleted.** A Pickup's guest name, online or from the counter, is deleted 30 days after the Pickup closed; for one that never closed, 30 days after it was opened. `guestName` is then `null` everywhere. The Pickup Number, the order, the Payment, the Receipt and everything signed stay as they are.
+
 ## Refunds (#161)
 
 An owner or admin gives the money of a paid **Pickup** back. A **Refund** (see `GLOSSARY.md`) is a record of its own; the Payment and its Receipt never change ([ADR-0012](adr/0012-a-refund-is-its-own-signed-record.md)). It is not a [Late Payment](#late-payments-owner-admin).
