@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import { customAlphabet } from "nanoid";
 import Table from "../tables/table.model.js";
+import Restaurant from "../restaurants/restaurant.model.js";
 import Order from "./order.model.js";
 import TableSession from "./session.model.js";
 import Payment from "../payments/payment.model.js";
@@ -19,20 +20,31 @@ const newJoinCode = customAlphabet("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", 4);
 // from Stripe, or scanning meanwhile, join it rather than open a second one.
 export const LIVE_STATUSES = ["open", "paying"];
 
+// Writes the restaurant, so a table opening while tables are switched off
+// (restaurants/settings.js) conflicts with it, and one of the two retries.
+const claimTableOpening = async (restaurantId, mongoSession) => {
+  const claimed = await Restaurant.updateOne(
+    { _id: restaurantId, tablesEnabled: { $ne: false } },
+    { $inc: { tableOpenings: 1 } },
+    { timestamps: false }
+  ).session(mongoSession);
+  if (claimed.matchedCount === 0) {
+    throw new AppError("TABLES_DISABLED", "This restaurant does not take orders at tables");
+  }
+};
+
+// Runs inside the caller's transaction.
 export const openOrJoinSession = async (restaurantId, tableId, mongoSession) => {
-  const existingQuery = TableSession.findOne({
+  const existing = await TableSession.findOne({
     restaurantId,
     tableId,
     status: { $in: LIVE_STATUSES },
-  });
-  if (mongoSession) existingQuery.session(mongoSession);
-  const existing = await existingQuery;
+  }).session(mongoSession);
   if (existing) return { session: existing, opened: false, tableNumber: null };
 
-  const tableQuery = Table.findOne({ _id: tableId, restaurantId });
-  if (mongoSession) tableQuery.session(mongoSession);
-  const table = await tableQuery;
+  const table = await Table.findOne({ _id: tableId, restaurantId }).session(mongoSession);
   if (!table) throw new AppError("NOT_FOUND", "Not found", 404);
+  await claimTableOpening(restaurantId, mongoSession);
 
   const [created] = await TableSession.create(
     [
@@ -44,15 +56,10 @@ export const openOrJoinSession = async (restaurantId, tableId, mongoSession) => 
         code: newJoinCode(),
       },
     ],
-    { session: mongoSession || undefined }
+    { session: mongoSession }
   );
 
-  const occupy = Table.updateOne(
-    { _id: tableId, restaurantId },
-    { $set: { status: "occupied" } }
-  );
-  if (mongoSession) occupy.session(mongoSession);
-  await occupy;
+  await Table.updateOne({ _id: tableId, restaurantId }, { $set: { status: "occupied" } }).session(mongoSession);
   return { session: created, opened: true, tableNumber: table.tableNumber };
 };
 
@@ -77,15 +84,20 @@ export const openOrJoinSessionSafe = async (restaurantId, tableId) =>
 // Returns { session, opened } so the caller knows whether this request opened
 // the session (first guest) or joined one that was already open.
 export const openOrJoinSessionWithRetry = async (restaurantId, tableId) => {
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      return await openOrJoinSession(restaurantId, tableId);
-    } catch (error) {
-      if (duplicateKeyOn(error) && attempt < 2) continue;
-      throw error;
+  const mongoSession = await mongoose.startSession();
+  try {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        return await mongoSession.withTransaction(() => openOrJoinSession(restaurantId, tableId, mongoSession));
+      } catch (error) {
+        if (duplicateKeyOn(error) && attempt < 2) continue;
+        throw error;
+      }
     }
+    throw new AppError("INTERNAL", "Could not open session");
+  } finally {
+    await mongoSession.endSession();
   }
-  throw new AppError("INTERNAL", "Could not open session");
 };
 
 export const findSession = async (restaurantId, sessionId, mongoSession) => {

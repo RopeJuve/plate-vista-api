@@ -1,6 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import Restaurant from "../restaurants/restaurant.model.js";
+import { DEFAULT_TYPE, RESTAURANT_TYPES, switchesFor } from "../restaurants/settings.schemas.js";
 import Employee, { NAME_COLLATION } from "./employee.model.js";
 import User from "./user.model.js";
 import {
@@ -30,6 +31,7 @@ const registerSchema = z.object({
   employee: z.string().trim().min(4),
   email: z.string().email(),
   password: z.string().min(8),
+  type: z.enum(RESTAURANT_TYPES).default(DEFAULT_TYPE),
 });
 
 const userSchema = z.object({
@@ -107,6 +109,8 @@ export const registerRestaurant = async (input) => {
       name: data.restaurantName,
       slug: data.slug,
       status: "active",
+      type: data.type,
+      ...switchesFor(data.type),
       settings: { currency: "EUR", timezone: "Europe/Berlin" },
     });
     const employee = await Employee.create({

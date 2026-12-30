@@ -2503,6 +2503,8 @@ const AUTHENTICATED_ROUTES = [
   "GET /api/v1/staff/board",
   "GET /api/v1/restaurant/legal",
   "PUT /api/v1/restaurant/legal",
+  "GET /api/v1/restaurant/settings",
+  "PATCH /api/v1/restaurant/settings",
   "GET /api/v1/restaurant/profile",
   "PUT /api/v1/restaurant/profile",
   "POST /api/v1/restaurant/profile/logo-upload-signature",
@@ -2738,6 +2740,19 @@ test("cross-tenant lists, creates, stats, public menu, and sockets stay inside r
   const bLegalNow = await Restaurant.findById(b.restaurant._id).lean();
   assert.equal(bLegalNow.legal.legalName, `B Legal ${tag}`);
   assert.equal(bLegalNow.legal.vatId ?? null, null);
+  // Restaurant type and switches: A only ever reads and changes its own.
+  await Restaurant.updateOne({ _id: b.restaurant._id }, { $set: { type: "imbiss" } });
+  const aSettings = await asA("get", "/api/v1/restaurant/settings");
+  cover("GET", "/api/v1/restaurant/settings");
+  assert.equal(aSettings.status, 200);
+  assert.equal(aSettings.body.type, "restaurant");
+  const aSettingsSaved = await asA("patch", "/api/v1/restaurant/settings").send({
+    restaurantId: String(b.restaurant._id),
+    pickupEnabled: true,
+  });
+  cover("PATCH", "/api/v1/restaurant/settings");
+  assert.equal(aSettingsSaved.status, 200);
+  assert.equal((await Restaurant.findById(b.restaurant._id).lean()).pickupEnabled, false);
   // Restaurant Profile: A only ever reads and writes its own, and cannot use B's logo.
   const bHours = { mon: [{ open: "08:00", close: "09:00" }] };
   await Restaurant.updateOne({ _id: b.restaurant._id }, { $set: { "profile.openingHours": bHours } });
