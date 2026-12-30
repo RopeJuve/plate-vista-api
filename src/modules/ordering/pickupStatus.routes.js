@@ -1,6 +1,7 @@
 import express from "express";
 import { asyncRoute } from "../../shared/asyncRoute.js";
 import { pickupStatusLimiter } from "../../shared/rateLimiters.js";
+import { cancelOnlinePickup } from "./onlinePickup.service.js";
 import { getPickupStatus, issuePickupGuestToken } from "./pickupStatus.service.js";
 
 // Public: the guest opens their Pickup by its link, without signing in.
@@ -20,6 +21,10 @@ pickupStatusRouter.get("/:pickupToken", asyncRoute(async (req, res) => {
 
 pickupStatusRouter.post("/:pickupToken/guest-token", asyncRoute(async (req, res) => {
   res.status(200).json(await issuePickupGuestToken(req.params.pickupToken));
+}));
+
+pickupStatusRouter.post("/:pickupToken/cancel", asyncRoute(async (req, res) => {
+  res.status(200).json(await cancelOnlinePickup(req.params.pickupToken, { requestId: req.id }));
 }));
 
 export default pickupStatusRouter;

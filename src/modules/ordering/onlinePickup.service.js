@@ -9,6 +9,7 @@ import { serializePublicProfile } from "../restaurants/profile.js";
 import Order from "./order.model.js";
 import TableSession, { PICKUP_CHANNEL } from "./session.model.js";
 import { openPickup, saveHeldOrder } from "./pickup.service.js";
+import { findByToken } from "./pickupStatus.service.js";
 import { priceItems } from "./pricing.js";
 import { startOnlinePickupSchema } from "./order.schemas.js";
 import { canTakeOnlinePayments } from "../payouts/payout.service.js";
@@ -17,9 +18,10 @@ import {
   askStripeForCheckout,
   keepCheckout,
   newOnlineAttempt,
-  reconcileOnlinePayment,
   stripeStillTakes,
 } from "../payments/onlinePayment.service.js";
+import { endOnlinePickup, PICKUP_END } from "../payments/onlinePickupEnd.js";
+import { latePaymentRefundOf } from "../payments/latePayment.service.js";
 import { AppError, duplicateKeyOn } from "../../shared/errors.js";
 import { countPickupCheckout } from "../../shared/rateLimiters.js";
 import { captureException, logger } from "../../shared/logger.js";
@@ -134,17 +136,24 @@ const openCheckout = async (ctx, session) => {
 const findPayment = ({ restaurantId }, session) =>
   Payment.findOne({ restaurantId, sessionId: session._id }).select("amountCents").lean();
 
-const reconcile = async (ctx, session) => {
+// Ends the wait for the payment: Stripe is asked first, so afterwards the
+// Pickup is either paid (true) or abandoned (false).
+const endWait = async (ctx, session) => {
+  let end;
   try {
-    await reconcileOnlinePayment(ctx.restaurantId, session._id);
+    end = await endOnlinePickup(ctx, session._id);
   } catch (error) {
     logger.error(
       { restaurantId: String(ctx.restaurantId), sessionId: String(session._id), requestId: ctx.requestId, err: error },
-      "checking the payment with Stripe failed"
+      "ending an online Pickup failed"
     );
     captureException(error);
     throw new AppError("PAYMENT_PROVIDER_ERROR", "The payment provider could not be asked about this pickup");
   }
+  if (end === PICKUP_END.PROCESSING) {
+    throw new AppError("BILL_PAYING_ONLINE", "The payment for this pickup is still being processed");
+  }
+  return end === PICKUP_END.PAID;
 };
 
 // Where a Pickup started earlier stands: paid, on its way to Stripe, or over.
@@ -159,10 +168,8 @@ const resume = async (ctx, session) => {
   }
   if (attempt.expiresAt.getTime() > Date.now()) return present(session, attempt);
   // Expired: it can only have been paid already, with the webhook still to come.
-  await reconcile(ctx, session);
-  const late = await findPayment(ctx, session);
-  if (!late) throw over();
-  return presentPaid(session, late);
+  if (!(await endWait(ctx, session))) throw over();
+  return presentPaid(session, await findPayment(ctx, session));
 };
 
 const RESUME_ATTEMPTS = 3;
@@ -217,4 +224,13 @@ export const startOnlinePickup = async (slug, input, { requestId, clientIp } = {
   }
   const checkout = await openCheckout(ctx, session);
   return checkout ? { checkout, replayed: false } : replay();
+};
+
+// The guest gives up an online Pickup, proving it is theirs with its token.
+// Returns the contract's PickupCancellation.
+export const cancelOnlinePickup = async (pickupToken, { requestId } = {}) => {
+  const session = await findByToken(pickupToken);
+  const { restaurantId } = session;
+  const paid = await endWait({ restaurantId, requestId }, session);
+  return { paid, latePaymentRefund: await latePaymentRefundOf(restaurantId, session._id) };
 };

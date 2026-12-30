@@ -27,6 +27,13 @@ export const serializeRefund = (refund, session) => ({
 export const isRefunded = async (restaurantId, checkoutSessionId) =>
   Boolean(await OnlinePaymentRefund.exists({ restaurantId, checkoutSessionId }));
 
+// The contract's latePaymentRefund, for the guest of an online Pickup: the
+// money that arrived after it was abandoned and was given back, or null.
+export const latePaymentRefundOf = async (restaurantId, sessionId) => {
+  const refund = await OnlinePaymentRefund.findOne({ restaurantId, sessionId }).select("amountCents refundedAt").lean();
+  return refund && { amountCents: refund.amountCents, refundedAt: iso(refund.refundedAt) };
+};
+
 // Refunds a Late Payment (GLOSSARY.md) in full and records it; never a
 // Payment. A refund Stripe fails throws, so the webhook answers 500 and
 // Stripe delivers again; the idempotency key keeps that to one refund.
