@@ -9,7 +9,8 @@ Background:
 - [ADR-0005: TSE signing runs on the Render server](adr/0005-tse-signing-runs-on-render.md)
 - [ADR-0008: Card readers are server-driven Stripe smart readers; no Tap to Pay](adr/0008-card-readers-are-server-driven-smart-readers-no-tap-to-pay.md)
 - [ADR-0010: A Pickup is a session without a table](adr/0010-a-pickup-is-a-session-without-a-table.md)
-- [`GLOSSARY.md` → Paying](../GLOSSARY.md#paying): Bill, Payment, Receipt, TSE, VAT Rate
+- [ADR-0012: A Refund is its own signed record](adr/0012-a-refund-is-its-own-signed-record.md)
+- [`GLOSSARY.md` → Paying](../GLOSSARY.md#paying): Bill, Payment, Refund, Receipt, TSE, VAT Rate
 
 The realtime part is in [`src/realtime/PROTOCOL.md`](../src/realtime/PROTOCOL.md) as v2.3, v2.5 for online payments, and v2.7 for card reader payments.
 
@@ -38,6 +39,7 @@ PaymentMethod   = 'CASH' | 'CARD_TERMINAL' | 'CARD_READER' | 'ONLINE'
                   // ONLINE only from Stripe: its webhook, or Stripe read back while the bill is frozen
                   // CARD_READER only from Stripe: the webhook that captures the card reader payment
 SignatureStatus = 'PENDING' | 'SIGNED' | 'FAILED'
+RefundStatus    = 'pending' | 'done' | 'failed'             // (#161) see Refunds
 ```
 
 ## Changes to existing shapes
@@ -116,7 +118,7 @@ POST /tse/failed/:kind/:id/retry -> 200 { status: SignatureStatus }
 TseStatus = { active: bool, tssSerial?, clientId?, setupAt?, failedSignatures: int }
 
 FailedSignature = {
-  kind: 'PAYMENT' | 'ORDER',
+  kind: 'PAYMENT' | 'ORDER' | 'REFUND',   // REFUND (#161): `id` is the Refund's, `amountCents` is negative, `at` is its refundedAt
   id,
   tableNumber: number | null,
   billKind: 'table' | 'pickup',        // the bill's kind (#156); `kind` here is the signature's
@@ -238,6 +240,86 @@ PickupCheckout = {
 - A checkout already started is honoured when pickup is switched off or paused, the restaurant closes, or an item sells out meanwhile.
 - **Opening Hours (#160)** are the Restaurant Profile's, in the restaurant's timezone. A range is open from its `open` up to, not including, its `close`; one that closes before it opens runs past midnight. A restaurant with no Opening Hours at all is never closed. On a day the clocks change, a range starts and ends the first time the clock shows that time or, when it is skipped, a later one. `nextOpensAt` is an instant: show it in the restaurant's timezone (`timezone` in `GET /r/:slug/profile`).
 - **Rate limit (#160).** 30 new checkouts in 15 minutes for each client address and restaurant, enough for several guests on one Wi-Fi. Repeats of a `clientOrderId` that started a Pickup never count and are never limited; refused requests don't count. After a `429` the same `clientOrderId` can be sent again once `details.retryAfterMs` has passed.
+
+## Refunds (#161)
+
+An owner or admin gives the money of a paid **Pickup** back. A **Refund** (see `GLOSSARY.md`) is a record of its own; the Payment and its Receipt never change ([ADR-0012](adr/0012-a-refund-is-its-own-signed-record.md)). It is not a [Late Payment](#late-payments-owner-admin).
+
+```
+POST /sessions/:id/refunds  { reason: string, clientRefundId: string }      owner, admin; bar, kitchen, guest → 403
+  -> 201 Refund
+  -> 200 Refund                          same clientRefundId again (replay): nothing happens twice
+  -> 400 VALIDATION                      reason missing, blank or over 500 characters; clientRefundId missing, over 100 characters, or used for another bill
+  -> 409 REFUND_UNAVAILABLE { reason }   'TABLE_BILL': only Pickups are refunded
+                                         'PAYMENT_METHOD': paid ONLINE or by CARD_READER; not refunded here yet (#162)
+  -> 409 BILL_UNPAID                     the Pickup is not paid; discard it instead
+  -> 409 NOTHING_TO_REFUND               everything is refunded already
+  -> 404
+
+GET /sessions/:id/bill (existing)  + refunds: Refund[] | GuestRefund[]      oldest first; [] when there are none
+```
+
+```ts
+Refund = {
+  id,
+  sessionId,
+  paymentId,
+  status: RefundStatus,                 // always 'done' for CASH and CARD_TERMINAL
+  method: PaymentMethod,                // the Payment's
+  lines: [{ productId, title, quantity, unitPriceCents, lineTotalCents, vatRate }],
+  amountCents,                          // positive: what was given back
+  reason,
+  refundedBy: string | null,            // employee id
+  createdAt,
+  refundedAt: string | null,            // when it became 'done'
+  receiptToken,                         // its own; opens GET /refund-receipts/:receiptToken once 'done'
+  signature: { status: SignatureStatus } | null,   // null until 'done': only a done Refund is signed
+}
+
+GuestRefund = Refund without reason, refundedBy and signature; only those that are 'done'
+```
+
+- The request refunds the whole Bill: every item that is not refunded yet. The server works the amount out from the prices and VAT Rates that were paid.
+- `CASH` and `CARD_TERMINAL`: ask staff to confirm that the money was given back, then send the request. The Refund is `done` at once.
+- Two requests at the same moment never refund the same item twice: with the same `clientRefundId` both get the one Refund, with different ones the later gets `NOTHING_TO_REFUND`. Make the id once per dialog, so a double click or a retry is a replay.
+- Tickets that are not handed over (`served`) are cancelled, also while they are being prepared, with the `cancelReason` "Refunded". Served tickets stay `served`. A Pickup refunded in full closes; one that is closed already can still be refunded.
+- An order's `items` have `refundedQuantity`, its `totalCents` leaves refunded items out, and a `Session` has `refundedCents` (see [`PROTOCOL.md`](../src/realtime/PROTOCOL.md#order)). The owner's `reason` is shown to staff only, never to the guest.
+- The TSE signs a correcting `Bestellung` and a negative `Kassenbeleg`. The Refund stands whether or not that works; a failure is in `GET /tse/failed`, the `Kassenbeleg` as kind `REFUND` and the correction as kind `ORDER`, and is retried there.
+- **Statistics:** a Refund comes off the sale it belongs to, so off the day of the order (or of the Payment, for sales by payment method), not off the day the money was given back. Refunded items do not count as sold; an order or Payment refunded in full is no longer counted at all.
+
+### The refund's own receipt (public, no auth, rate-limited)
+
+```
+GET /refund-receipts/:receiptToken -> 200 RefundReceipt | 404      404 also until the Refund is 'done'
+```
+
+```ts
+RefundReceipt = {
+  restaurant,                          // as on the Receipt
+  receiptNumber: number | null,        // the TSE transaction number of the Refund; null until it is signed
+  originalReceiptNumber: number | null,   // the Receipt Number of the Payment it gives back; null until that is signed
+  pickupNumber: number | null,
+  lines, totalsByVat, totalCents,      // as on the Receipt, only what was refunded; all amounts positive
+  method,
+  paidAt,                              // of the Payment
+  refundedAt,
+  signature,                           // as on the Receipt
+}
+```
+
+The page must say that it is a refund: the TSE signed the same amounts as negative.
+
+| Code | HTTP | When |
+|---|---|---|
+| `REFUND_UNAVAILABLE` | 409 | this bill cannot be refunded; `details.reason` is `TABLE_BILL` or `PAYMENT_METHOD` |
+| `NOTHING_TO_REFUND` | 409 | every item of the bill is refunded already |
+
+### Realtime (PROTOCOL v2.8)
+
+```ts
+bill.refunded   { sessionId, refundId, amountCents, refundedCents, receiptToken }   // staff room + session room; when a Refund is done
+refund.updated  { refund: Refund }                                                  // staff room only; done, signed, or signing failed
+```
 
 ## Closing a table
 

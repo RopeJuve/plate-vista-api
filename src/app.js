@@ -25,7 +25,7 @@ import statisticsRouter from "./modules/stats/stats.routes.js";
 import internalRouter from "./modules/internal/internal.routes.js";
 import restaurantRouter, { publicRestaurantRouter } from "./modules/restaurants/restaurant.routes.js";
 import tseRouter from "./modules/tse/tse.routes.js";
-import receiptRouter from "./modules/payments/receipt.routes.js";
+import receiptRouter, { refundReceiptRouter } from "./modules/payments/receipt.routes.js";
 import onlinePickupRouter from "./modules/ordering/onlinePickup.routes.js";
 import refundRouter from "./modules/payments/refund.routes.js";
 import cardReaderRouter from "./modules/cardReaders/cardReader.routes.js";
@@ -136,6 +136,7 @@ app.use("/api/v1/restaurant", refundRouter);
 app.use("/api/v1/restaurant", cardReaderRouter);
 app.use("/api/v1/tse", tseRouter);
 app.use("/api/v1/receipts", receiptRouter);
+app.use("/api/v1/refund-receipts", refundReceiptRouter);
 app.use("/internal", internalRouter);
 
 app.use((_req, res) => {

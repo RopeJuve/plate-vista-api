@@ -14,6 +14,7 @@ This release is **2.6**. Clients connect with `/ws?v=2`. A missing `v` defaults 
 - Online Pickups (#157, see [Online Pickups](#online-pickups)). No new message or event: staff first hear of one through `pickup.updated` and `order.created` when it is paid.
 - `bill.paymentFailed` and the `refund` of `online_payment.refunded` gain `kind`, `pickupNumber` and `guestName` (#156). A held Pickup can be paid on a card reader: while the reader waits, changing or discarding its order is `BILL_FROZEN`.
 - Pausing online Pickups and Opening Hours (#160) stop only `POST /r/:slug/pickups`. No message, event or error changes: `order.create`, for a table or a counter Pickup, works while paused and outside Opening Hours.
+- Refunds of a paid Pickup (#161, see [Pickups](#pickups) and [`docs/payments-contract.md`](../../docs/payments-contract.md) → Refunds). An order's items gain `refundedQuantity`, `Session` gains `refundedCents`. New events: `bill.refunded` (staff room and the session's room) and `refund.updated` (staff room only).
 
 ### 2.7 (being built, #92–#96)
 
@@ -128,7 +129,8 @@ Dates are ISO-8601 strings. Money is integer cents. No Mongoose internals (`__v`
     "lineTotalCents": 900,
     "notes": "string",
     "station": "kitchen|bar",
-    "vatRate": "NORMAL|REDUCED_1"
+    "vatRate": "NORMAL|REDUCED_1",
+    "refundedQuantity": 0
   }],
   "totalCents": 900,
   "createdAt": "ISO-8601",
@@ -140,7 +142,9 @@ Dates are ISO-8601 strings. Money is integer cents. No Mongoose internals (`__v`
 
 `status` is the order as a whole: the slowest ticket that is not cancelled (`bar: served` + `kitchen: preparing` is `preparing`). It is `cancelled` only when every ticket is.
 
-`totalCents` leaves out the lines of a cancelled ticket. A fully cancelled order keeps the total of what was cancelled.
+`totalCents` leaves out the lines of a cancelled ticket and refunded items. A fully cancelled order keeps the total of what was cancelled.
+
+`refundedQuantity` (2.8) is how many of the line's `quantity` were refunded; `quantity` and `lineTotalCents` stay as ordered. What a station still has to make is `quantity - refundedQuantity`.
 
 `held` (2.8) is `true` while the order belongs to a Pickup that is not paid. A held order is not a ticket for any station: it appears only as a session's `heldOrder`, on its bill, and in the acks to whoever changes it.
 
@@ -156,6 +160,7 @@ Dates are ISO-8601 strings. Money is integer cents. No Mongoose internals (`__v`
   "tableNumber": 1,
   "pickupNumber": 47,
   "guestName": "string|null",
+  "refundedCents": 0,
   "status": "open|paying|closed",
   "openedAt": "ISO-8601",
   "closedAt": "ISO-8601|null"
@@ -164,7 +169,7 @@ Dates are ISO-8601 strings. Money is integer cents. No Mongoose internals (`__v`
 
 `kind` (2.8) is `table` for a table's visit; `pickup` has no table, so `tableId` and `tableNumber` are `null`.
 
-`pickupNumber` (2.8) is a Pickup's number, `null` until it is paid and always `null` for a table. `guestName` (2.8) is the name a Pickup is for, `null` when none was given.
+`pickupNumber` (2.8) is a Pickup's number, `null` until it is paid and always `null` for a table. `guestName` (2.8) is the name a Pickup is for, `null` when none was given. `refundedCents` (2.8) is what was given back of a Pickup's payment, 0 when nothing was.
 
 ### GET /api/v1/staff/board
 
@@ -194,10 +199,10 @@ Staff snapshot of open sessions and their non-cancelled orders. Order objects ar
 Staff can read any session of their restaurant. A guest can read only the session in their table token. Works for open and closed sessions. Cancelled orders are excluded.
 
 ```jsonc
-{ "sessionId": "string", "session": {/* Session */}, "orders": [/* Order */], "totalCents": 1800, "payment": {/* Payment */}, "canPayOnline": false }
+{ "sessionId": "string", "session": {/* Session */}, "orders": [/* Order */], "totalCents": 1800, "payment": {/* Payment */}, "refunds": [/* Refund */], "canPayOnline": false }
 ```
 
-`payment` (2.3) is `null` until the bill is paid. `canPayOnline` (2.5) says whether the guest may pay online now. The `Payment` shape is in [`docs/payments-contract.md`](../../docs/payments-contract.md).
+`payment` (2.3) is `null` until the bill is paid. `canPayOnline` (2.5) says whether the guest may pay online now. `refunds` (2.8) are the bill's Refunds, oldest first; a guest sees them without the reason. After a refund `totalCents` is what is left, and `payment.amountCents` is still what was paid. The `Payment` and `Refund` shapes are in [`docs/payments-contract.md`](../../docs/payments-contract.md).
 
 An order that races a session close is rejected with `SESSION_CLOSED`; it never lands in a closed session.
 
@@ -270,6 +275,7 @@ A Pickup (2.8) is a session without a table and with exactly one order, paid bef
 3. **Discard.** Until it is paid, any staff member can send `order.cancel` without a `station`; no reason is needed. The session closes: staff screens get `session.closed` only. A `station` is `BILL_UNPAID`, and so is every `order.status` on a held order except `cancelled`, which discards it.
 4. **Pay.** Any payment of the bill, also one captured on a card reader, **releases** the order, once. While a card reader waits for the card, steps 2 and 3 are `BILL_FROZEN`; if it is declined, cancelled or expires, the order is still held. After the commit, in this order: `pickup.updated` with the `pickupNumber` and `heldOrder: null` (staff room), `order.created` with the order, now `held: false` and with its `rev` one higher, and `bill.paid`. From here the bill is paid: no edits, no cancels.
 5. **Work and hand over.** Tickets move with `order.status` as at a table, also when pickup has been switched off meanwhile. When the last ticket that is not cancelled becomes `served`, `order.statusChanged` is followed by `session.closed`.
+6. **Refund.** An owner or admin refunds a paid Pickup over REST (`POST /sessions/:id/refunds`), also a closed one. Every ticket that is not `served` is cancelled, whatever its status, with the `cancelReason` "Refunded". After the commit, in this order: `order.updated` with the whole order (only while the Pickup was open), `bill.refunded`, `refund.updated`, and `session.closed` when that closed the Pickup.
 
 `pickup.updated` carries the whole session as the board shows it. Clients replace the session they have, or add it when they don't have it.
 
@@ -328,6 +334,8 @@ An unknown `type` is `VALIDATION`. The 11th message within 10 seconds is `RATE_L
 { "type": "event", "event": "session.closed", "data": { "sessionId": "...", "tableId": "..." } }
 { "type": "event", "event": "menu.updated", "data": { "_id": "...", "title": "...", "priceCents": 450, "inStock": true, "category": "food", "archived": false } }
 { "type": "event", "event": "bill.paid", "data": { "sessionId": "...", "paymentId": "...", "receiptToken": "...", "method": "CASH|CARD_TERMINAL|ONLINE|CARD_READER", "totalCents": 1800 } }
+{ "type": "event", "event": "bill.refunded", "data": { "sessionId": "...", "refundId": "...", "amountCents": 1800, "refundedCents": 1800, "receiptToken": "..." } }
+{ "type": "event", "event": "refund.updated", "data": { "refund": { "id": "...", "status": "pending|done|failed", "signature": { "status": "PENDING|SIGNED|FAILED" } } } }
 { "type": "event", "event": "payment.signed", "data": { "paymentId": "...", "receiptToken": "..." } }
 { "type": "event", "event": "payment.signFailed", "data": { "paymentId": "..." } }
 { "type": "event", "event": "bill.frozen", "data": { "sessionId": "...", "expiresAt": "ISO-8601", "kind": "ONLINE|CARD_READER", "readerName": "Bar|null", "totalCents": 1800 } }
@@ -343,6 +351,8 @@ An unknown `type` is `VALIDATION`. The 11th message within 10 seconds is `RATE_L
 From 2.7 staff also freeze the bill for a card reader payment: `bill.frozen` has `kind: "CARD_READER"` and the reader's `readerName`, and it ends with `bill.paid` (`method: "CARD_READER"`) or `bill.unfrozen`. `bill.unfrozen` carries `reason` for both kinds: `CANCELLED`, `EXPIRED`, `STAFF_PAYMENT`, or `FAILED` (a card reader failed, or a delayed online payment failed). `bill.paymentFailed` (2.7) goes to the staff room only, when the card was declined or the reader failed; `bill.unfrozen` with reason `FAILED` always follows it. A Pickup whose payment failed is not paid, so its `pickupNumber` there is `null` (2.8); `guestName` and `sessionId` say which it is.
 
 `bill.paid` (2.3) is sent when staff record a payment; the bill takes no more orders or cancellations after it. `payment.signed` (2.3) is sent when the TSE has signed that payment, so the receipt at `GET /api/v1/receipts/:receiptToken` now shows the signature. Both go to the staff room and the session's room. `payment.signFailed` (2.3) goes to the staff room only, when signing the payment failed; owners and admins can retry it through `/api/v1/tse/failed`. Payloads and the REST side are in [`docs/payments-contract.md`](../../docs/payments-contract.md).
+
+`bill.refunded` (2.8) is sent when a Refund is done; `refundedCents` is the Session's new value and `receiptToken` opens `GET /api/v1/refund-receipts/:receiptToken`. It never says why. `refund.updated` (2.8, staff room only) carries the whole `Refund` each time it changes: done, signed, or signing it failed.
 
 `order.statusChanged` carries the order's `status`, all its `tickets`, and its `totalCents` after the change; `station` is present when the message named one. Cancel emits it too, with `reason`; `status` is `"cancelled"` only when that was the order's last ticket. `session.opened` goes to the staff room only, when a session opens: the first guest's scan (`POST /auth/table/:qrCode` answering `opened: true`), or a staff order on a vacant table. A guest's first order joins the session their scan opened, so it sends none. `session.opened` and `pickup.updated` (2.8, staff room only) carry `heldOrder` for a Pickup. Other order events go to that session's room and the staff room.
 

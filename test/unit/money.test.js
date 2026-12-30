@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   VAT_PERCENT,
   centsToDecimal,
+  centsToNegativeDecimal,
   mergeReceiptLines,
   splitGross,
   totalsByVat,
@@ -114,4 +115,10 @@ test("centsToDecimal writes cents as a two-place decimal string", () => {
   assert.equal(centsToDecimal(100000), "1000.00");
   assert.throws(() => centsToDecimal(12.5), RangeError);
   assert.throws(() => centsToDecimal(-1), RangeError);
+});
+
+test("centsToNegativeDecimal keeps the sign below one euro, and zero has none", () => {
+  assert.equal(centsToNegativeDecimal(1250), "-12.50");
+  assert.equal(centsToNegativeDecimal(50), "-0.50");
+  assert.equal(centsToNegativeDecimal(0), "0.00");
 });

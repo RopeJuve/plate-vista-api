@@ -35,3 +35,31 @@ export const serializePayment = (payment) => {
     paymentDetails: source.method === "CARD_READER" ? serializePaymentDetails(source.card) : null,
   };
 };
+
+// The contract's Refund. A guest's says nothing about why, by whom, or its signature.
+export const serializeRefund = (refund, { guest = false } = {}) => ({
+  id: String(refund._id),
+  sessionId: String(refund.sessionId),
+  paymentId: String(refund.paymentId),
+  status: refund.status,
+  method: refund.method,
+  lines: refund.lines.map((line) => ({
+    productId: String(line.productId),
+    title: line.title,
+    quantity: line.quantity,
+    unitPriceCents: line.unitPriceCents,
+    lineTotalCents: line.lineTotalCents,
+    vatRate: line.vatRate,
+  })),
+  amountCents: refund.amountCents,
+  createdAt: iso(refund.createdAt),
+  refundedAt: iso(refund.refundedAt),
+  receiptToken: refund.receiptToken,
+  ...(guest
+    ? {}
+    : {
+        reason: refund.reason,
+        refundedBy: refund.refundedBy ? String(refund.refundedBy) : null,
+        signature: refund.tse ? { status: refund.tse.status } : null,
+      }),
+});
