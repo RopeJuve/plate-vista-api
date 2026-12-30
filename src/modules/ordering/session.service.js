@@ -276,19 +276,34 @@ const billTotals = async (restaurantId, sessionIds) => {
   return new Map(rows.map((row) => [String(row._id), row.totalCents]));
 };
 
-export const getBoard = async (restaurantId) => {
-  const [sessions, closed] = await Promise.all([
-    TableSession.find({ restaurantId, status: { $in: LIVE_STATUSES }, ...NOT_HIDDEN_FROM_STAFF }).lean(),
+// Of each kind, so a busy counter does not push the tables off, or the other
+// way round.
+const RECENTLY_CLOSED_LIMIT = 50;
+
+const findRecentlyClosed = async (restaurantId) => {
+  const newest = (kind) =>
     TableSession.find({
       restaurantId,
       status: "closed",
       closedAt: { $gte: new Date(Date.now() - RECENTLY_CLOSED_MS) },
-      // A Pickup without a number was never paid: it was discarded.
-      $nor: [{ kind: SESSION_KIND.PICKUP, "pickup.number": { $exists: false } }],
+      ...kind,
     })
       .sort({ closedAt: -1 })
-      .limit(50)
-      .lean(),
+      .limit(RECENTLY_CLOSED_LIMIT)
+      .lean();
+  const closed = await Promise.all([
+    // Also the sessions from before Pickups, which have no kind.
+    newest({ kind: { $ne: SESSION_KIND.PICKUP } }),
+    // A Pickup without a number was never paid: it was discarded.
+    newest({ kind: SESSION_KIND.PICKUP, "pickup.number": { $exists: true } }),
+  ]);
+  return closed.flat().sort((a, b) => b.closedAt - a.closedAt);
+};
+
+export const getBoard = async (restaurantId) => {
+  const [sessions, closed] = await Promise.all([
+    TableSession.find({ restaurantId, status: { $in: LIVE_STATUSES }, ...NOT_HIDDEN_FROM_STAFF }).lean(),
+    findRecentlyClosed(restaurantId),
   ]);
   const sessionIds = sessions.map((session) => session._id);
   const [orders, payments, tables, closedTotals] = await Promise.all([

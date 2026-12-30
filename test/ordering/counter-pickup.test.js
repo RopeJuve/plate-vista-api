@@ -589,3 +589,30 @@ test("a paid Pickup is not closed by hand before it is handed over", async () =>
   // Closed already: closing again is the no-op it was.
   assert.equal((await close(held.sessionId)).status, 200);
 });
+
+test("recently closed tables and Pickups do not push each other off the board", async () => {
+  const p = await place();
+  let minutes = 0;
+  const closed = (count, fields) =>
+    TableSession.insertMany(
+      Array.from({ length: count }, (_, index) => ({
+        restaurantId: p.restaurantId,
+        code: randomUUID(),
+        status: "closed",
+        closedAt: new Date(Date.now() - (minutes += 1) * 60_000),
+        ...fields(index),
+      }))
+    );
+  const table = () => ({ tableId: p.table._id });
+  const pickup = (index) => ({ kind: "pickup", pickup: { channel: "counter", number: index + 1 } });
+  await closed(60, pickup);
+  await closed(60, table);
+  await closed(5, () => ({ kind: "pickup", pickup: { channel: "counter" } })); // discarded
+  const { recentlyClosed } = await p.board();
+  assert.deepEqual(
+    recentlyClosed.map(({ kind, pickupNumber }) => [kind, pickupNumber]),
+    [...Array.from({ length: 50 }, (_, index) => ["pickup", index + 1]), ...Array(50).fill(["table", null])]
+  );
+  const times = recentlyClosed.map(({ closedAt }) => closedAt);
+  assert.deepEqual(times, [...times].sort().reverse());
+});
