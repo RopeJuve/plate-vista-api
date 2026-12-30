@@ -260,6 +260,7 @@ test("the pickup token alone shows the Pickup: waiting for its payment, then pai
     totalCents: 1450,
     receiptToken: null,
     closedAt: null,
+    latePaymentRefund: null,
   });
 
   await pay(p, url);

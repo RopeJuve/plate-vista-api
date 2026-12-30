@@ -5,7 +5,7 @@ import Table from "../tables/table.model.js";
 import TableSession from "../ordering/session.model.js";
 import { getBillLines, getSessionBill } from "../ordering/order.service.js";
 import { findSession } from "../ordering/session.service.js";
-import { isHiddenFromStaff } from "../ordering/pickup.service.js";
+import { isSessionHidden } from "../ordering/pickup.service.js";
 import { canPayBillOnline } from "../payouts/payout.service.js";
 import {
   assertOnlinePaymentsConfigured,
@@ -18,6 +18,7 @@ import { mergeReceiptLines } from "./money.js";
 import { recordOnlinePayment } from "./payment.service.js";
 import { publishBillFrozen, publishBillUnfrozen } from "./events.js";
 import { isRefunded, refundLatePayment } from "./latePayment.service.js";
+import { endOnlinePickup } from "./onlinePickupEnd.js";
 import { AppError } from "../../shared/errors.js";
 import { captureException, logger } from "../../shared/logger.js";
 import { STRIPE_ACTOR, stripeAccountOf } from "./stripeContext.js";
@@ -279,14 +280,20 @@ export const completeOnlinePayment = async (event) => {
 };
 
 // Opens the bill frozen for this event's Checkout Session again and
-// publishes bill.unfrozen with `reason`; staff never knew of an unpaid online
-// Pickup, so nothing is published about one. An old or other Checkout Session
-// changes nothing.
+// publishes bill.unfrozen with `reason`; an online Pickup is abandoned instead
+// (onlinePickupEnd.js). An old or other Checkout Session changes nothing.
 const releaseOnlinePayment = async (event, reason) => {
   const checkout = event.data?.object;
   if (!checkout?.id) return;
   const bill = await verifiedBillOf(event);
   if (!bill) return;
+  if (await isSessionHidden(bill.restaurantId, bill.sessionId)) {
+    await endOnlinePickup({ restaurantId: bill.restaurantId, requestId: event.id }, bill.sessionId, {
+      onlyIf: ({ checkoutSessionId }) => checkoutSessionId === checkout.id,
+      paymentFailed: reason === UNFREEZE_REASON.FAILED,
+    });
+    return;
+  }
   const released = await TableSession.findOneAndUpdate(
     {
       _id: bill.sessionId,
@@ -297,7 +304,7 @@ const releaseOnlinePayment = async (event, reason) => {
     },
     { $set: { status: "open" }, $unset: { paymentInProgress: 1 } }
   );
-  if (released && !isHiddenFromStaff(released)) publishBillUnfrozen({ ...bill, reason });
+  if (released) publishBillUnfrozen({ ...bill, reason });
 };
 
 // Stripe's `checkout.session.expired`: the guest never paid, so the bill

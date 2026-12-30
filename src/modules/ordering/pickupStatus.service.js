@@ -5,6 +5,7 @@ import Order from "./order.model.js";
 import TableSession from "./session.model.js";
 import { ticketsOf } from "./tickets.js";
 import { reconcileOnlinePayment } from "../payments/onlinePayment.service.js";
+import { latePaymentRefundOf } from "../payments/latePayment.service.js";
 import Payment from "../payments/payment.model.js";
 import { generatePickupGuestToken } from "../../shared/auth.js";
 import { AppError } from "../../shared/errors.js";
@@ -15,7 +16,8 @@ const PICKUP_TOKEN_PATTERN = /^[0-9a-f]{32}$/;
 
 const notFound = () => new AppError("NOT_FOUND", "Not found", 404);
 
-const findByToken = async (pickupToken) => {
+// The online Pickup of this token, at any restaurant; NOT_FOUND without one.
+export const findByToken = async (pickupToken) => {
   if (typeof pickupToken !== "string" || !PICKUP_TOKEN_PATTERN.test(pickupToken)) throw notFound();
   const session = await TableSession.findOne({ "pickup.token": pickupToken }).setOptions({ skipTenant: true }).lean();
   if (!session) throw notFound();
@@ -44,7 +46,7 @@ const statusOf = (session, order) => {
 
 // The contract's PickupStatus. Every field is named here: a session and its
 // order hold more than the guest may see.
-const serializePickupStatus = (session, order, payment) => ({
+const serializePickupStatus = (session, order, payment, latePaymentRefund) => ({
   status: statusOf(session, order),
   pickupNumber: session.pickup.number ?? null,
   guestName: session.pickup.guestName ?? null,
@@ -61,6 +63,7 @@ const serializePickupStatus = (session, order, payment) => ({
   totalCents: order.totalCents,
   receiptToken: payment?.receiptToken ?? null,
   closedAt: toIso(session.closedAt),
+  latePaymentRefund,
 });
 
 export const getPickupStatus = async (pickupToken) => {
@@ -70,11 +73,12 @@ export const getPickupStatus = async (pickupToken) => {
     session = await findByToken(pickupToken);
   }
   const bill = { restaurantId: session.restaurantId, sessionId: session._id };
-  const [order, payment] = await Promise.all([
+  const [order, payment, latePaymentRefund] = await Promise.all([
     Order.findOne(bill).lean(),
     Payment.findOne(bill).select("receiptToken").lean(),
+    latePaymentRefundOf(session.restaurantId, session._id),
   ]);
-  return serializePickupStatus(session, order, payment);
+  return serializePickupStatus(session, order, payment, latePaymentRefund);
 };
 
 // A read-only guest token for the Pickup's own session room, so its status
