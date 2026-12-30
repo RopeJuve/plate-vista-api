@@ -6,7 +6,7 @@ import { closeSession } from "./session.service.js";
 import { getSessionBill } from "./order.service.js";
 import { assertNotHidden } from "./pickup.service.js";
 import { recordPayment } from "../payments/payment.service.js";
-import { listBillRefunds, refundPickup } from "../payments/refund.service.js";
+import { listBillRefunds, refundPickup, retryRefund } from "../payments/refund.service.js";
 import { getReceiptTokenForSession } from "../payments/receipt.service.js";
 import { receiptTokenLimiter } from "../../shared/rateLimiters.js";
 import { closeSessionSchema } from "../payments/payment.schemas.js";
@@ -179,6 +179,18 @@ sessionRouter.post(
   asyncRoute(async (req, res) => {
     const { refund, replayed } = await refundPickup(staffCtx(req), req.params.id, req.body);
     res.status(replayed ? 200 : 201).json(refund);
+  })
+);
+
+// An owner or admin has Stripe try a refund again whose money did not go back.
+sessionRouter.post(
+  "/:id/refunds/:refundId/retry",
+  requireAuth,
+  requireRole("admin"),
+  requireTenant,
+  checkSession,
+  asyncRoute(async (req, res) => {
+    res.status(200).json(await retryRefund(staffCtx(req), req.params.id, req.params.refundId));
   })
 );
 

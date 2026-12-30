@@ -285,6 +285,71 @@ export const refundOnlinePayment = async ({ stripeAccountId, paymentIntentId, ch
   return { refundId: refund.id };
 };
 
+// A Refund's money (ADR-0012), one Stripe refund per attempt. Without an
+// account Stripe would act on the platform's own.
+const onAccount = (stripeAccountId) => {
+  if (!stripeAccountId) throw new Error("a refund needs the restaurant's Payout Account");
+  return { stripeAccount: stripeAccountId };
+};
+
+const toStripeRefund = (refund) => ({
+  id: refund.id,
+  attempt: Number(refund.metadata?.attempt),
+  // pending, requires_action, succeeded, failed or canceled.
+  status: refund.status,
+  pendingReason: refund.pending_reason,
+  failureReason: refund.failure_reason,
+});
+
+// Every Stripe refund that was made for this Refund, whichever attempt it was.
+export const findStripeRefunds = async ({ stripeAccountId, paymentIntentId, refundId }) => {
+  const found = [];
+  let startingAfter;
+  for (;;) {
+    const page = await client().refunds.list(
+      { payment_intent: paymentIntentId, limit: 100, ...(startingAfter ? { starting_after: startingAfter } : {}) },
+      onAccount(stripeAccountId)
+    );
+    found.push(...page.data.filter((refund) => refund.metadata?.refundId === String(refundId)).map(toStripeRefund));
+    if (!page.has_more || page.data.length === 0) return found;
+    startingAfter = page.data[page.data.length - 1].id;
+  }
+};
+
+// How long Stripe gets to answer, with one repeat by the SDK, so that sending
+// a refund always ends well within the time a caller holds it for.
+const REFUND_TIMEOUT = { timeout: 20_000, maxNetworkRetries: 1 };
+
+// Sends the money back to the card, with the platform's fee in proportion. The
+// same attempt gets the same Stripe refund again, for as long as Stripe
+// remembers the key (a day). Returns { refund }, or { refused: { code, message } }
+// when Stripe said no. Anything else throws, and then the money may have left.
+export const sendRefund = async ({ stripeAccountId, paymentIntentId, restaurantId, refundId, attempt, amountCents }) => {
+  const options = onAccount(stripeAccountId);
+  // Stripe refuses to give back a fee that was never taken.
+  const intent = await client().paymentIntents.retrieve(paymentIntentId, {}, options);
+  try {
+    const refund = await client().refunds.create(
+      {
+        payment_intent: paymentIntentId,
+        amount: amountCents,
+        ...(intent.application_fee_amount > 0 ? { refund_application_fee: true } : {}),
+        metadata: { restaurantId: String(restaurantId), refundId: String(refundId), attempt: String(attempt) },
+      },
+      { ...options, ...REFUND_TIMEOUT, idempotencyKey: `refund-${refundId}-${attempt}` }
+    );
+    return { refund: toStripeRefund(refund) };
+  } catch (error) {
+    if (error?.type !== "StripeInvalidRequestError" && error?.type !== "StripeCardError") throw error;
+    return { refused: { code: error.code, message: error.message } };
+  }
+};
+
+// Throws STRIPE_NOT_CONFIGURED unless the server can reach Stripe.
+export const assertRefundsConfigured = () => {
+  client();
+};
+
 // Stripe Terminal (ADR-0008). Card readers and their Location live on the
 // restaurant's Payout Account.
 
