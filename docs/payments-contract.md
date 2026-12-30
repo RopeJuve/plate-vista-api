@@ -201,7 +201,8 @@ GET  /r/:slug/pickup
 
 POST /r/:slug/pickups  { clientOrderId: uuid, guestName: string, items: [{ productId, quantity, notes? }] }
   -> 201 PickupCheckout                   started; send the browser to url (Stripe)
-  -> 200 PickupCheckout                   the same clientOrderId again: the same Pickup, never a second one
+  -> 200 PickupCheckout                   the same clientOrderId again: the same Pickup, never a second one;
+                                          paid: true also when Stripe took the payment and its webhook is still to come (#152)
   -> 400 VALIDATION { fields }            guestName is required, 1–60 characters after trimming; items as in order.create;
                                           clientOrderId already used by another kind of order
   -> 404 NOT_FOUND                        unknown slug, or the restaurant is inactive
@@ -236,13 +237,13 @@ PickupCheckout = {
 ```
 
 - **Prices come from the menu.** A price in the request is ignored. Show `totalCents` if it differs from the cart's.
-- **One `clientOrderId` per attempt.** Repeat it after a double tap, a lost connection or a `502`: it answers the same checkout, or starts Stripe's again if that never finished. The items and name of a repeat are not read, so a changed cart needs a new `clientOrderId`.
+- **One `clientOrderId` per attempt.** Repeat it after a double tap, a lost connection or a `502`: it answers the same checkout, or starts Stripe's again if that never finished. Stripe is asked how that checkout stands (#152): one the guest has finished is never handed out again, but answers `paid: true`, or `BILL_PAYING_ONLINE` while the payment is processed. If Stripe can't be asked, the answer is the same `url`; a finished checkout can't be paid twice there. The items and name of a repeat are not read, so a changed cart needs a new `clientOrderId`.
 - **Back from Stripe.** Both addresses are the Pickup's status page: `${GUEST_APP_URL}/r/:slug/pickup/:pickupToken?payment=return` after paying, `...?payment=cancelled` after going back. On `cancelled`, call `POST /pickups/:pickupToken/cancel` (Following a Pickup, below) and follow its answer.
 - **Paid** means Stripe's webhook recorded the Payment, on the restaurant's own Payout Account, with a Receipt, in the same way as at a table. That releases the order, once, however often or concurrently Stripe reports it (Paying a Pickup, above).
 - **Until then it is invisible to staff:** not on the board, in events, order history, statistics or items-sold counts, not signed, without a Pickup Number; every `/sessions/:id/…` route answers staff `404` for it.
 - **Abandoned (#158).** A Pickup that is not paid closes when the guest cancels it, when its checkout expires, or when a delayed payment fails. A sweep closes the expired ones where the other jobs run (`ENABLE_JOBS=true`, within a minute), so it needs neither the guest nor Stripe's webhook. It is never opened again: trying again is a new Pickup with a new `clientOrderId`.
 - **The payment is checked first.** A Pickup closes only once Stripe says its checkout can no longer be paid. If the guest has paid, that Payment is recorded and the order released instead. If Stripe can't be asked, the Pickup stays as it is and is tried again.
-- **Delayed payment methods:** while Stripe says the payment is processing, the Pickup waits, also past `expiresAt`. It is released when the payment succeeds and abandoned when it fails.
+- **Delayed payment methods:** while Stripe says the payment is processing, the Pickup waits, also past `expiresAt`. It is released when the payment succeeds and abandoned when it fails. Should Stripe's event about the failure never arrive, the Pickup is abandoned when the guest cancels or, once `expiresAt` has passed, by the sweep, which both read the payment's own state from Stripe (#152); as long as Stripe can still complete it, it waits.
 - Money that still arrives for an abandoned Pickup is a [Late Payment](#late-payments-owner-admin) with reason `SESSION_CLOSED`: refunded in full, once, and it never releases the order.
 - One whose payment was given back as a Late Payment while it still waited (#152) is abandoned too, with its `latePaymentRefund`, as soon as its status is read, the guest cancels, Stripe repeats its event or the checkout expires.
 - **Paid but not releasable (#152).** If the server cannot release a paid Pickup, the money is not given back: the Pickup stays `awaiting_payment` and Stripe repeats its event until the release works.
