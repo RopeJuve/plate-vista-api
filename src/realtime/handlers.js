@@ -1,4 +1,5 @@
 import { WebSocket } from "ws";
+import { PICKUP_GUEST_ROLE } from "../shared/auth.js";
 import { AppError } from "../shared/errors.js";
 import { logger } from "../shared/logger.js";
 import { zodFieldErrors } from "../shared/validate.js";
@@ -79,6 +80,11 @@ export const handleMessage = async (bytes, connection, auth) => {
         connection.close(4008, "too many violations");
       }
       return;
+    }
+
+    // A Pickup's guest only listens: the order is placed and paid already.
+    if (auth.role === PICKUP_GUEST_ROLE) {
+      throw new AppError("FORBIDDEN", "This connection only follows a pickup", 403);
     }
 
     const waiter = isWaiterMessage(raw);

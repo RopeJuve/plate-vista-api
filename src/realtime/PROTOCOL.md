@@ -12,6 +12,7 @@ This release is **2.6**. Clients connect with `/ws?v=2`. A missing `v` defaults 
 - A session has a `kind`: `table` or `pickup` ([ADR-0010](../../docs/adr/0010-a-pickup-is-a-session-without-a-table.md)). It is in every `Session`: on the board, on the bill and in `session.opened`. A `pickup` session has no table: its `tableId` and `tableNumber` are `null`, and so is `tableId` on its orders and in its `session.closed`, and `tableNumber` in every event about it. For tables only the new fields change.
 - Counter Pickups (#155, see [Pickups](#pickups)). Staff `order.create` takes `pickup` in place of a table. `Order` gains `held`; `Session` gains `pickupNumber` and `guestName`; `sessions` on the board and `session.opened` gain `heldOrder`. New event to the staff room: `pickup.updated`. New error `PICKUP_DISABLED`; `BILL_UNPAID` is now also an ack error. **Do not switch pickup on for a restaurant before its web app understands `kind`.**
 - Online Pickups (#157, see [Online Pickups](#online-pickups)). No new message or event: staff first hear of one through `pickup.updated` and `order.created` when it is paid.
+- An online Pickup's guest follows it live (#159, see [A Pickup's guest](#a-pickups-guest)): a new, read-only kind of guest token. No new event.
 - `bill.paymentFailed` and the `refund` of `online_payment.refunded` gain `kind`, `pickupNumber` and `guestName` (#156). A held Pickup can be paid on a card reader: while the reader waits, changing or discarding its order is `BILL_FROZEN`.
 - Pausing online Pickups and Opening Hours (#160) stop only `POST /r/:slug/pickups`. No message, event or error changes: `order.create`, for a table or a counter Pickup, works while paused and outside Opening Hours.
 - Refunds of a paid Pickup (#161, see [Pickups](#pickups) and [`docs/payments-contract.md`](../../docs/payments-contract.md) → Refunds). An order's items gain `refundedQuantity`, `Session` gains `refundedCents`. New events: `bill.refunded` (staff room and the session's room) and `refund.updated` (staff room only).
@@ -76,9 +77,9 @@ GET /ws?v=2&token=<jwt>     # deprecated for one release; prefer ticket
 
 `?token=` still accepts an employee or guest API JWT while `ALLOW_LEGACY_WS_TOKEN` is not `false`. With `ALLOW_LEGACY_WS_TOKEN=false` it is closed with `4003`. Do not send long-lived tokens in the URL after clients move to tickets.
 
-The token is an employee JWT or a guest table JWT from `POST /api/v1/auth/table/:qrCode`. Rooms are taken from that token:
+The token is an employee JWT, a guest table JWT from `POST /api/v1/auth/table/:qrCode`, or a Pickup guest's JWT from `POST /api/v1/pickups/:pickupToken/guest-token` (2.8). Rooms are taken from that token:
 
-- guest: `r:{restaurantId}:session:{sessionId}`
+- guest, also a Pickup's: `r:{restaurantId}:session:{sessionId}`
 - employee: `r:{restaurantId}:staff`
 
 The server pings every 30 seconds. A socket that misses one pong is terminated on the next sweep and removed from all rooms (about 60 seconds).
@@ -258,6 +259,8 @@ Polled by the guest's app after paying, until the payment exists; then open the 
 | `waiter.call` | own session | `FORBIDDEN` |
 | `waiter.dismiss` | `FORBIDDEN` | yes |
 
+A Pickup's guest (2.8) sends nothing: every message is `FORBIDDEN`.
+
 A guest `order.cancel` with a `station` is `FORBIDDEN`. Staff of any position may move or cancel any ticket; the bar and kitchen screens decide what is shown, not what is allowed.
 
 A guest is bound to the session in their token. `tableId` or `sessionId` in a guest payload is ignored. A guest acting on another session's order receives `NOT_FOUND`. Any table number in a payload is ignored for routing.
@@ -290,6 +293,16 @@ A guest places an online Pickup (#157) over HTTP and pays it on Stripe; see [`do
 - `order.create` with its `sessionId`, and `order.update`, `order.status` and `order.cancel` with its `orderId`, are `NOT_FOUND`. `order.create` with a `clientOrderId` it already uses is `VALIDATION`.
 
 Paying releases it exactly as in step 4 above: `pickup.updated` (which adds the session to staff screens), `order.created`, then `bill.paid` with `method: "ONLINE"`. From there it is worked like a counter Pickup.
+
+#### A Pickup's guest
+
+The guest of an online Pickup (#159) exchanges the pickup token for a guest token bound to its session and connects with it, before or after paying; see [`docs/payments-contract.md`](../../docs/payments-contract.md) → Following a Pickup. This guest only listens:
+
+- Every message is answered with a `FORBIDDEN` ack, whatever its type, and the rate limit still counts it.
+- The socket is in the Pickup's own session room, so it gets the events of that Pickup and `menu.updated`, and none of any other session.
+- Paid: `order.created`, then `bill.paid`. Neither has the Pickup Number: read `GET /pickups/:pickupToken` again on them.
+- Then `order.statusChanged` for every ticket moved, whose `status`, `tickets` and `rev` are those of `PickupStatus`. The last one, `served`, is followed by `session.closed` and close code `4004`, always in this order.
+- After connecting or reconnecting, read the status again: events sent meanwhile are not repeated. After `4004` don't reconnect; the status stays readable.
 
 ## Server → requester
 

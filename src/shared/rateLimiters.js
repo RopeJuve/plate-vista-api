@@ -48,6 +48,17 @@ export const receiptTokenLimiter = rateLimit({
   message: { code: "RATE_LIMITED", message: "Too many requests, please try again later" },
 });
 
+// Guards a Pickup's status page (its status and its guest token) against
+// token guessing and scraping. Guests waiting at one counter often share its
+// Wi-Fi, and each reads again on every event, so it is looser than a receipt's.
+export const pickupStatusLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { code: "RATE_LIMITED", message: "Too many requests, please try again later" },
+});
+
 // Guards starting online Pickups (POST /r/:slug/pickups) against floods of fake
 // checkouts. Per client and restaurant: 30 leaves room for several guests on
 // one Wi-Fi, and nobody can use up another client's or restaurant's allowance.
