@@ -1,5 +1,9 @@
 import { Schema, model } from "mongoose";
+import { customAlphabet } from "nanoid";
 import { tenantPlugin } from "../../shared/tenantPlugin.js";
+
+// What a guest types to join a table's session.
+export const newSessionCode = customAlphabet("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", 4);
 
 // The kinds of payment a bill can be frozen for.
 export const PAYMENT_IN_PROGRESS_KIND = Object.freeze({ ONLINE: "online", CARD_READER: "card_reader" });

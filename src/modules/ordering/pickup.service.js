@@ -3,10 +3,9 @@
 // one is here, so that counter and online Pickups and every payment method
 // share it (payments/payment.service.js releases, session.service.js closes one
 // by hand, order.service.js does the rest).
-import { customAlphabet } from "nanoid";
 import Order, { NOT_HELD } from "./order.model.js";
 import PickupCounter from "./pickupCounter.model.js";
-import TableSession, { PICKUP_CHANNEL, SESSION_KIND } from "./session.model.js";
+import TableSession, { newSessionCode, PICKUP_CHANNEL, SESSION_KIND } from "./session.model.js";
 import { serializeBoardSession, serializeOrder } from "./serialize.js";
 import { buildTickets, ticketFields, ticketsOf } from "./tickets.js";
 import { canTakePickups, pickupUnavailable } from "./pickupReadiness.js";
@@ -16,19 +15,19 @@ import Restaurant from "../restaurants/restaurant.model.js";
 import { publish } from "../../realtime/events.js";
 import { AppError, isDuplicateKey } from "../../shared/errors.js";
 import { captureException, logger } from "../../shared/logger.js";
+import { wallClock } from "../../shared/wallClock.js";
 
 const DAY_STARTS_AT_HOUR = 4;
 
-// The session needs a code; nobody joins a Pickup, so it is never shown.
-const newCode = customAlphabet("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", 4);
-
 export const isPickup = (session) => session?.kind === SESSION_KIND.PICKUP;
 
+// A Pickup gets its number in the transaction that records its Payment.
+export const isPaidPickup = (session) => session.pickup?.number != null;
+
 // An online Pickup that was never paid does not exist for staff (ADR-0011):
-// it is on no screen and in no event, and its ids find nothing. A Pickup has a
-// number once it is paid. The filter is the same for a query of sessions.
-export const isHiddenFromStaff = (session) =>
-  isPickup(session) && session.pickup?.channel === PICKUP_CHANNEL.ONLINE && session.pickup.number == null;
+// it is on no screen and in no event, and its ids find nothing. The filter is the same for a query of sessions.
+const isHiddenFromStaff = (session) =>
+  isPickup(session) && session.pickup?.channel === PICKUP_CHANNEL.ONLINE && !isPaidPickup(session);
 export const NOT_HIDDEN_FROM_STAFF = Object.freeze({
   $nor: [{ kind: SESSION_KIND.PICKUP, "pickup.channel": PICKUP_CHANNEL.ONLINE, "pickup.number": { $exists: false } }],
 });
@@ -59,7 +58,8 @@ export const openPickup = async ({ restaurantId, channel, guestName, token, atte
       {
         restaurantId,
         kind: SESSION_KIND.PICKUP,
-        code: newCode(),
+        // The session needs one; nobody joins a Pickup, so it is never shown.
+        code: newSessionCode(),
         pickup: { channel, ...(guestName ? { guestName } : {}), ...(token ? { token } : {}) },
         ...(attempt ? { status: "paying", paymentInProgress: attempt } : {}),
       },
@@ -91,24 +91,10 @@ export const saveHeldOrder = async ({ restaurantId, sessionId, clientOrderId, pr
 };
 
 // The calendar day a business day started on where the restaurant is, as
-// "2026-12-30". Read from the wall clock rather than by going back four
+// "2026-12-30". Counted on the wall clock rather than by going back four real
 // hours, which would be off by one on the days the clocks change.
-export const businessDayOf = (date, timeZone) => {
-  const parts = Object.fromEntries(
-    new Intl.DateTimeFormat("en-GB", {
-      timeZone,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      hourCycle: "h23",
-    })
-      .formatToParts(date)
-      .map(({ type, value }) => [type, Number(value)])
-  );
-  const daysBack = parts.hour < DAY_STARTS_AT_HOUR ? 1 : 0;
-  return new Date(Date.UTC(parts.year, parts.month - 1, parts.day - daysBack)).toISOString().slice(0, 10);
-};
+const businessDayOf = (date, timeZone) =>
+  new Date(wallClock(timeZone)(date) - DAY_STARTS_AT_HOUR * 60 * 60_000).toISOString().slice(0, 10);
 
 const nextPickupNumber = async (restaurantId) => {
   const restaurant = await Restaurant.findById(restaurantId).select("settings.timezone").lean();

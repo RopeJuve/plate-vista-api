@@ -1,6 +1,6 @@
 import mongoose from "mongoose";
 import TableSession, { PAYMENT_IN_PROGRESS_KIND, PICKUP_CHANNEL, SESSION_KIND } from "../ordering/session.model.js";
-import { cancelHeldOrder } from "../ordering/pickup.service.js";
+import { cancelHeldOrder, isPaidPickup } from "../ordering/pickup.service.js";
 import { expireOnlinePaymentCheckout, hasOnlinePaymentFailed } from "../payouts/stripe.js";
 import { isRefunded } from "./latePayment.service.js";
 import { reconcileOnlinePayment } from "./onlinePayment.service.js";
@@ -73,8 +73,7 @@ export const endOnlinePickup = async (ctx, sessionId, { onlyIf = () => true, pay
   for (let turn = 0; turn < END_ATTEMPTS; turn += 1) {
     const session = await readPickup(ctx, sessionId);
     if (!session) return null;
-    // A Pickup has its number exactly when it was paid.
-    if (session.pickup.number != null) return PICKUP_END.PAID;
+    if (isPaidPickup(session)) return PICKUP_END.PAID;
     const attempt = session.paymentInProgress;
     if (session.status !== "paying" || !attempt) return PICKUP_END.ABANDONED;
     if (!onlyIf(attempt)) return null;
@@ -123,7 +122,7 @@ export const expireOnlinePickups = async ({ now = new Date(), limit = 50, after 
   let ended = 0;
   for (const { _id, restaurantId } of due) {
     try {
-      const end = await endOnlinePickup({ restaurantId, requestId: "online-pickup-expiry" }, _id, {
+      const end = await endOnlinePickup({ restaurantId }, _id, {
         onlyIf: ({ expiresAt }) => expiresAt <= now,
       });
       if (end === PICKUP_END.PAID || end === PICKUP_END.ABANDONED) ended += 1;

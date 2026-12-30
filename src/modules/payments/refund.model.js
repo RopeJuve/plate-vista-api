@@ -1,6 +1,7 @@
 import { Schema, model } from "mongoose";
+import { newLinkToken } from "../../shared/linkToken.js";
 import { tenantPlugin } from "../../shared/tenantPlugin.js";
-import { billLineFields, kassenbelegTseSchema, newReceiptToken, PAYMENT_METHODS } from "./payment.model.js";
+import { billLineFields, kassenbelegTseSchema, PAYMENT_METHODS } from "./payment.model.js";
 
 export const REFUND_STATUS = Object.freeze({ PENDING: "pending", DONE: "done", FAILED: "failed" });
 
@@ -10,7 +11,7 @@ export const REFUND_STATUS = Object.freeze({ PENDING: "pending", DONE: "done", F
 export const TOOK_EFFECT = Object.freeze({ "tse.status": { $exists: true } });
 
 // The contract's reasons why a Refund is not done.
-export const PENDING_REASONS = ["PROCESSING", "INSUFFICIENT_BALANCE", "UNCONFIRMED"];
+const PENDING_REASONS = ["PROCESSING", "INSUFFICIENT_BALANCE", "UNCONFIRMED"];
 export const FAILURE_REASONS = [
   "INSUFFICIENT_BALANCE",
   "CARD_LOST_OR_STOLEN",
@@ -29,7 +30,8 @@ export const FAILURE_REASONS = [
 const stripeSchema = new Schema(
   {
     attempt: { type: Number, required: true, default: 1 },
-    // Stripe's id of the refund that `status` tells about.
+    // Stripe's id of the refund that `status` tells about. Nothing reads it: it
+    // is for a person looking the refund up in Stripe's dashboard.
     refundId: { type: String },
     // Set while one request or sweep is asking Stripe.
     lockedUntil: { type: Date },
@@ -62,7 +64,7 @@ const refundSchema = new Schema(
     reason: { type: String, required: true },
     refundedBy: { type: Schema.Types.ObjectId, ref: "Employee" },
     refundedAt: { type: Date },
-    receiptToken: { type: String, required: true, default: newReceiptToken },
+    receiptToken: { type: String, required: true, default: newLinkToken },
     tse: { type: refundTseSchema },
     // Only when Stripe has to send the money back.
     stripe: { type: stripeSchema },

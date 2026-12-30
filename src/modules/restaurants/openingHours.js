@@ -1,28 +1,11 @@
 // Reads Opening Hours (GLOSSARY.md) against the clock where the restaurant is.
 import { WEEKDAYS } from "./profile.schemas.js";
+import { wallClock } from "../../shared/wallClock.js";
 
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
 // Next week's same day, and a week more for a range the clock change skips.
 const DAYS_AHEAD = 14;
-
-// What the clock there shows at an instant, as if that were UTC. Date.UTC
-// takes and gives these, so days can be counted without clock changes.
-const wallClock = (timeZone) => {
-  const format = new Intl.DateTimeFormat("en-GB", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  });
-  return (instant) => {
-    const parts = Object.fromEntries(format.formatToParts(instant).map(({ type, value }) => [type, Number(value)]));
-    return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute);
-  };
-};
 
 // The first instant at which the clock shows `wall` or, when the clocks skip
 // it, a later time. When it is shown twice, that is the first of the two.

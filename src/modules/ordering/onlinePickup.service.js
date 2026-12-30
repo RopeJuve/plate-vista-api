@@ -1,7 +1,6 @@
 // An online Pickup (GLOSSARY.md, ADR-0011): a guest without a token orders and
 // is sent to Stripe. The order is held and hidden from staff until Stripe's
 // webhook records the Payment, which releases it (pickup.service.js).
-import { randomBytes } from "node:crypto";
 import mongoose from "mongoose";
 import Restaurant from "../restaurants/restaurant.model.js";
 import { openingStatus } from "../restaurants/openingHours.js";
@@ -26,12 +25,10 @@ import { latePaymentRefundOf } from "../payments/latePayment.service.js";
 import { stripeAccountOf } from "../payments/stripeContext.js";
 import { retrieveOnlinePaymentCheckout } from "../payouts/stripe.js";
 import { AppError, duplicateKeyOn } from "../../shared/errors.js";
+import { newLinkToken } from "../../shared/linkToken.js";
 import { countPickupCheckout } from "../../shared/rateLimiters.js";
 import { captureException, logger } from "../../shared/logger.js";
 import { parseOrThrow } from "../../shared/validate.js";
-
-// 128 random bits, as for a receipt token.
-const newPickupToken = () => randomBytes(16).toString("hex");
 
 const findActive = async (slug) => {
   const restaurant = await Restaurant.findOne({ slug: String(slug).toLowerCase(), status: "active" })
@@ -54,7 +51,7 @@ const hold = async (ctx, { clientOrderId, guestName, items }) => {
         restaurantId: ctx.restaurantId,
         channel: PICKUP_CHANNEL.ONLINE,
         guestName,
-        token: newPickupToken(),
+        token: newLinkToken(),
         attempt: newOnlineAttempt(priced.totalCents),
         mongoSession,
       });

@@ -1,10 +1,9 @@
 import mongoose from "mongoose";
-import { customAlphabet } from "nanoid";
 import Table from "../tables/table.model.js";
 import Restaurant from "../restaurants/restaurant.model.js";
 import { tableNumberOf } from "../tables/tableNumbers.js";
 import Order from "./order.model.js";
-import TableSession, { SESSION_KIND } from "./session.model.js";
+import TableSession, { newSessionCode, SESSION_KIND } from "./session.model.js";
 import Payment from "../payments/payment.model.js";
 import { AppError, duplicateKeyOn } from "../../shared/errors.js";
 import { captureException, logger } from "../../shared/logger.js";
@@ -15,7 +14,6 @@ import { endPaymentInProgress } from "../payments/unfreeze.js";
 import { reconcileBillPayment } from "../payments/reconcile.js";
 
 // Short code guests read to each other at the table. No 0/O or 1/I.
-const newJoinCode = customAlphabet("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", 4);
 
 // A session being paid online is still the table's visit: guests coming back
 // from Stripe, or scanning meanwhile, join it rather than open a second one.
@@ -54,7 +52,7 @@ export const openOrJoinSession = async (restaurantId, tableId, mongoSession) => 
         tableId,
         status: "open",
         openedAt: new Date(),
-        code: newJoinCode(),
+        code: newSessionCode(),
       },
     ],
     { session: mongoSession }
@@ -322,21 +320,21 @@ export const getBoard = async (restaurantId) => {
     billTotals(restaurantId, closed.map((session) => session._id)),
   ]);
   const tableById = new Map(tables.map((table) => [String(table._id), table]));
-  const tableNumberOf = (session) => tableById.get(String(session.tableId))?.tableNumber ?? null;
+  const boardTableNumber = (session) => tableById.get(String(session.tableId))?.tableNumber ?? null;
   const openTableIds = new Set(sessions.map((session) => String(session.tableId)));
   const heldBySession = new Map(orders.filter((order) => order.held).map((order) => [String(order.sessionId), order]));
   const paymentBySession = new Map(payments.map((payment) => [String(payment.sessionId), payment]));
   return {
     sessions: sessions.map((session) =>
       serializeBoardSession(session, {
-        tableNumber: tableNumberOf(session),
+        tableNumber: boardTableNumber(session),
         payment: paymentBySession.get(String(session._id)),
         heldOrder: heldBySession.get(String(session._id)),
       })
     ),
     // Closed sessions keep their orders; fetch them with GET /sessions/:id/bill.
     recentlyClosed: closed.map((session) => ({
-      ...serializeSession(session, tableNumberOf(session)),
+      ...serializeSession(session, boardTableNumber(session)),
       totalCents: closedTotals.get(String(session._id)) || 0,
     })),
     // A held order is no station's work yet; its Pickup shows it.
