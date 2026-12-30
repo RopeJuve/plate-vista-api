@@ -1,6 +1,6 @@
 import Restaurant from "../restaurants/restaurant.model.js";
 import TableSession from "../ordering/session.model.js";
-import { tableNumbersOf } from "../tables/tableNumbers.js";
+import { tableNumberOf } from "../tables/tableNumbers.js";
 import { CARD_READER_ATTEMPT, reopenFrozenBill, UNFREEZE_REASON } from "./billFreeze.js";
 import { retrieveCardReaderPaymentIntent } from "../payouts/stripe.js";
 import { publishBillPaymentFailed, publishBillUnfrozen } from "./events.js";
@@ -120,11 +120,10 @@ export const failCardReaderAttempt = async (event) => {
   });
   if (!reopened) return;
 
-  const tableNumbers = await tableNumbersOf(restaurantId, [session.tableId]);
   publishBillPaymentFailed({
     restaurantId,
     sessionId: session._id,
-    tableNumber: tableNumbers.get(String(session.tableId)) ?? null,
+    tableNumber: await tableNumberOf(restaurantId, session.tableId),
     readerName: attempt.readerName,
     amountCents: attempt.amountCents,
     failure,

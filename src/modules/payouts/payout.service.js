@@ -90,7 +90,9 @@ export const updatePayoutAccount = async (restaurantId, input) => {
 // this function; guests never learn why or anything about the Payout Account.
 export const canPayBillOnline = async (restaurantId, bill) => {
   if (!process.env.STRIPE_SECRET_KEY) return false;
-  if (bill.session?.status !== "open" || bill.payment || !(bill.totalCents > 0)) return false;
+  // Stripe sends the guest back to the table's page, so there must be one.
+  if (!bill.session?.tableId) return false;
+  if (bill.session.status !== "open" || bill.payment || !(bill.totalCents > 0)) return false;
   const restaurant = await Restaurant.findById(restaurantId).select("payoutAccount tse.setupStep").lean();
   const account = serializePayoutAccount(restaurant);
   return account.chargesEnabled && account.onlinePaymentsEnabled && isTseActive(restaurant);

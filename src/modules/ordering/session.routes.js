@@ -81,7 +81,7 @@ sessionRouter.post(
     res.status(200).json({
       id: session._id,
       status: session.status,
-      tableId: session.tableId,
+      tableId: session.tableId ?? null,
       closedAt: session.closedAt,
     });
   })

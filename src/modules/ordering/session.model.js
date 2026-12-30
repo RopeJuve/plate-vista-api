@@ -5,6 +5,10 @@ import { tenantPlugin } from "../../shared/tenantPlugin.js";
 export const PAYMENT_IN_PROGRESS_KIND = Object.freeze({ ONLINE: "online", CARD_READER: "card_reader" });
 export const PAYMENT_IN_PROGRESS_KINDS = Object.values(PAYMENT_IN_PROGRESS_KIND);
 
+// What a session (the Bill) is for: a table's visit, or a Pickup, which has no
+// table (docs/adr/0010-a-pickup-is-a-session-without-a-table.md).
+export const SESSION_KIND = Object.freeze({ TABLE: "table", PICKUP: "pickup" });
+
 // One attempt to take the bill's payment; see paymentInProgress below.
 const attemptFields = {
   kind: { type: String, enum: PAYMENT_IN_PROGRESS_KINDS, required: true },
@@ -34,7 +38,21 @@ const sessionSchema = new Schema(
       required: true,
       index: true,
     },
-    tableId: { type: Schema.Types.ObjectId, ref: "Table", required: true },
+    kind: { type: String, enum: Object.values(SESSION_KIND), default: SESSION_KIND.TABLE, required: true },
+    // Present exactly when the kind is `table`.
+    tableId: {
+      type: Schema.Types.ObjectId,
+      ref: "Table",
+      required() {
+        return this.kind === SESSION_KIND.TABLE;
+      },
+      validate: {
+        validator(tableId) {
+          return tableId == null || this.kind === SESSION_KIND.TABLE;
+        },
+        message: "a session without a table takes no tableId",
+      },
+    },
     status: {
       type: String,
       enum: ["open", "paying", "closed"],
@@ -81,10 +99,19 @@ const sessionSchema = new Schema(
   { timestamps: true }
 );
 
-sessionSchema.index(
-  { tableId: 1 },
-  { unique: true, partialFilterExpression: { status: "open" } }
-);
+// One open session per table. It covers only sessions that have a table: a
+// restaurant has many open sessions without one. The name differs from the
+// older index's (`tableId_1`, which counted those as one table) so that both
+// can exist while migrateSessionTableIndex.js replaces it.
+export const OPEN_SESSION_PER_TABLE_INDEX = Object.freeze({
+  fields: { tableId: 1 },
+  options: {
+    name: "tableId_1_open",
+    unique: true,
+    partialFilterExpression: { status: "open", tableId: { $type: "objectId" } },
+  },
+});
+sessionSchema.index(OPEN_SESSION_PER_TABLE_INDEX.fields, { ...OPEN_SESSION_PER_TABLE_INDEX.options });
 
 sessionSchema.plugin(tenantPlugin);
 
