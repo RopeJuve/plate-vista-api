@@ -274,7 +274,7 @@ Resending `order.create` with a `clientOrderId` that already exists in this rest
 
 A Pickup (2.8) is a session without a table and with exactly one order, paid before the kitchen and bar see it.
 
-1. **Enter.** Staff of any position send `order.create` with `pickup: {}` or `pickup: { "guestName": "Ada" }` (at most 60 characters; blank means none), and no `tableId` or `sessionId`. It opens the session and saves the order as **held**. The ack has the order with `held: true` and its `sessionId`. Staff screens get `session.opened` with `heldOrder`; there is no `order.created`. A guest sending `pickup` is `FORBIDDEN`. With pickup switched off it is `PICKUP_DISABLED`. Resending the same `clientOrderId` returns the same order.
+1. **Enter.** Staff of any position send `order.create` with `pickup: {}` or `pickup: { "guestName": "Ada" }` (at most 60 characters; blank means none), and no `tableId` or `sessionId`. It opens the session and saves the order as **held**. The ack has the order with `held: true` and its `sessionId`. Staff screens get `session.opened` with `heldOrder`; there is no `order.created`. A guest sending `pickup` is `FORBIDDEN`. With pickup switched off it is `PICKUP_DISABLED`; while the server cannot take Pickups at all it is `PICKUP_UNAVAILABLE`. Resending the same `clientOrderId` returns the same order.
 2. **Change.** Until it is paid, any staff member can send `order.update`, also with `pickup: { "guestName" }` to change the name (left out: the name stays; blank: removed). Staff screens get `pickup.updated`, not `order.updated`. `pickup` on any other order is `VALIDATION`.
 3. **Discard.** Until it is paid, any staff member can send `order.cancel` without a `station`; no reason is needed. The session closes: staff screens get `session.closed` only. A `station` is `BILL_UNPAID`, and so is every `order.status` on a held order except `cancelled`, which discards it.
 4. **Pay.** Any payment of the bill, also one captured on a card reader, **releases** the order, once. While a card reader waits for the card, steps 2 and 3 are `BILL_FROZEN`; if it is declined, cancelled or expires, the order is still held. After the commit, in this order: `pickup.updated` with the `pickupNumber` and `heldOrder: null` (staff room), `order.created` with the order, now `held: false` and with its `rev` one higher, and `bill.paid`. From here the bill is paid: no edits, no cancels.
@@ -316,7 +316,7 @@ Exactly one ack per message, carrying the same `requestId`:
 { "type": "ack", "requestId": "uuid", "ok": false, "error": { "code": "OUT_OF_STOCK", "message": "..." } }
 ```
 
-Error codes: `VALIDATION`, `NOT_FOUND`, `OUT_OF_STOCK`, `FORBIDDEN`, `INVALID_TRANSITION`, `SESSION_CLOSED`, `BILL_PAID`, `BILL_FROZEN`, `BILL_UNPAID`, `TABLES_DISABLED`, `PICKUP_DISABLED`, `RATE_LIMITED`, `INTERNAL`.
+Error codes: `VALIDATION`, `NOT_FOUND`, `OUT_OF_STOCK`, `FORBIDDEN`, `INVALID_TRANSITION`, `SESSION_CLOSED`, `BILL_PAID`, `BILL_FROZEN`, `BILL_UNPAID`, `TABLES_DISABLED`, `PICKUP_DISABLED`, `PICKUP_UNAVAILABLE`, `RATE_LIMITED`, `INTERNAL`.
 
 `BILL_PAID` (2.3): the session's bill is paid, so it takes no more orders or cancellations. `order.create`, `order.update`, and `order.cancel` of a ticket on that bill fail with it.
 
@@ -325,6 +325,8 @@ Error codes: `VALIDATION`, `NOT_FOUND`, `OUT_OF_STOCK`, `FORBIDDEN`, `INVALID_TR
 `TABLES_DISABLED` (2.8): the restaurant has switched tables off, so a staff `order.create` with a `tableId` opens no session.
 
 `PICKUP_DISABLED` (2.8): the restaurant does not have pickup switched on, so `order.create` with `pickup` opens no session.
+
+`PICKUP_UNAVAILABLE` (2.8): this server cannot take Pickups yet (its database is missing a migration), so `order.create` with `pickup` opens no session. Tables, and Pickups entered before, carry on. Show the message; trying again helps only once the server is set up.
 
 `BILL_UNPAID` (2.8 on this socket): the order is held until its Pickup is paid, so none of its tickets can be moved or cancelled on its own.
 

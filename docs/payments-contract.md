@@ -100,6 +100,7 @@ RestaurantSettings = {
 | `TABLES_IN_USE` | 409 | switching tables off while a table session is live |
 | `TABLES_DISABLED` | 409 | scanning a table's QR code, or staff ordering on a table, while tables are off |
 | `PICKUP_DISABLED` | 409 | staff entering a counter order (#155), or a guest starting an online Pickup (#157), while pickup is off; Pickups already placed continue |
+| `PICKUP_UNAVAILABLE` | 409 | (#152) staff entering a counter order, or a guest starting an online Pickup, while the server cannot take Pickups: its database still has the index from before Pickups (`README.md` → Migrations). Nothing the restaurant can change; tables work, and so do Pickups already placed. It ends by itself once the migration ran |
 | `ONLINE_PICKUP_PAUSED` | 409 | a guest starting an online Pickup while `onlinePickupPaused` is on (#160) |
 | `RESTAURANT_CLOSED` | 409 | a guest starting an online Pickup outside Opening Hours (#160); `details.nextOpensAt` |
 
@@ -205,6 +206,7 @@ POST /r/:slug/pickups  { clientOrderId: uuid, guestName: string, items: [{ produ
                                           clientOrderId already used by another kind of order
   -> 404 NOT_FOUND                        unknown slug, or the restaurant is inactive
   -> 409 PICKUP_DISABLED                  the restaurant does not offer pickup
+  -> 409 PICKUP_UNAVAILABLE               the server cannot take Pickups at the moment (#152); nothing was started or paid
   -> 409 ONLINE_PICKUP_PAUSED             the restaurant paused online Pickups (#160)
   -> 409 RESTAURANT_CLOSED { nextOpensAt }   outside its Opening Hours (#160); nextOpensAt as in PickupAvailability
   -> 409 OUT_OF_STOCK { productIds }      every item that is sold out or no longer on the menu
@@ -219,7 +221,7 @@ POST /r/:slug/pickups  { clientOrderId: uuid, guestName: string, items: [{ produ
 ```ts
 PickupAvailability = {
   available: bool,
-  reason: 'PICKUP_DISABLED' | 'ONLINE_PAYMENT_UNAVAILABLE' | 'ONLINE_PICKUP_PAUSED' | 'RESTAURANT_CLOSED' | null,
+  reason: 'PICKUP_DISABLED' | 'PICKUP_UNAVAILABLE' | 'ONLINE_PAYMENT_UNAVAILABLE' | 'ONLINE_PICKUP_PAUSED' | 'RESTAURANT_CLOSED' | null,
                                 // the first that applies, in this order; null when available. More reasons may follow.
   nextOpensAt: string | null,   // (#160) when the restaurant next opens; only with RESTAURANT_CLOSED, null otherwise
 }
@@ -242,6 +244,8 @@ PickupCheckout = {
 - **The payment is checked first.** A Pickup closes only once Stripe says its checkout can no longer be paid. If the guest has paid, that Payment is recorded and the order released instead. If Stripe can't be asked, the Pickup stays as it is and is tried again.
 - **Delayed payment methods:** while Stripe says the payment is processing, the Pickup waits, also past `expiresAt`. It is released when the payment succeeds and abandoned when it fails.
 - Money that still arrives for an abandoned Pickup is a [Late Payment](#late-payments-owner-admin) with reason `SESSION_CLOSED`: refunded in full, once, and it never releases the order.
+- One whose payment was given back as a Late Payment while it still waited (#152) is abandoned too, with its `latePaymentRefund`, as soon as its status is read, the guest cancels, Stripe repeats its event or the checkout expires.
+- **Paid but not releasable (#152).** If the server cannot release a paid Pickup, the money is not given back: the Pickup stays `awaiting_payment` and Stripe repeats its event until the release works.
 - An abandoned Pickup stays invisible to staff for good. Only the refund of a Late Payment shows, to staff and in the owner's list.
 - A checkout already started is honoured when pickup is switched off or paused, the restaurant closes, or an item sells out meanwhile.
 - **Opening Hours (#160)** are the Restaurant Profile's, in the restaurant's timezone. A range is open from its `open` up to, not including, its `close`; one that closes before it opens runs past midnight. A restaurant with no Opening Hours at all is never closed. On a day the clocks change, a range starts and ends the first time the clock shows that time or, when it is skipped, a later one. `nextOpensAt` is an instant: show it in the restaurant's timezone (`timezone` in `GET /r/:slug/profile`).
