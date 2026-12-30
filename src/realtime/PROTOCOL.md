@@ -1,6 +1,6 @@
 # WebSocket protocol v2.6
 
-Orders change only through this socket. REST reads the current board; it does not create or edit orders.
+Orders change only through this socket. REST reads the current board; it does not create or edit orders. The one exception (2.8) is an online Pickup: its guest has no token yet, so the order is placed with the public `POST /r/:slug/pickups` ([`docs/payments-contract.md`](../../docs/payments-contract.md) → Online Pickups).
 
 This release is **2.6**. Clients connect with `/ws?v=2`. A missing `v` defaults to `2`. An unknown version is closed with code `4000` and reason `unsupported protocol version`.
 
@@ -11,6 +11,7 @@ This release is **2.6**. Clients connect with `/ws?v=2`. A missing `v` defaults 
 - A restaurant can switch tables off (#153, see [`docs/payments-contract.md`](../../docs/payments-contract.md) → Restaurant type and switches). `order.create` with a `tableId` then fails with the new error `TABLES_DISABLED` and opens no session.
 - A session has a `kind`: `table` or `pickup` ([ADR-0010](../../docs/adr/0010-a-pickup-is-a-session-without-a-table.md)). It is in every `Session`: on the board, on the bill and in `session.opened`. A `pickup` session has no table: its `tableId` and `tableNumber` are `null`, and so is `tableId` on its orders and in its `session.closed`, and `tableNumber` in every event about it. For tables only the new fields change.
 - Counter Pickups (#155, see [Pickups](#pickups)). Staff `order.create` takes `pickup` in place of a table. `Order` gains `held`; `Session` gains `pickupNumber` and `guestName`; `sessions` on the board and `session.opened` gain `heldOrder`. New event to the staff room: `pickup.updated`. New error `PICKUP_DISABLED`; `BILL_UNPAID` is now also an ack error. **Do not switch pickup on for a restaurant before its web app understands `kind`.**
+- Online Pickups (#157, see [Online Pickups](#online-pickups)). No new message or event: staff first hear of one through `pickup.updated` and `order.created` when it is paid.
 - `bill.paymentFailed` and the `refund` of `online_payment.refunded` gain `kind`, `pickupNumber` and `guestName` (#156). A held Pickup can be paid on a card reader: while the reader waits, changing or discarding its order is `BILL_FROZEN`.
 
 ### 2.7 (being built, #92–#96)
@@ -185,7 +186,7 @@ Staff snapshot of open sessions and their non-cancelled orders. Order objects ar
 
 `payment` (2.4) on an open session is `null` until its bill is paid, then the same `Payment` as `GET /sessions/:id/bill`, including `signature.status` (`PENDING` until the TSE signs it, then `SIGNED`). Use it to show a table as paid when the board loads; `bill.paid` and `payment.signed` keep it current afterwards. `recentlyClosed` has no `payment`.
 
-`heldOrder` (2.8) is the order of a Pickup waiting for its payment, and `null` once it is paid and for every table. `joinCode` is `null` for a Pickup. A discarded Pickup is not in `recentlyClosed`.
+`heldOrder` (2.8) is the order of a counter Pickup waiting for its payment, and `null` once it is paid and for every table. An online Pickup is not on the board at all until it is paid. `joinCode` is `null` for a Pickup. A discarded Pickup is not in `recentlyClosed`.
 
 ### GET /api/v1/sessions/:id/bill
 
@@ -272,6 +273,16 @@ A Pickup (2.8) is a session without a table and with exactly one order, paid bef
 `pickup.updated` carries the whole session as the board shows it. Clients replace the session they have, or add it when they don't have it.
 
 Another `order.create` with a Pickup's `sessionId` is `VALIDATION` (`BILL_PAID` once it is paid): more food is a new Pickup.
+
+#### Online Pickups
+
+A guest places an online Pickup (#157) over HTTP and pays it on Stripe; see [`docs/payments-contract.md`](../../docs/payments-contract.md) → Online Pickups. Its bill is frozen from the start, and there is nothing for staff to do before it is paid, so until then staff cannot see it at all:
+
+- No event is sent about it: no `session.opened`, `bill.frozen` or `bill.unfrozen`. Only a Late Payment for one is announced, with `online_payment.refunded`.
+- It is not on the board, and every `/sessions/:id/…` route answers staff `404` for it.
+- `order.create` with its `sessionId`, and `order.update`, `order.status` and `order.cancel` with its `orderId`, are `NOT_FOUND`. `order.create` with a `clientOrderId` it already uses is `VALIDATION`.
+
+Paying releases it exactly as in step 4 above: `pickup.updated` (which adds the session to staff screens), `order.created`, then `bill.paid` with `method: "ONLINE"`. From there it is worked like a counter Pickup.
 
 ## Server → requester
 
