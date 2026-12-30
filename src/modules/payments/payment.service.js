@@ -12,6 +12,7 @@ import { isTseActive } from "../tse/tse.service.js";
 import { billLinesOf, getSessionBill } from "../ordering/order.service.js";
 import { findSession, touchSession } from "../ordering/session.service.js";
 import { announceRelease, isPickup, pickupNumberDraw, releaseHeldOrder } from "../ordering/pickup.service.js";
+import { forgetPickupReadiness } from "../ordering/pickupReadiness.js";
 import { AppError, duplicateKeyOn, isDuplicateKey } from "../../shared/errors.js";
 import { parseOrThrow } from "../../shared/validate.js";
 import { captureException, logger } from "../../shared/logger.js";
@@ -50,6 +51,20 @@ const askToSign = async (ctx, target) => {
 };
 
 const PICKUP_NUMBER_ATTEMPTS = 3;
+
+// The bill could not be written because of an index that is not about paying it
+// twice, so it is not paid, and whoever took the money must hear that it is
+// not recorded: Stripe then tells again. The one known case is the index from
+// before Pickups (pickupReadiness.js).
+const notRecorded = (ctx, sessionId, clientPaymentId, error) => {
+  if (duplicateKeyOn(error) === "tableId") forgetPickupReadiness();
+  logger.error(
+    { restaurantId: String(ctx.restaurantId), sessionId: String(sessionId), clientPaymentId, err: error },
+    "PAYMENT NOT RECORDED: a unique index refused it though the bill is not paid; if it names tableId, run npm run migrate:session-table-index"
+  );
+  captureException(error);
+  return new AppError("INTERNAL", "The payment could not be recorded; the bill is still unpaid");
+};
 
 // The one path every Payment takes, whoever records it: in a transaction it
 // checks the bill, lets `settle` check what this kind of payment needs and
@@ -107,7 +122,8 @@ const payBill = async (ctx, sessionId, { method, clientPaymentId, settle }, atte
     // Another request paid this bill first: the same payment, or a different one.
     const replay = await findReplay(ctx.restaurantId, sessionId, clientPaymentId);
     if (replay) return { payment: replay, replayed: true };
-    throw new AppError("BILL_PAID", "This bill is paid");
+    if (await Payment.exists({ restaurantId: ctx.restaurantId, sessionId })) throw new AppError("BILL_PAID", "This bill is paid");
+    throw notRecorded(ctx, sessionId, clientPaymentId, error);
   } finally {
     await mongoSession.endSession();
   }
