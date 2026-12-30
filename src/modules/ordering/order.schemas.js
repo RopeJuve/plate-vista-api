@@ -20,7 +20,7 @@ export const orderItemSchema = z.object({
   notes: z.string().max(MAX_NOTES, "must be at most 200 characters").optional(),
 });
 
-export const MAX_GUEST_NAME = 60;
+const MAX_GUEST_NAME = 60;
 
 // Makes the order a Pickup, for a guest who may give a name; blank means none.
 const pickup = z

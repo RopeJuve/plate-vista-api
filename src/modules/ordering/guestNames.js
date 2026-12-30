@@ -1,6 +1,6 @@
 import TableSession, { SESSION_KIND } from "./session.model.js";
 
-export const KEEP_GUEST_NAMES_MS = 30 * 24 * 60 * 60 * 1000;
+const KEEP_GUEST_NAMES_MS = 30 * 24 * 60 * 60 * 1000;
 
 // Deletes the guest names of Pickups that closed more than 30 days before
 // `now`, paid or not, across restaurants. One that never closed (nobody paid

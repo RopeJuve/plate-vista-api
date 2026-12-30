@@ -1,3 +1,4 @@
+import { REFUND_STATUS } from "./refund.model.js";
 import { toIso as iso } from "../../shared/iso.js";
 
 // How the guest paid by card, as kept on the Payment (`card`): the contract's
@@ -67,9 +68,9 @@ export const serializeRefund = (refund, { guest = false } = {}) => ({
         reason: refund.reason,
         refundedBy: refund.refundedBy ? String(refund.refundedBy) : null,
         signature: refund.tse ? serializeRefundSignature(refund.tse) : null,
-        pendingReason: refund.status === "pending" ? (refund.pendingReason ?? "UNCONFIRMED") : null,
+        pendingReason: refund.status === REFUND_STATUS.PENDING ? (refund.pendingReason ?? "UNCONFIRMED") : null,
         failure:
-          refund.status === "failed" && refund.failure
+          refund.status === REFUND_STATUS.FAILED && refund.failure
             ? { reason: refund.failure.reason, message: refund.failure.message, failedAt: iso(refund.failure.at) }
             : null,
       }),

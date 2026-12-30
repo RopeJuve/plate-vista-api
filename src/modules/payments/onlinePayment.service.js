@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import mongoose from "mongoose";
 import Restaurant from "../restaurants/restaurant.model.js";
 import Table from "../tables/table.model.js";
-import TableSession from "../ordering/session.model.js";
+import TableSession, { PAYMENT_IN_PROGRESS_KIND } from "../ordering/session.model.js";
 import { getBillLines, getSessionBill } from "../ordering/order.service.js";
 import { findSession } from "../ordering/session.service.js";
 import { isSessionHidden } from "../ordering/pickup.service.js";
@@ -42,7 +42,7 @@ export const applicationFeeCents = (amountCents, bps = Number(process.env.STRIPE
 
 // A new attempt to have a bill of `amountCents` paid online, to freeze it for.
 export const newOnlineAttempt = (amountCents, now = Date.now()) => ({
-  kind: "online",
+  kind: PAYMENT_IN_PROGRESS_KIND.ONLINE,
   attemptId: randomUUID(),
   amountCents,
   expiresAt: expiryFrom(now),
@@ -53,7 +53,7 @@ export const newOnlineAttempt = (amountCents, now = Date.now()) => ({
 export const stripeStillTakes = (attempt, now = Date.now()) => attempt.expiresAt.getTime() - now > EXPIRES_IN_MS;
 
 const isRunningOnline = (attempt, now) =>
-  attempt?.kind === "online" && attempt.expiresAt.getTime() > now;
+  attempt?.kind === PAYMENT_IN_PROGRESS_KIND.ONLINE && attempt.expiresAt.getTime() > now;
 
 // Freezes an open bill that may be paid online, or finds the online payment
 // someone at the table already started. Returns { attempt, froze, session }.
@@ -262,7 +262,7 @@ export const completeOnlinePayment = async (event) => {
   // Refunded already: a redelivered event changes nothing, except that an
   // online Pickup still waiting for this money is over.
   if (await isRefunded(bill.restaurantId, checkout.id)) {
-    await endOnlinePickup({ restaurantId: bill.restaurantId, requestId: event.id }, bill.sessionId, {
+    await endOnlinePickup({ restaurantId: bill.restaurantId }, bill.sessionId, {
       onlyIf: ({ checkoutSessionId }) => checkoutSessionId === checkout.id,
     });
     return;
@@ -294,7 +294,7 @@ const releaseOnlinePayment = async (event, reason) => {
   const bill = await verifiedBillOf(event);
   if (!bill) return;
   if (await isSessionHidden(bill.restaurantId, bill.sessionId)) {
-    await endOnlinePickup({ restaurantId: bill.restaurantId, requestId: event.id }, bill.sessionId, {
+    await endOnlinePickup({ restaurantId: bill.restaurantId }, bill.sessionId, {
       onlyIf: ({ checkoutSessionId }) => checkoutSessionId === checkout.id,
       paymentFailed: reason === UNFREEZE_REASON.FAILED,
     });
@@ -305,7 +305,7 @@ const releaseOnlinePayment = async (event, reason) => {
       _id: bill.sessionId,
       restaurantId: bill.restaurantId,
       status: "paying",
-      "paymentInProgress.kind": "online",
+      "paymentInProgress.kind": PAYMENT_IN_PROGRESS_KIND.ONLINE,
       "paymentInProgress.checkoutSessionId": checkout.id,
     },
     { $set: { status: "open" }, $unset: { paymentInProgress: 1 } }
@@ -335,7 +335,7 @@ export const reconcileOnlinePayment = async (restaurantId, sessionId) => {
     .select("status paymentInProgress.kind paymentInProgress.checkoutSessionId")
     .lean();
   const attempt = session?.paymentInProgress;
-  const checkoutSessionId = attempt?.kind === "online" ? attempt.checkoutSessionId : undefined;
+  const checkoutSessionId = attempt?.kind === PAYMENT_IN_PROGRESS_KIND.ONLINE ? attempt.checkoutSessionId : undefined;
   if (session?.status !== "paying" || !checkoutSessionId) return false;
   const stripeAccountId = await stripeAccountOf(restaurantId);
   const checkout = await retrieveOnlinePaymentCheckout({ stripeAccountId, checkoutSessionId });

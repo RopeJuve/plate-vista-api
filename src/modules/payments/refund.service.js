@@ -212,7 +212,7 @@ export const retryRefund = async (ctx, sessionId, refundId) => {
   return serializeRefund(await settled(ctx, refundId));
 };
 
-export const ATTENTION_LIST_LIMIT = 100;
+const ATTENTION_LIST_LIMIT = 100;
 
 // The restaurant's Refunds whose money has not gone back, across bills, newest
 // first: `pending` ones, and `failed` ones that can still be retried. One whose
