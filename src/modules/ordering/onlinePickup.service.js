@@ -4,6 +4,8 @@
 import { randomBytes } from "node:crypto";
 import mongoose from "mongoose";
 import Restaurant from "../restaurants/restaurant.model.js";
+import { openingStatus } from "../restaurants/openingHours.js";
+import { serializePublicProfile } from "../restaurants/profile.js";
 import Order from "./order.model.js";
 import TableSession, { PICKUP_CHANNEL } from "./session.model.js";
 import { openPickup, saveHeldOrder } from "./pickup.service.js";
@@ -26,7 +28,9 @@ import { parseOrThrow } from "../../shared/validate.js";
 const newPickupToken = () => randomBytes(16).toString("hex");
 
 const findActive = async (slug) => {
-  const restaurant = await Restaurant.findOne({ slug: String(slug).toLowerCase(), status: "active" }).select("pickupEnabled onlinePickupPaused").lean();
+  const restaurant = await Restaurant.findOne({ slug: String(slug).toLowerCase(), status: "active" })
+    .select("pickupEnabled onlinePickupPaused settings.timezone profile.openingHours")
+    .lean();
   if (!restaurant) throw new AppError("NOT_FOUND", "Not found", 404);
   return restaurant;
 };
@@ -59,8 +63,9 @@ const REFUSALS = {
   PICKUP_DISABLED: "This restaurant does not take pickup orders",
   ONLINE_PAYMENT_UNAVAILABLE: "This restaurant cannot take online payments right now",
   ONLINE_PICKUP_PAUSED: "This restaurant has paused online orders for now",
+  RESTAURANT_CLOSED: "This restaurant is closed right now",
 };
-const refusal = (reason) => new AppError(reason, REFUSALS[reason]);
+const refusal = (reason, details) => new AppError(reason, REFUSALS[reason], undefined, details);
 const unavailable = () => refusal("ONLINE_PAYMENT_UNAVAILABLE");
 const over = () => new AppError("SESSION_CLOSED", "This pickup was not paid in time; start a new one");
 
@@ -167,18 +172,22 @@ const resumeStarted = async (ctx, clientOrderId) => {
 };
 
 // Why a guest cannot start an online Pickup at this restaurant now, as the
-// error code that starting one answers; null when they can.
+// error code that starting one answers and its details; null when they can.
 const whyUnavailable = async (restaurant) => {
-  if (!restaurant.pickupEnabled) return "PICKUP_DISABLED";
-  if (!process.env.GUEST_APP_URL || !(await canTakeOnlinePayments(restaurant._id))) return "ONLINE_PAYMENT_UNAVAILABLE";
-  if (restaurant.onlinePickupPaused) return "ONLINE_PICKUP_PAUSED";
-  return null;
+  if (!restaurant.pickupEnabled) return { reason: "PICKUP_DISABLED" };
+  if (!process.env.GUEST_APP_URL || !(await canTakeOnlinePayments(restaurant._id))) {
+    return { reason: "ONLINE_PAYMENT_UNAVAILABLE" };
+  }
+  if (restaurant.onlinePickupPaused) return { reason: "ONLINE_PICKUP_PAUSED" };
+  // The hours and timezone guests are shown.
+  const { open, nextOpensAt } = openingStatus(serializePublicProfile(restaurant), Date.now());
+  return open ? null : { reason: "RESTAURANT_CLOSED", details: { nextOpensAt } };
 };
 
 // The contract's PickupAvailability, for before the guest fills a cart.
 export const getPickupAvailability = async (slug) => {
-  const reason = await whyUnavailable(await findActive(slug));
-  return { available: !reason, reason, nextOpensAt: null };
+  const refused = await whyUnavailable(await findActive(slug));
+  return { available: !refused, reason: refused?.reason ?? null, nextOpensAt: refused?.details?.nextOpensAt ?? null };
 };
 
 // Starts an online Pickup and has Stripe make its Checkout Session. The same
@@ -191,8 +200,8 @@ export const startOnlinePickup = async (slug, input, { requestId } = {}) => {
   const replay = async () => ({ checkout: await resumeStarted(ctx, payload.clientOrderId), replayed: true });
 
   if (await findStarted(ctx, payload.clientOrderId)) return replay();
-  const reason = await whyUnavailable(restaurant);
-  if (reason) throw refusal(reason);
+  const refused = await whyUnavailable(restaurant);
+  if (refused) throw refusal(refused.reason, refused.details);
   let session;
   try {
     session = await hold(ctx, payload);
