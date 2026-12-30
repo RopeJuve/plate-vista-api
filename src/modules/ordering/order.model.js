@@ -90,6 +90,9 @@ const tseCorrectionSchema = new Schema({
   createdAt: { type: Date, default: Date.now },
 });
 
+// Orders the restaurant has really taken on: also those from before `held`.
+export const NOT_HELD = Object.freeze({ held: { $ne: true } });
+
 const orderSchema = new Schema(
   {
     restaurantId: {
@@ -105,6 +108,10 @@ const orderSchema = new Schema(
     userId: { type: Schema.Types.ObjectId, ref: "User" },
     items: { type: [lineItemSchema], required: true },
     tickets: { type: [ticketSchema], default: [] },
+    // A Pickup's order until its bill is paid (GLOSSARY.md, Pickup); one that
+    // is discarded stays held. Staff see it on its Pickup only: whatever reads
+    // orders as placed ones leaves it out with NOT_HELD.
+    held: { type: Boolean },
     totalCents: { type: Number, required: true },
     // The slowest ticket that is not cancelled; kept in step with the tickets.
     status: { type: String, enum: ORDER_STATUSES, default: "pending" },

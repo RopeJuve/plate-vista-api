@@ -26,9 +26,8 @@ import { signOrder } from "../../src/modules/ordering/order.signing.js";
 import { createFakeFiskaly } from "../support/fakeFiskaly.js";
 import { createFakeStripe } from "../support/fakeStripe.js";
 
-// A Pickup is a session without a table (ADR-0010). No client can open one
-// yet, so these tests save the open session themselves; everything after that
-// goes over HTTP and the WebSocket.
+// A Pickup is a session without a table (ADR-0010), entered by staff and paid
+// before it is worked (#155; counter-pickup.test.js covers that part).
 
 const WEBHOOK_SECRET = "whsec_session_without_table_test";
 const STRIPE_ENV = {
@@ -93,6 +92,7 @@ const place = async () => {
     name: `R${suffix}`,
     slug: `r-${suffix}`,
     legal: LEGAL,
+    pickupEnabled: true,
     payoutAccount: { stripeAccountId: `acct_${suffix}`, chargesEnabled: true, detailsSubmitted: true },
   });
   const restaurantId = restaurant._id;
@@ -132,10 +132,9 @@ const place = async () => {
       String((await TableSession.create({ restaurantId, kind: "pickup", code: "PICK" }))._id),
     // A Pickup with a pizza and a beer on its Bill (14.50 €).
     pickup: async () => {
-      const session = await TableSession.create({ restaurantId, kind: "pickup", code: "PICK" });
-      const ack = await orderOn({ sessionId: String(session._id) });
+      const ack = await orderOn({ pickup: {} });
       assert.equal(ack.ok, true, JSON.stringify(ack));
-      return { sessionId: String(session._id), order: ack.data.order };
+      return { sessionId: ack.data.order.sessionId, order: ack.data.order };
     },
   };
 };
@@ -240,20 +239,13 @@ test("a session has a table exactly when its kind is table", async () => {
   await assert.rejects(TableSession.create({ ...base, kind: "pickup", tableId: p.table._id }), /tableId/);
 });
 
-test("a bill without a table is worked, paid, signed, receipted and closed like a table's", async () => {
+test("a bill without a table is paid, worked, signed, receipted and closed like a table's", async () => {
   const p = await place();
   const seated = await p.orderOn({ tableId: String(p.table._id) });
   const { sessionId, order } = await p.pickup();
   const mine = (data) => data.sessionId === sessionId;
 
   assert.equal(order.tableId, null);
-  const created = await p.staff.event("order.created", (data) => data.order.sessionId === sessionId);
-  assert.equal(created.order.tableId, null);
-  for (const status of ["accepted", "preparing", "ready", "served"]) {
-    const moved = await p.staff.ask("order.status", { orderId: order._id, status });
-    assert.equal(moved.ok, true, JSON.stringify(moved));
-  }
-
   const bill = await p.api("get", `/sessions/${sessionId}/bill`);
   assert.equal(bill.status, 200);
   assert.equal(bill.body.session.kind, "pickup");
@@ -266,6 +258,12 @@ test("a bill without a table is worked, paid, signed, receipted and closed like 
   });
   assert.equal(paid.status, 201, JSON.stringify(paid.body));
   await p.staff.event("bill.paid", mine);
+  const created = await p.staff.event("order.created", (data) => data.order.sessionId === sessionId);
+  assert.equal(created.order.tableId, null);
+  for (const status of ["accepted", "preparing", "ready", "served"]) {
+    const moved = await p.staff.ask("order.status", { orderId: order._id, status });
+    assert.equal(moved.ok, true, JSON.stringify(moved));
+  }
   await signOrder(order._id);
   await signPayment(paid.body.id);
 

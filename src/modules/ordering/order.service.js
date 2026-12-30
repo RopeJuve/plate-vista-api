@@ -1,5 +1,5 @@
 import mongoose from "mongoose";
-import Order from "./order.model.js";
+import Order, { NOT_HELD } from "./order.model.js";
 import { AppError, duplicateKeyOn } from "../../shared/errors.js";
 import { parseOrThrow } from "../../shared/validate.js";
 import { logger, captureException } from "../../shared/logger.js";
@@ -22,8 +22,15 @@ import {
   statusOrderSchema,
   updateOrderSchema,
 } from "./order.schemas.js";
-import TableSession from "./session.model.js";
-import { findSession, openOrJoinSession, touchSession } from "./session.service.js";
+import TableSession, { PICKUP_CHANNEL } from "./session.model.js";
+import {
+  announceSessionClosed,
+  announceSessionOpened,
+  findSession,
+  openOrJoinSession,
+  touchSession,
+} from "./session.service.js";
+import { closeFinishedPickup, discardPickup, isPickup, openPickup, publishPickupUpdated } from "./pickup.service.js";
 import { serializeOrder, serializeSession } from "./serialize.js";
 import Payment from "../payments/payment.model.js";
 import { serializePayment } from "../payments/serialize.js";
@@ -47,14 +54,6 @@ const publishOrder = (restaurantId, sessionId, event, data) => {
   publish({
     restaurantId,
     sessionId,
-    message: { type: "event", event, data },
-  });
-};
-
-const publishStaff = (restaurantId, event, data) => {
-  publish({
-    restaurantId,
-    audience: "staff",
     message: { type: "event", event, data },
   });
 };
@@ -88,7 +87,23 @@ const findOpenSession = async (restaurantId, sessionId, mongoSession) => {
   return session;
 };
 
+const resolvePickup = async (ctx, payload, mongoSession) => {
+  if (ctx.actor?.type !== "employee") throw new AppError("FORBIDDEN", "Forbidden");
+  if (payload.tableId || payload.sessionId) {
+    const message = "A pickup takes no tableId or sessionId";
+    throw new AppError("VALIDATION", message, 400, { fields: { pickup: message } });
+  }
+  const session = await openPickup({
+    restaurantId: ctx.restaurantId,
+    channel: PICKUP_CHANNEL.COUNTER,
+    guestName: payload.pickup.guestName,
+    mongoSession,
+  });
+  return { session, opened: true, tableNumber: null };
+};
+
 const resolveSession = async (ctx, payload, mongoSession) => {
+  if (payload.pickup) return resolvePickup(ctx, payload, mongoSession);
   if (ctx.actor?.type === "guest") {
     const session = await assertBoundGuestSession(ctx, mongoSession);
     return { session, opened: false, tableNumber: null };
@@ -114,6 +129,14 @@ const assertBoundGuestSession = async (ctx, mongoSession) => {
   }
   return session;
 };
+
+const assertTakesMoreOrders = (session) => {
+  if (!isPickup(session)) return;
+  const message = "A pickup has one order; enter another pickup";
+  throw new AppError("VALIDATION", message, 400, { fields: { sessionId: message } });
+};
+
+const billUnpaid = () => new AppError("BILL_UNPAID", "The bill is not paid yet");
 
 // Reading the session is not enough: a close that commits while this
 // transaction runs touches a different document, so both would commit and the
@@ -234,11 +257,14 @@ export const createOrder = async (ctx, input) => {
           sessionId = String(session._id);
           if (!resolved.opened) {
             await assertBillUnpaid(ctx.restaurantId, session._id, mongoSession);
+            assertTakesMoreOrders(session);
           }
           if (resolved.opened) {
             openedMeta = { session, tableNumber: resolved.tableNumber };
           }
           const priced = await priceItems(ctx.restaurantId, payload.items, mongoSession);
+          // A Pickup's order counts and is signed once it is paid (releaseHeldOrder).
+          const held = isPickup(session);
           const byEmployeeId = ctx.actor?.type === "employee" ? ctx.actor.id : null;
           const [order] = await Order.create(
             [
@@ -257,16 +283,18 @@ export const createOrder = async (ctx, input) => {
                 status: "pending",
                 rev: 1,
                 statusHistory: [{ status: "pending", at: new Date(), byEmployeeId }],
-                ...(await signatureFor(ctx.restaurantId, mongoSession)),
+                ...(held ? { held } : await signatureFor(ctx.restaurantId, mongoSession)),
               },
             ],
             { session: mongoSession }
           );
-          await stock.adjust(
-            priced.items.map((item) => ({ productId: item.productId, delta: item.quantity })),
-            ctx.restaurantId,
-            mongoSession
-          );
+          if (!held) {
+            await stock.adjust(
+              priced.items.map((item) => ({ productId: item.productId, delta: item.quantity })),
+              ctx.restaurantId,
+              mongoSession
+            );
+          }
           if (stock.afterSave) await stock.afterSave();
           await touchOpenSession(ctx.restaurantId, session._id, mongoSession);
           return order;
@@ -285,14 +313,12 @@ export const createOrder = async (ctx, input) => {
 
     const order = serializeOrder(saved);
     if (openedMeta) {
-      publishStaff(ctx.restaurantId, "session.opened", {
-        session: {
-          ...serializeSession(openedMeta.session, openedMeta.tableNumber),
-          joinCode: openedMeta.session.code,
-        },
+      announceSessionOpened(ctx.restaurantId, openedMeta.session, {
+        tableNumber: openedMeta.tableNumber,
+        heldOrder: saved.held ? saved : null,
       });
     }
-    publishOrder(ctx.restaurantId, order.sessionId, "order.created", { order });
+    if (!saved.held) publishOrder(ctx.restaurantId, order.sessionId, "order.created", { order });
     if (saved.tse) await askToSign(ctx, saved._id);
     return { order, replayed: false };
   } catch (error) {
@@ -301,13 +327,28 @@ export const createOrder = async (ctx, input) => {
   }
 };
 
+// The Pickup of a held order being edited, with its guest's name changed when
+// the edit gives one (blank: taken off).
+const nameHeldPickup = async (ctx, sessionId, change, mongoSession) => {
+  const guestName = change?.guestName;
+  if (guestName !== undefined) {
+    await TableSession.updateOne(
+      { _id: sessionId, restaurantId: ctx.restaurantId },
+      guestName ? { $set: { "pickup.guestName": guestName } } : { $unset: { "pickup.guestName": 1 } }
+    ).session(mongoSession);
+  }
+  return findSession(ctx.restaurantId, sessionId, mongoSession);
+};
+
 export const updateOrder = async (ctx, input) => {
   let sessionId = ctx.actor?.sessionId || null;
   try {
     const payload = parseOrThrow(updateOrderSchema, input);
     let corrected = false;
+    let pickup = null;
     const order = await runTransaction(async (mongoSession) => {
       corrected = false;
+      pickup = null;
       const current = await Order.findOne({
         _id: payload.orderId,
         restaurantId: ctx.restaurantId,
@@ -321,6 +362,10 @@ export const updateOrder = async (ctx, input) => {
         await assertBoundGuestSession(ctx, mongoSession);
       }
       await assertBillUnpaid(ctx.restaurantId, current.sessionId, mongoSession);
+      if (payload.pickup && !current.held) {
+        const message = "Only an unpaid pickup has a guest name to change";
+        throw new AppError("VALIDATION", message, 400, { fields: { pickup: message } });
+      }
       // Once any station has started on its ticket the order is locked.
       const started = ticketsOf(current).find((ticket) => ticket.status !== "pending");
       if (started) {
@@ -361,12 +406,14 @@ export const updateOrder = async (ctx, input) => {
           to: "pending",
         });
       }
-      await stock.adjust(deltas, ctx.restaurantId, mongoSession);
+      if (!current.held) await stock.adjust(deltas, ctx.restaurantId, mongoSession);
       await touchOpenSession(ctx.restaurantId, current.sessionId, mongoSession);
+      if (current.held) pickup = await nameHeldPickup(ctx, current.sessionId, payload.pickup, mongoSession);
       return updated;
     });
     const dto = serializeOrder(order);
-    publishOrder(ctx.restaurantId, dto.sessionId, "order.updated", { order: dto });
+    if (pickup) publishPickupUpdated(ctx.restaurantId, pickup, { heldOrder: order });
+    else publishOrder(ctx.restaurantId, dto.sessionId, "order.updated", { order: dto });
     if (corrected) await askToSign(ctx, order._id);
     return { order: dto };
   } catch (error) {
@@ -379,6 +426,22 @@ export const updateOrder = async (ctx, input) => {
 // The write only lands on the order as it was read, so the one that comes
 // second reads the order again and redoes its checks, instead of failing.
 const STATUS_WRITE_ATTEMPTS = 5;
+
+// Writes the moved tickets if nothing changed the order since it was read. An
+// order without a table may be a Pickup's, which closes together with its last
+// ticket. Returns { updated, closed }, each null when it did not happen.
+const writeStatus = async (order, change) => {
+  const write = (mongoSession = null) =>
+    Order.findOneAndUpdate(unchanged(order), change, { new: true, session: mongoSession });
+  if (order.tableId) return { updated: await write(), closed: null };
+  return runTransaction(async (mongoSession) => {
+    const updated = await write(mongoSession);
+    const closed = updated
+      ? await closeFinishedPickup({ restaurantId: order.restaurantId, sessionId: order.sessionId, mongoSession })
+      : null;
+    return { updated, closed };
+  });
+};
 
 export const changeStatus = async (ctx, input) => {
   let sessionId = ctx.actor?.sessionId || null;
@@ -401,6 +464,7 @@ export const changeStatus = async (ctx, input) => {
           station: payload.station,
         });
       }
+      if (order.held) throw billUnpaid();
       const tickets = ticketsOf(order);
       const moving = ticketsFor(tickets, payload.station);
       if (moving.length === 0) assertTransition("cancelled", payload.status);
@@ -409,8 +473,8 @@ export const changeStatus = async (ctx, input) => {
       moving.forEach((ticket) => {
         ticket.status = payload.status;
       });
-      const updated = await Order.findOneAndUpdate(
-        unchanged(order),
+      const { updated, closed } = await writeStatus(
+        order,
         {
           $set: ticketFields(order, tickets),
           $push: {
@@ -422,8 +486,7 @@ export const changeStatus = async (ctx, input) => {
             },
           },
           $inc: { rev: 1 },
-        },
-        { new: true }
+        }
       );
       if (!updated) {
         if (attempt < STATUS_WRITE_ATTEMPTS) continue;
@@ -441,6 +504,7 @@ export const changeStatus = async (ctx, input) => {
         "order.statusChanged",
         statusChange(dto, payload.station)
       );
+      if (closed) announceSessionClosed(ctx.restaurantId, closed);
       return { order: dto };
     }
   } catch (error) {
@@ -457,8 +521,10 @@ export const cancelOrder = async (ctx, input) => {
     }
     const payload = parseOrThrow(cancelOrderSchema, input);
     let corrected = false;
+    let discarded = null;
     const order = await runTransaction(async (mongoSession) => {
       corrected = false;
+      discarded = null;
       const current = await Order.findOne({
         _id: payload.orderId,
         restaurantId: ctx.restaurantId,
@@ -487,6 +553,17 @@ export const cancelOrder = async (ctx, input) => {
             { from: started.status, to: "cancelled" }
           );
         }
+      }
+      if (current.held) {
+        if (payload.station) throw billUnpaid();
+        if (current.status === "cancelled") assertTransition("cancelled", "cancelled");
+        discarded = await discardPickup({
+          restaurantId: ctx.restaurantId,
+          sessionId: current.sessionId,
+          actor: ctx.actor,
+          mongoSession,
+        });
+        return discarded.order;
       }
       const cancelling = payload.station
         ? ticketsFor(tickets, payload.station)
@@ -538,6 +615,10 @@ export const cancelOrder = async (ctx, input) => {
       return updated;
     });
     const dto = serializeOrder(order);
+    if (discarded) {
+      if (discarded.session) announceSessionClosed(ctx.restaurantId, discarded.session);
+      return { order: dto };
+    }
     publishOrder(ctx.restaurantId, dto.sessionId, "order.statusChanged", {
       ...statusChange(dto, payload.station),
       reason: payload.reason || "",
@@ -593,13 +674,13 @@ export const getBillLines = async (restaurantId, sessionId) => {
 };
 
 export const getOrder = async (restaurantId, orderId) => {
-  const order = await Order.findOne({ _id: orderId, restaurantId });
+  const order = await Order.findOne({ _id: orderId, restaurantId, ...NOT_HELD });
   if (!order) throw new AppError("NOT_FOUND", "Not found", 404);
   return serializeOrder(order);
 };
 
 export const listOrders = async (restaurantId, { skip, limit }) => {
-  const filter = { restaurantId };
+  const filter = { restaurantId, ...NOT_HELD };
   const [orders, total] = await Promise.all([
     Order.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
     Order.countDocuments(filter),

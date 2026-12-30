@@ -162,7 +162,7 @@ export const issueTableToken = async (qrCode, authHeader, input = {}) => {
   const body = parseOrThrow(tableJoinSchema, input || {});
   const table = await findByQrCode(qrCode);
   const { session, opened } = await openOrJoinSessionWithRetry(table.restaurantId, table._id);
-  if (opened) announceSessionOpened(table.restaurantId, session, table.tableNumber);
+  if (opened) announceSessionOpened(table.restaurantId, session, { tableNumber: table.tableNumber });
 
   const previous = decodeOrNull(body.guestToken);
   const rejoining =
