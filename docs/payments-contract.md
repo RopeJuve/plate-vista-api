@@ -203,7 +203,14 @@ POST /r/:slug/pickups  { clientOrderId: uuid, guestName: string, items: [{ produ
   -> 409 ONLINE_PAYMENT_UNAVAILABLE       it cannot take online payments now (Payout Account, the owner's switch, TSE, Stripe not configured)
   -> 409 SESSION_CLOSED                   this clientOrderId's Pickup ended unpaid (expired or abandoned): send a new clientOrderId
   -> 422 BILL_EMPTY                       the total is 0
+  -> 409 BILL_PAYING_ONLINE               this clientOrderId's payment is still being processed (see Abandoned, below): don't start another
   -> 502 PAYMENT_PROVIDER_ERROR           Stripe failed; send the same clientOrderId again
+
+POST /r/:slug/pickups/:pickupToken/cancel   the guest gives up; no body. Safe to repeat (#158)
+  -> 200 PickupCancellation               where the Pickup stands now: abandoned, or paid after all
+  -> 404 NOT_FOUND                        unknown token, or another restaurant's
+  -> 409 BILL_PAYING_ONLINE               a delayed payment is still being processed; nothing changed
+  -> 502 PAYMENT_PROVIDER_ERROR           Stripe failed; nothing changed. Try again, or let the checkout expire
 ```
 
 ```ts
@@ -219,13 +226,24 @@ PickupCheckout = {
   expiresAt: string | null,     // about 30 min after the start
   totalCents: int,
 }
+
+PickupCancellation = {
+  paid: bool,                   // true: the payment went through first, so the order is placed; go to the status page
+                                // false: abandoned, nothing was ordered; go back to the cart
+  latePaymentRefund: { amountCents: int, refundedAt: string } | null,   // money that arrived after it was abandoned and was given back
+}
 ```
 
 - **Prices come from the menu.** A price in the request is ignored. Show `totalCents` if it differs from the cart's.
 - **One `clientOrderId` per attempt.** Repeat it after a double tap, a lost connection or a `502`: it answers the same checkout, or starts Stripe's again if that never finished. The items and name of a repeat are not read, so a changed cart needs a new `clientOrderId`.
-- **Back from Stripe.** Both addresses are the Pickup's status page: `${GUEST_APP_URL}/r/:slug/pickup/:pickupToken?payment=return` after paying, `...?payment=cancelled` after going back.
+- **Back from Stripe.** Both addresses are the Pickup's status page: `${GUEST_APP_URL}/r/:slug/pickup/:pickupToken?payment=return` after paying, `...?payment=cancelled` after going back. On `cancelled`, call `POST .../cancel` and follow its answer.
 - **Paid** means Stripe's webhook recorded the Payment, on the restaurant's own Payout Account, with a Receipt, in the same way as at a table. That releases the order, once, however often or concurrently Stripe reports it (Paying a Pickup, above).
 - **Until then it is invisible to staff:** not on the board, in events, order history, statistics or items-sold counts, not signed, without a Pickup Number; every `/sessions/:id/…` route answers staff `404` for it.
+- **Abandoned (#158).** A Pickup that is not paid closes when the guest cancels it, when its checkout expires, or when a delayed payment fails. A sweep closes the expired ones where the other jobs run (`ENABLE_JOBS=true`, within a minute), so it needs neither the guest nor Stripe's webhook. It is never opened again: trying again is a new Pickup with a new `clientOrderId`.
+- **The payment is checked first.** A Pickup closes only once Stripe says its checkout can no longer be paid. If the guest has paid, that Payment is recorded and the order released instead. If Stripe can't be asked, the Pickup stays as it is and is tried again.
+- **Delayed payment methods:** while Stripe says the payment is processing, the Pickup waits, also past `expiresAt`. It is released when the payment succeeds and abandoned when it fails.
+- Money that still arrives for an abandoned Pickup is a [Late Payment](#late-payments-owner-admin) with reason `SESSION_CLOSED`: refunded in full, once, and it never releases the order.
+- An abandoned Pickup stays invisible to staff for good. Only the refund of a Late Payment shows, to staff and in the owner's list.
 - A checkout already started is honoured when pickup is switched off or an item sells out meanwhile.
 
 ## Closing a table

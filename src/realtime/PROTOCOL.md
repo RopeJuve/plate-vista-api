@@ -11,7 +11,7 @@ This release is **2.6**. Clients connect with `/ws?v=2`. A missing `v` defaults 
 - A restaurant can switch tables off (#153, see [`docs/payments-contract.md`](../../docs/payments-contract.md) → Restaurant type and switches). `order.create` with a `tableId` then fails with the new error `TABLES_DISABLED` and opens no session.
 - A session has a `kind`: `table` or `pickup` ([ADR-0010](../../docs/adr/0010-a-pickup-is-a-session-without-a-table.md)). It is in every `Session`: on the board, on the bill and in `session.opened`. A `pickup` session has no table: its `tableId` and `tableNumber` are `null`, and so is `tableId` on its orders and in its `session.closed`, and `tableNumber` in every event about it. For tables only the new fields change.
 - Counter Pickups (#155, see [Pickups](#pickups)). Staff `order.create` takes `pickup` in place of a table. `Order` gains `held`; `Session` gains `pickupNumber` and `guestName`; `sessions` on the board and `session.opened` gain `heldOrder`. New event to the staff room: `pickup.updated`. New error `PICKUP_DISABLED`; `BILL_UNPAID` is now also an ack error. **Do not switch pickup on for a restaurant before its web app understands `kind`.**
-- Online Pickups (#157, see [Online Pickups](#online-pickups)). No new message or event: staff first hear of one through `pickup.updated` and `order.created` when it is paid.
+- Online Pickups (#157, see [Online Pickups](#online-pickups)). No new message or event: staff first hear of one through `pickup.updated` and `order.created` when it is paid. One that is abandoned (#158) closes without any event.
 - `bill.paymentFailed` and the `refund` of `online_payment.refunded` gain `kind`, `pickupNumber` and `guestName` (#156). A held Pickup can be paid on a card reader: while the reader waits, changing or discarding its order is `BILL_FROZEN`.
 
 ### 2.7 (being built, #92–#96)
@@ -278,7 +278,7 @@ Another `order.create` with a Pickup's `sessionId` is `VALIDATION` (`BILL_PAID` 
 
 A guest places an online Pickup (#157) over HTTP and pays it on Stripe; see [`docs/payments-contract.md`](../../docs/payments-contract.md) → Online Pickups. Its bill is frozen from the start, and there is nothing for staff to do before it is paid, so until then staff cannot see it at all:
 
-- No event is sent about it: no `session.opened`, `bill.frozen` or `bill.unfrozen`. Only a Late Payment for one is announced, with `online_payment.refunded`.
+- No event is sent about it: no `session.opened`, `bill.frozen` or `bill.unfrozen`, and no `session.closed` or `order.statusChanged` when it is abandoned (cancelled by the guest, expired, or its payment failed, #158). Only a Late Payment for one is announced, with `online_payment.refunded`.
 - It is not on the board, and every `/sessions/:id/…` route answers staff `404` for it.
 - `order.create` with its `sessionId`, and `order.update`, `order.status` and `order.cancel` with its `orderId`, are `NOT_FOUND`. `order.create` with a `clientOrderId` it already uses is `VALIDATION`.
 
