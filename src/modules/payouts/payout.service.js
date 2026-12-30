@@ -5,6 +5,7 @@ import { parseOrThrow } from "../../shared/validate.js";
 import { isTseActive } from "../tse/tse.service.js";
 import { completeOnlinePayment, expireOnlinePayment, failOnlinePayment } from "../payments/onlinePayment.service.js";
 import { captureCardReaderAuthorization } from "../payments/cardReaderCapture.service.js";
+import { followStripeRefund } from "../payments/stripeRefund.service.js";
 import { failCardReaderAttempt } from "../payments/cardReaderFailure.service.js";
 import { updatePayoutAccountSchema } from "./payout.schemas.js";
 import {
@@ -148,6 +149,8 @@ const HANDLERS = {
   "payment_intent.amount_capturable_updated": (event) => captureCardReaderAuthorization(event),
   "payment_intent.payment_failed": (event) => failCardReaderAttempt(event),
   "terminal.reader.action_failed": (event) => failCardReaderAttempt(event),
+  "refund.updated": (event) => followStripeRefund(event),
+  "refund.failed": (event) => followStripeRefund(event),
 };
 
 export const handleStripeEvent = async (event) => {

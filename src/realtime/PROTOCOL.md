@@ -16,6 +16,7 @@ This release is **2.6**. Clients connect with `/ws?v=2`. A missing `v` defaults 
 - `bill.paymentFailed` and the `refund` of `online_payment.refunded` gain `kind`, `pickupNumber` and `guestName` (#156). A held Pickup can be paid on a card reader: while the reader waits, changing or discarding its order is `BILL_FROZEN`.
 - Pausing online Pickups and Opening Hours (#160) stop only `POST /r/:slug/pickups`. No message, event or error changes: `order.create`, for a table or a counter Pickup, works while paused and outside Opening Hours.
 - Refunds of a paid Pickup (#161, see [Pickups](#pickups) and [`docs/payments-contract.md`](../../docs/payments-contract.md) → Refunds). An order's items gain `refundedQuantity`, `Session` gains `refundedCents`. New events: `bill.refunded` (staff room and the session's room) and `refund.updated` (staff room only).
+- Refunds of a Pickup paid online or on a card reader (#162): the `refund` of `refund.updated` can be `pending` or `failed`, and gains `pendingReason` and `failure`. No new event.
 
 ### 2.7 (being built, #92–#96)
 
@@ -278,7 +279,7 @@ A Pickup (2.8) is a session without a table and with exactly one order, paid bef
 3. **Discard.** Until it is paid, any staff member can send `order.cancel` without a `station`; no reason is needed. The session closes: staff screens get `session.closed` only. A `station` is `BILL_UNPAID`, and so is every `order.status` on a held order except `cancelled`, which discards it.
 4. **Pay.** Any payment of the bill, also one captured on a card reader, **releases** the order, once. While a card reader waits for the card, steps 2 and 3 are `BILL_FROZEN`; if it is declined, cancelled or expires, the order is still held. After the commit, in this order: `pickup.updated` with the `pickupNumber` and `heldOrder: null` (staff room), `order.created` with the order, now `held: false` and with its `rev` one higher, and `bill.paid`. From here the bill is paid: no edits, no cancels.
 5. **Work and hand over.** Tickets move with `order.status` as at a table, also when pickup has been switched off meanwhile. When the last ticket that is not cancelled becomes `served`, `order.statusChanged` is followed by `session.closed`.
-6. **Refund.** An owner or admin refunds a paid Pickup over REST (`POST /sessions/:id/refunds`), also a closed one. Every ticket that is not `served` is cancelled, whatever its status, with the `cancelReason` "Refunded". After the commit, in this order: `order.updated` with the whole order (only while the Pickup was open), `bill.refunded`, `refund.updated`, and `session.closed` when that closed the Pickup.
+6. **Refund.** An owner or admin refunds a paid Pickup over REST (`POST /sessions/:id/refunds`), also a closed one. Every ticket that is not `served` is cancelled, whatever its status, with the `cancelReason` "Refunded". After the commit, in this order: `order.updated` with the whole order (only while the Pickup was open), `bill.refunded`, `refund.updated`, and `session.closed` when that closed the Pickup. When Stripe has to send the money back (#162), all of this happens only once Stripe accepted it, which can be later and without a request; before that staff get `refund.updated` alone, with `status` `pending` or `failed`, and the tickets go on.
 
 `pickup.updated` carries the whole session as the board shows it. Clients replace the session they have, or add it when they don't have it.
 
@@ -303,6 +304,7 @@ The guest of an online Pickup (#159) exchanges the pickup token for a guest toke
 - Paid: `order.created`, then `bill.paid`. Neither has the Pickup Number: read `GET /pickups/:pickupToken` again on them.
 - Abandoned instead (#158): no event, and the socket stays connected. While it is `awaiting_payment`, read the status from time to time, and disconnect once it is `abandoned`.
 - Then `order.statusChanged` for every ticket moved, whose `status`, `tickets` and `rev` are those of `PickupStatus`. The last one, `served`, is followed by `session.closed` and close code `4004`, always in this order.
+- Refunded (#162): `order.updated`, `bill.refunded`, and `session.closed` with close code `4004` when that closed the Pickup. A refund is made over HTTP, so here the close can overtake the other two: read the status again after `bill.refunded` and once after `4004`, which has it all.
 - After connecting or reconnecting, read the status again: events sent meanwhile are not repeated. After `4004` don't reconnect; the status stays readable.
 
 ## Server → requester
@@ -349,7 +351,7 @@ An unknown `type` is `VALIDATION`. The 11th message within 10 seconds is `RATE_L
 { "type": "event", "event": "menu.updated", "data": { "_id": "...", "title": "...", "priceCents": 450, "inStock": true, "category": "food", "archived": false } }
 { "type": "event", "event": "bill.paid", "data": { "sessionId": "...", "paymentId": "...", "receiptToken": "...", "method": "CASH|CARD_TERMINAL|ONLINE|CARD_READER", "totalCents": 1800 } }
 { "type": "event", "event": "bill.refunded", "data": { "sessionId": "...", "refundId": "...", "amountCents": 1800, "refundedCents": 1800, "receiptToken": "..." } }
-{ "type": "event", "event": "refund.updated", "data": { "refund": { "id": "...", "status": "pending|done|failed", "signature": { "status": "PENDING|SIGNED|FAILED" } } } }
+{ "type": "event", "event": "refund.updated", "data": { "refund": { "id": "...", "status": "pending|done|failed", "pendingReason": "PROCESSING|INSUFFICIENT_BALANCE|UNCONFIRMED|null", "failure": { "reason": "DECLINED", "message": "...", "failedAt": "ISO-8601" }, "signature": { "status": "PENDING|SIGNED|FAILED" } } } }
 { "type": "event", "event": "payment.signed", "data": { "paymentId": "...", "receiptToken": "..." } }
 { "type": "event", "event": "payment.signFailed", "data": { "paymentId": "..." } }
 { "type": "event", "event": "bill.frozen", "data": { "sessionId": "...", "expiresAt": "ISO-8601", "kind": "ONLINE|CARD_READER", "readerName": "Bar|null", "totalCents": 1800 } }
@@ -366,7 +368,7 @@ From 2.7 staff also freeze the bill for a card reader payment: `bill.frozen` has
 
 `bill.paid` (2.3) is sent when staff record a payment; the bill takes no more orders or cancellations after it. `payment.signed` (2.3) is sent when the TSE has signed that payment, so the receipt at `GET /api/v1/receipts/:receiptToken` now shows the signature. Both go to the staff room and the session's room. `payment.signFailed` (2.3) goes to the staff room only, when signing the payment failed; owners and admins can retry it through `/api/v1/tse/failed`. Payloads and the REST side are in [`docs/payments-contract.md`](../../docs/payments-contract.md).
 
-`bill.refunded` (2.8) is sent when a Refund is done; `refundedCents` is the Session's new value and `receiptToken` opens `GET /api/v1/refund-receipts/:receiptToken`. It never says why. `refund.updated` (2.8, staff room only) carries the whole `Refund` each time it changes: done, signed, or signing it failed.
+`bill.refunded` (2.8) is sent once, when a Refund takes effect; `refundedCents` is the Session's new value and `receiptToken` opens `GET /api/v1/refund-receipts/:receiptToken`. It never says why. `refund.updated` (2.8, staff room only) carries the whole `Refund` each time it changes: pending at Stripe, done, failed (also after it was done), signed, or signing it failed. A `failed` one with a `refundedAt` stays in effect: change nothing on the order.
 
 `order.statusChanged` carries the order's `status`, all its `tickets`, and its `totalCents` after the change; `station` is present when the message named one. Cancel emits it too, with `reason`; `status` is `"cancelled"` only when that was the order's last ticket. `session.opened` goes to the staff room only, when a session opens: the first guest's scan (`POST /auth/table/:qrCode` answering `opened: true`), or a staff order on a vacant table. A guest's first order joins the session their scan opened, so it sends none. `session.opened` and `pickup.updated` (2.8, staff room only) carry `heldOrder` for a Pickup. Other order events go to that session's room and the staff room.
 

@@ -7,6 +7,7 @@ import { ticketsOf } from "./tickets.js";
 import { reconcileOnlinePayment } from "../payments/onlinePayment.service.js";
 import { latePaymentRefundOf } from "../payments/latePayment.service.js";
 import Payment from "../payments/payment.model.js";
+import Refund, { REFUND_STATUS } from "../payments/refund.model.js";
 import { generatePickupGuestToken } from "../../shared/auth.js";
 import { AppError } from "../../shared/errors.js";
 import { toIso } from "../../shared/iso.js";
@@ -46,13 +47,14 @@ const statusOf = (session, order) => {
 
 // The contract's PickupStatus. Every field is named here: a session and its
 // order hold more than the guest may see.
-const serializePickupStatus = (session, order, payment, latePaymentRefund) => ({
+const serializePickupStatus = (session, order, payment, { refunds, latePaymentRefund }) => ({
   status: statusOf(session, order),
   pickupNumber: session.pickup.number ?? null,
   guestName: session.pickup.guestName ?? null,
-  items: order.items.map(({ title, quantity, unitPriceCents, lineTotalCents, notes, station }) => ({
+  items: order.items.map(({ title, quantity, refundedQuantity, unitPriceCents, lineTotalCents, notes, station }) => ({
     title,
     quantity,
+    refundedQuantity: refundedQuantity ?? 0,
     unitPriceCents,
     lineTotalCents,
     notes: notes || "",
@@ -62,6 +64,8 @@ const serializePickupStatus = (session, order, payment, latePaymentRefund) => ({
   rev: order.rev,
   totalCents: order.totalCents,
   receiptToken: payment?.receiptToken ?? null,
+  refundedCents: refunds.reduce((sum, { amountCents }) => sum + amountCents, 0),
+  refunds: refunds.map(({ amountCents, refundedAt, receiptToken }) => ({ amountCents, refundedAt: toIso(refundedAt), receiptToken })),
   closedAt: toIso(session.closedAt),
   latePaymentRefund,
 });
@@ -73,12 +77,17 @@ export const getPickupStatus = async (pickupToken) => {
     session = await findByToken(pickupToken);
   }
   const bill = { restaurantId: session.restaurantId, sessionId: session._id };
-  const [order, payment, latePaymentRefund] = await Promise.all([
+  const [order, payment, refunds, latePaymentRefund] = await Promise.all([
     Order.findOne(bill).lean(),
     Payment.findOne(bill).select("receiptToken").lean(),
+    // Only money that is with the guest, or on its way, counts as refunded.
+    Refund.find({ ...bill, status: REFUND_STATUS.DONE })
+      .sort({ createdAt: 1, _id: 1 })
+      .select("amountCents refundedAt receiptToken")
+      .lean(),
     latePaymentRefundOf(session.restaurantId, session._id),
   ]);
-  return serializePickupStatus(session, order, payment, latePaymentRefund);
+  return serializePickupStatus(session, order, payment, { refunds, latePaymentRefund });
 };
 
 // A read-only guest token for the Pickup's own session room, so its status

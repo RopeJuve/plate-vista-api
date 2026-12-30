@@ -1,6 +1,6 @@
 import mongoose from "mongoose";
 import Payment, { PAYMENT_METHODS } from "./payment.model.js";
-import Refund, { REFUND_STATUS } from "./refund.model.js";
+import Refund, { TOOK_EFFECT } from "./refund.model.js";
 import { parseDateRange } from "../ordering/order.stats.js";
 
 // How the dashboard groups payment methods: a card is a card, whether it was
@@ -30,7 +30,7 @@ export const getSalesByPaymentMethod = async (restaurantId, query) => {
         from: Refund.collection.name,
         localField: "_id",
         foreignField: "paymentId",
-        pipeline: [{ $match: { status: REFUND_STATUS.DONE } }, { $project: { amountCents: 1 } }],
+        pipeline: [{ $match: TOOK_EFFECT }, { $project: { amountCents: 1 } }],
         as: "refunds",
       },
     },

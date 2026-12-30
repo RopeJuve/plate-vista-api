@@ -62,22 +62,24 @@ const receiptSchema = ({ method, amountCents }, lines, { what, decimal }) => ({
 });
 
 // What is signed with a Kassenbeleg, and what differs between the two. A
-// refund is one like a payment's, with negative amounts (ADR-0012).
+// refund is one like a payment's, with negative amounts (ADR-0012). The
+// wrappers keep the import cycle with the events harmless whichever module
+// loads first.
 const KASSENBELEGE = {
   [SIGN_KINDS.PAYMENT]: {
     model: Payment,
     what: "payment",
     schema: async (payment) =>
       receiptSchema(payment, await paidLinesOf(payment), { what: "payment", decimal: centsToDecimal }),
-    onSigned: publishPaymentSigned,
-    onFailed: publishPaymentSignFailed,
+    onSigned: (payment) => publishPaymentSigned(payment),
+    onFailed: (payment) => publishPaymentSignFailed(payment),
   },
   [SIGN_KINDS.REFUND]: {
     model: Refund,
     what: "refund",
     schema: async (refund) => receiptSchema(refund, refund.lines, { what: "refund", decimal: centsToNegativeDecimal }),
-    onSigned: publishRefundUpdated,
-    onFailed: publishRefundUpdated,
+    onSigned: (refund) => publishRefundUpdated(refund),
+    onFailed: (refund) => publishRefundUpdated(refund),
   },
 };
 

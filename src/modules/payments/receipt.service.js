@@ -1,5 +1,5 @@
 import Payment from "./payment.model.js";
-import Refund, { REFUND_STATUS } from "./refund.model.js";
+import Refund, { TOOK_EFFECT } from "./refund.model.js";
 import { paidLinesOf } from "./paidLines.js";
 import Restaurant from "../restaurants/restaurant.model.js";
 import TableSession from "../ordering/session.model.js";
@@ -112,11 +112,11 @@ export const getReceipt = async (receiptToken) => {
   };
 };
 
-// The receipt of a Refund that is done, found by its own token alone. The
+// The receipt of a Refund that took effect, found by its own token alone. The
 // amounts are positive; the TSE signed them as negative.
 export const getRefundReceipt = async (receiptToken) => {
   if (typeof receiptToken !== "string" || !RECEIPT_TOKEN_PATTERN.test(receiptToken)) throw notFound();
-  const refund = await Refund.findOne({ receiptToken, status: REFUND_STATUS.DONE }).setOptions({ skipTenant: true }).lean();
+  const refund = await Refund.findOne({ receiptToken, ...TOOK_EFFECT }).setOptions({ skipTenant: true }).lean();
   if (!refund) throw notFound();
   const { restaurantId } = refund;
   const [restaurant, payment, session] = await Promise.all([

@@ -36,7 +36,8 @@ export const serializePayment = (payment) => {
   };
 };
 
-// The contract's Refund. A guest's says nothing about why, by whom, or its signature.
+// The contract's Refund. A guest's says nothing about why, by whom, its
+// signature, or what went wrong with it.
 export const serializeRefund = (refund, { guest = false } = {}) => ({
   id: String(refund._id),
   sessionId: String(refund.sessionId),
@@ -61,5 +62,10 @@ export const serializeRefund = (refund, { guest = false } = {}) => ({
         reason: refund.reason,
         refundedBy: refund.refundedBy ? String(refund.refundedBy) : null,
         signature: refund.tse ? { status: refund.tse.status } : null,
+        pendingReason: refund.status === "pending" ? (refund.pendingReason ?? "UNCONFIRMED") : null,
+        failure:
+          refund.status === "failed" && refund.failure
+            ? { reason: refund.failure.reason, message: refund.failure.message, failedAt: iso(refund.failure.at) }
+            : null,
       }),
 });

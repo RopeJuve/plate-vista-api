@@ -271,6 +271,8 @@ for (const method of ["CASH", "CARD_TERMINAL"]) {
       amountCents: 1450,
       reason: "Oven broke",
       signature: { status: "PENDING" },
+      pendingReason: null,
+      failure: null,
     });
     assert.ok(id && createdAt && refundedAt && refundedBy);
     assert.match(receiptToken, /^[0-9a-f]{32}$/);
@@ -607,7 +609,7 @@ test("a guest of the Pickup sees the refund but never the reason", async () => {
   assert.deepEqual(eventsOf(guest, pickup), ["order.updated", "bill.refunded", "session.closed"]);
   const bill = await p.as(token)("get", `/sessions/${pickup.sessionId}/bill`);
   assert.equal(bill.status, 200, JSON.stringify(bill.body));
-  const { reason, refundedBy, signature, ...shown } = refund;
+  const { reason, refundedBy, signature, pendingReason, failure, ...shown } = refund;
   assert.ok(reason && refundedBy && signature);
   assert.deepEqual(bill.body.refunds, [shown]);
 });
