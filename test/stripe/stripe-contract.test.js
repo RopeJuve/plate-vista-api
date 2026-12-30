@@ -18,6 +18,7 @@ import {
   createTerminalLocation,
   expireOnlinePaymentCheckout,
   findStripeRefunds,
+  hasOnlinePaymentFailed,
   isStripeTestMode,
   listCardReaders,
   presentTestCard,
@@ -214,6 +215,7 @@ describe("Stripe contract (test mode)", { skip }, () => {
     assert.ok(url);
     const checkout = await retrieveOnlinePaymentCheckout({ stripeAccountId, checkoutSessionId });
     assert.equal(checkout.amount_total, 1450);
+    assert.equal(await hasOnlinePaymentFailed({ stripeAccountId, checkoutSessionId }), false);
     assert.equal(await expireOnlinePaymentCheckout({ stripeAccountId, checkoutSessionId }), "expired");
   });
 });

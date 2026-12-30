@@ -6,9 +6,7 @@ process.env.ENCRYPTION_KEY = Buffer.alloc(32, 5).toString("base64");
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { WebSocket } from "ws";
-import { MongoMemoryReplSet } from "mongodb-memory-server";
-import { connectToDatabase, disconnectDatabase } from "../../src/db/db.js";
+import mongoose from "mongoose";
 import { generateTableToken, generateToken } from "../../src/shared/auth.js";
 import TableSession from "../../src/modules/ordering/session.model.js";
 import { createTseSweep } from "../../src/jobs/tseSweep.js";
@@ -22,56 +20,22 @@ import Employee from "../../src/modules/staff/employee.model.js";
 import Restaurant from "../../src/modules/restaurants/restaurant.model.js";
 import Category from "../../src/modules/categories/category.model.js";
 import { createFiskalyClient } from "../../src/modules/tse/fiskaly.client.js";
+import { sign } from "../../src/modules/tse/signing.service.js";
 import { setFiskalyClient, setupTse } from "../../src/modules/tse/tse.service.js";
 import { createFakeFiskaly } from "../support/fakeFiskaly.js";
+import { connectSocket, dice, LEGAL, settle, startServer } from "../support/orderingServer.js";
 
 // An owner or admin refunds a paid Pickup in full (#161, ADR-0012). Everything
 // goes over HTTP and the WebSocket; what the TSE recorded is read at the fake.
 
-const LEGAL = {
-  legalName: "Pizza Eck GmbH",
-  address: { street: "Hauptstraße 1", zip: "10115", city: "Berlin", country: "DE" },
-  taxNumber: "27/123/45678",
-};
-
-let replset;
+let live;
 let app;
 let request;
-let server;
-let sockets;
 let port;
 let fiskaly;
 const realRequestSigning = signing.requestSigning;
 
-const waitFor = async (messages, predicate, timeout = 3000) => {
-  const start = Date.now();
-  while (Date.now() - start < timeout) {
-    const found = messages.find(predicate);
-    if (found) return found;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  throw new Error(`timed out; messages=${JSON.stringify(messages)}`);
-};
-
-const connect = (token) =>
-  new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(token)}`);
-    const messages = [];
-    ws.on("message", (buf) => messages.push(JSON.parse(buf.toString())));
-    ws.on("error", reject);
-    ws.on("open", () =>
-      resolve({
-        messages,
-        event: async (name, match = () => true) =>
-          (await waitFor(messages, (message) => message.event === name && match(message.data))).data,
-        ask: async (type, payload) => {
-          const requestId = randomUUID();
-          ws.send(JSON.stringify({ type, requestId, payload }));
-          return waitFor(messages, (message) => message.type === "ack" && message.requestId === requestId);
-        },
-      })
-    );
-  });
+const connect = (token) => connectSocket(port, token);
 
 // A restaurant with pickup on, an active TSE, table 4, a pizza (10.00 €,
 // kitchen), a beer (4.50 €, bar), and a bar and a kitchen screen connected.
@@ -190,8 +154,6 @@ const STARTED = ["accepted", "preparing"];
 const HANDED_OVER = ["accepted", "preparing", "ready", "served"];
 const NO_SALES = { total: 0, summary: [0, 0, 0], byItem: 0, byDate: 0, byCategory: 0, byMethod: [], itemsSold: 0 };
 
-// Longer than any event takes to arrive.
-const settle = () => new Promise((resolve) => setTimeout(resolve, 100));
 const eventsOf = (screen, { order, sessionId }) =>
   screen.messages
     .filter((message) => message.type === "event")
@@ -225,17 +187,8 @@ const sortedRecord = () => recorded().map((entry) => JSON.stringify(entry)).sort
 const sorted = (entries) => entries.map((entry) => JSON.stringify(entry)).sort();
 
 test.before(async () => {
-  replset = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
-  process.env.MONGO_DB_URL = replset.getUri();
-  await connectToDatabase();
-  ({ default: request } = await import("supertest"));
-  ({ default: app } = await import("../../src/app.js"));
-  await Promise.all([Payment.init(), Refund.init(), TableSession.init(), Order.init()]);
-  server = app.listen(0);
-  await new Promise((resolve) => server.once("listening", resolve));
-  port = server.address().port;
-  const { attachWebSocket } = await import("../../src/realtime/wsServer.js");
-  sockets = attachWebSocket(server);
+  live = await startServer([Payment, Refund, TableSession, Order]);
+  ({ app, request, port } = live);
 }, { timeout: 180000 });
 
 let asked;
@@ -256,13 +209,7 @@ test.afterEach(() => {
   signing.requestSigning = realRequestSigning;
 });
 
-test.after(async () => {
-  for (const client of sockets?.clients || []) client.terminate();
-  if (sockets) await new Promise((resolve) => sockets.close(() => resolve()));
-  if (server) await new Promise((resolve) => server.close(() => resolve()));
-  await disconnectDatabase();
-  await replset?.stop();
-});
+test.after(() => live?.stop());
 
 for (const method of ["CASH", "CARD_TERMINAL"]) {
   test(`the owner refunds a Pickup paid by ${method}: the tickets are cancelled live and it closes`, async () => {
@@ -280,7 +227,8 @@ for (const method of ["CASH", "CARD_TERMINAL"]) {
       method,
       amountCents: 1450,
       reason: "Oven broke",
-      signature: { status: "PENDING" },
+      // Its payment is not signed yet.
+      signature: { status: "PENDING", waitsFor: "PAYMENT" },
       pendingReason: null,
       failure: null,
     });
@@ -494,6 +442,86 @@ test("refund signatures that fail are listed and can be retried; the refund stan
   }
   assert.deepEqual(await p.failed(), []);
   assert.deepEqual(sortedRecord(), sorted([lines("1"), kassenbeleg(""), lines("-1"), kassenbeleg("-")]));
+});
+
+const signatureOf = async (p, { sessionId }) => (await p.bill(sessionId)).refunds[0].signature;
+const WAITING = { status: "PENDING", waitsFor: "PAYMENT" };
+
+// A refund whose payment the TSE could not sign; the order's own signature is
+// out of the way.
+const refundOfUnsignedPayment = async (p) => {
+  const pickup = await p.paidPickup();
+  fiskaly.failNext("startTx", { status: 500, code: "E_DOWN", message: "down" });
+  await sweep();
+  const [{ kind, id }] = await p.failed();
+  assert.deepEqual([kind, id], ["PAYMENT", pickup.payment.id]);
+  const { body: refund } = await p.refund(pickup.sessionId);
+  await sign({ kind: "ORDER", id: pickup.order._id });
+  return { ...pickup, refund };
+};
+
+test("a refund is not signed before its payment, says why, and follows as soon as a retry signs the payment", async () => {
+  const p = await place();
+  const pickup = await refundOfUnsignedPayment(p);
+  assert.deepEqual(pickup.refund.signature, WAITING);
+  // However often it is asked for, it is neither tried nor counted as failed.
+  for (let turn = 0; turn < 3; turn += 1) await sign({ kind: "REFUND", id: pickup.refund.id });
+  assert.equal((await sweep()).attempted, 0);
+  assert.deepEqual(sortedRecord(), sorted([lines("1"), lines("-1")]));
+  assert.deepEqual(await signatureOf(p, pickup), WAITING);
+  assert.deepEqual((await p.failed()).map(({ kind }) => kind), ["PAYMENT"]);
+  assert.equal((await p.api("post", `/tse/failed/REFUND/${pickup.refund.id}/retry`)).status, 404);
+
+  const retried = await p.api("post", `/tse/failed/PAYMENT/${pickup.payment.id}/retry`);
+  assert.deepEqual([retried.status, retried.body], [200, { status: "SIGNED" }]);
+  assert.deepEqual(recorded().slice(-2), [kassenbeleg(""), kassenbeleg("-")]);
+  assert.deepEqual(await signatureOf(p, pickup), { status: "SIGNED" });
+  await p.bar.event("refund.updated", ({ refund }) => refund.signature.status === "SIGNED");
+  assert.deepEqual(await p.failed(), []);
+  assert.equal((await sweep()).attempted, 0);
+});
+
+test("a refund whose payment was signed while nobody looked is signed by the sweep", async () => {
+  const p = await place();
+  const pickup = await refundOfUnsignedPayment(p);
+  // The signer stopped right after it signed the payment.
+  await Payment.updateOne({ _id: pickup.payment.id, restaurantId: p.restaurantId }, { $set: { "tse.status": "SIGNED" } });
+  assert.equal((await sweep()).attempted, 1);
+  assert.deepEqual(await signatureOf(p, pickup), { status: "SIGNED" });
+});
+
+test("when the TSE fails right after the payment, the refund is retried on its own", async () => {
+  const p = await place();
+  const pickup = await refundOfUnsignedPayment(p);
+  fiskaly.afterNext(({ op }) => op === "finishTx", async () =>
+    fiskaly.failNext("startTx", { status: 500, code: "E_DOWN", message: "down" }));
+  const retried = await p.api("post", `/tse/failed/PAYMENT/${pickup.payment.id}/retry`);
+  assert.deepEqual(retried.body, { status: "SIGNED" });
+  assert.deepEqual(await signatureOf(p, pickup), { status: "FAILED" });
+  assert.deepEqual((await p.failed()).map(({ kind }) => kind), ["REFUND"]);
+  assert.equal((await p.api("post", `/tse/failed/REFUND/${pickup.refund.id}/retry`)).body.status, "SIGNED");
+});
+
+test("a refund of a payment from before the TSE waits for nothing", async () => {
+  const p = await place();
+  const pickup = await p.paidPickup();
+  await sign({ kind: "ORDER", id: pickup.order._id });
+  await Payment.collection.updateOne({ sessionId: new mongoose.Types.ObjectId(pickup.sessionId) }, { $unset: { tse: 1 } });
+  const { body: refund } = await p.refund(pickup.sessionId);
+  assert.deepEqual(refund.signature, { status: "PENDING" });
+  await sweep();
+  assert.deepEqual(await signatureOf(p, pickup), { status: "SIGNED" });
+  assert.deepEqual(recorded().filter(({ receipt_type }) => receipt_type), [kassenbeleg("-")]);
+});
+
+test("waiting refunds never keep the sweep from what it can sign", async () => {
+  const p = await place();
+  const waiting = [await refundOfUnsignedPayment(p), await refundOfUnsignedPayment(p)];
+  const other = await p.paidPickup();
+  await sign({ kind: "PAYMENT", id: other.payment.id });
+  assert.equal((await createTseSweep({ batchSize: 1 }).runOnce()).attempted, 1);
+  assert.equal(recorded().length, 6);
+  for (const pickup of waiting) assert.deepEqual(await signatureOf(p, pickup), WAITING);
 });
 
 test("two signers at the same moment sign a refund once", async () => {
@@ -871,12 +899,6 @@ test("free items are refunded with others, never alone", async () => {
   const both = await p.refund((await enter()).sessionId);
   assert.deepEqual([both.status, both.body.amountCents, both.body.lines.length], [201, 1000, 2]);
 });
-
-// Numbers that look random but are the same on every run.
-const dice = (seed) => () => {
-  seed = (seed * 1103515245 + 12345) % 2147483648;
-  return seed / 2147483648;
-};
 
 test("simultaneous partial and full refunds and hand-overs, by hand: never more than was ordered or paid", async () => {
   const p = await place();

@@ -11,9 +11,10 @@ When a paid Pickup is refunded we write a new record, the **Refund**: which item
 ## Consequences
 
 - The Payment of a Pickup keeps the lines it paid for, because a Refund takes items off the order and the Receipt must not follow.
-- A Refund reserves its items when it is saved, writing the session, so two at the same moment never give the same item back twice. Only a `failed` one gives them free again.
+- A Refund reserves its items when it is saved, writing the session, so two at the same moment never give the same item back twice. Only one that `failed` without ever taking effect gives them free again.
 - A Refund takes effect (tickets, sales, signatures) only when it becomes `done`. Cash and Card Terminal Refunds are `done` at once, because staff gave the money back by hand; one that Stripe has to carry out (ADR-0006) waits as `pending` until Stripe has accepted it.
 - Both signatures use the same lock, retries, sweep and failed-signature list as every other one. The Refund stands when signing fails.
+- A Refund's `Kassenbeleg` waits until its Payment's is signed, so the TSE never holds a negative receipt without its positive one. Staff see on the Refund what it waits for, and it is signed as soon as the Payment is. A Payment without a `tse` part, from before the TSE, holds nothing up.
 - An order refunded before its `Bestellung` was signed is still signed as it was paid, and then corrected, so the TSE's record always shows the sale and its correction.
 - The correction covers every refunded item, also ones already handed over, so that the signed orders and the signed money agree.
 - A Refund names its Payment. A DSFinV-K export, which we don't have yet, needs that reference to the original transaction; SIGN DE itself has no field for it that we know of.

@@ -6,9 +6,6 @@ process.env.ENCRYPTION_KEY = Buffer.alloc(32, 5).toString("base64");
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { WebSocket } from "ws";
-import { MongoMemoryReplSet } from "mongodb-memory-server";
-import { connectToDatabase, disconnectDatabase } from "../../src/db/db.js";
 import { generateToken } from "../../src/shared/auth.js";
 import TableSession from "../../src/modules/ordering/session.model.js";
 import Payment from "../../src/modules/payments/payment.model.js";
@@ -25,6 +22,7 @@ import { signPayment } from "../../src/modules/tse/signing.service.js";
 import { signOrder } from "../../src/modules/ordering/order.signing.js";
 import { createFakeFiskaly } from "../support/fakeFiskaly.js";
 import { createFakeStripe } from "../support/fakeStripe.js";
+import { connectSocket, LEGAL, sendStripeEvent, startServer } from "../support/orderingServer.js";
 
 // A Pickup is a session without a table (ADR-0010), entered by staff and paid
 // before it is worked (#155; counter-pickup.test.js covers that part).
@@ -38,51 +36,16 @@ const STRIPE_ENV = {
   STRIPE_APPLICATION_FEE_BPS: "0",
 };
 
-const LEGAL = {
-  legalName: "Pizza Eck GmbH",
-  address: { street: "Hauptstraße 1", zip: "10115", city: "Berlin", country: "DE" },
-  taxNumber: "27/123/45678",
-};
-
-let replset;
+let live;
 let app;
 let request;
-let server;
-let sockets;
 let port;
 let stripe;
 let fiskaly;
 let fiskalyDown = false;
 const realRequestSigning = signing.requestSigning;
 
-const waitFor = async (messages, predicate, timeout = 3000) => {
-  const start = Date.now();
-  while (Date.now() - start < timeout) {
-    const found = messages.find(predicate);
-    if (found) return found;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  throw new Error(`timed out; messages=${JSON.stringify(messages)}`);
-};
-
-const connect = (token) =>
-  new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(token)}`);
-    const messages = [];
-    ws.on("message", (buf) => messages.push(JSON.parse(buf.toString())));
-    ws.on("error", reject);
-    ws.on("open", () =>
-      resolve({
-        event: async (name, match = () => true) =>
-          (await waitFor(messages, (message) => message.event === name && match(message.data))).data,
-        ask: async (type, payload) => {
-          const requestId = randomUUID();
-          ws.send(JSON.stringify({ type, requestId, payload }));
-          return waitFor(messages, (message) => message.type === "ack" && message.requestId === requestId);
-        },
-      })
-    );
-  });
+const connect = (token) => connectSocket(port, token);
 
 // A restaurant that can take every kind of payment, with table 4, a pizza
 // (10.00 €, kitchen) and a beer (4.50 €, bar), and a staff screen connected.
@@ -140,17 +103,8 @@ const place = async () => {
 };
 
 test.before(async () => {
-  replset = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
-  process.env.MONGO_DB_URL = replset.getUri();
-  await connectToDatabase();
-  ({ default: request } = await import("supertest"));
-  ({ default: app } = await import("../../src/app.js"));
-  await Promise.all([Payment.init(), TableSession.init()]);
-  server = app.listen(0);
-  await new Promise((resolve) => server.once("listening", resolve));
-  port = server.address().port;
-  const { attachWebSocket } = await import("../../src/realtime/wsServer.js");
-  sockets = attachWebSocket(server);
+  live = await startServer([Payment, TableSession]);
+  ({ app, request, port } = live);
 }, { timeout: 180000 });
 
 test.beforeEach(() => {
@@ -177,13 +131,7 @@ test.afterEach(() => {
   signing.requestSigning = realRequestSigning;
 });
 
-test.after(async () => {
-  for (const client of sockets?.clients || []) client.terminate();
-  if (sockets) await new Promise((resolve) => sockets.close(() => resolve()));
-  if (server) await new Promise((resolve) => server.close(() => resolve()));
-  await disconnectDatabase();
-  await replset?.stop();
-});
+test.after(() => live?.stop());
 
 test("two sessions without a table are open in one restaurant at once, next to a table's", async () => {
   const p = await place();
@@ -312,25 +260,8 @@ test("failed signatures of a bill without a table are listed with no table numbe
   assert.deepEqual(numbers, { [order._id]: null, [seated.data.order._id]: 4, [paid.body.id]: null });
 });
 
-const deliver = (p, type, object) => {
-  const { body, signature } = stripe.signedEvent(
-    {
-      id: `evt_${randomUUID()}`,
-      object: "event",
-      type,
-      account: p.restaurant.payoutAccount.stripeAccountId,
-      livemode: false,
-      created: Math.floor(Date.now() / 1000),
-      data: { object },
-    },
-    WEBHOOK_SECRET
-  );
-  return request(app)
-    .post("/api/v1/webhooks/stripe")
-    .set("Content-Type", "application/json")
-    .set("Stripe-Signature", signature)
-    .send(body);
-};
+const deliver = (p, type, object) =>
+  sendStripeEvent({ agent: request(app), stripe, secret: WEBHOOK_SECRET, account: p.restaurant.payoutAccount.stripeAccountId, type, object });
 
 test("a card reader taking a bill without a table is busy with no table number, and a decline says so too", async () => {
   const p = await place();

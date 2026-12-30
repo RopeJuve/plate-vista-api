@@ -1,6 +1,6 @@
 # WebSocket protocol v2.6
 
-Orders change only through this socket. REST reads the current board; it does not create or edit orders. The one exception (2.8) is an online Pickup: its guest has no token yet, so the order is placed with the public `POST /r/:slug/pickups` ([`docs/payments-contract.md`](../../docs/payments-contract.md) → Online Pickups).
+Orders change only through this socket. REST reads the current board; it does not create or edit orders. The exceptions (2.8) are all about Pickups ([`docs/payments-contract.md`](../../docs/payments-contract.md)): an online Pickup's guest has no token yet, so its order is placed with the public `POST /r/:slug/pickups` and discarded with `POST /pickups/:pickupToken/cancel`; and a Refund (`POST /sessions/:id/refunds`) takes items off a paid one.
 
 This release is **2.6**. Clients connect with `/ws?v=2`. A missing `v` defaults to `2`. An unknown version is closed with code `4000` and reason `unsupported protocol version`.
 
@@ -17,6 +17,7 @@ This release is **2.6**. Clients connect with `/ws?v=2`. A missing `v` defaults 
 - Pausing online Pickups and Opening Hours (#160) stop only `POST /r/:slug/pickups`. No message, event or error changes: `order.create`, for a table or a counter Pickup, works while paused and outside Opening Hours.
 - Refunds of a paid Pickup (#161, see [Pickups](#pickups) and [`docs/payments-contract.md`](../../docs/payments-contract.md) → Refunds). An order's items gain `refundedQuantity`, `Session` gains `refundedCents`. New events: `bill.refunded` (staff room and the session's room) and `refund.updated` (staff room only).
 - Refunds of a Pickup paid online or on a card reader (#162): the `refund` of `refund.updated` can be `pending` or `failed`, and gains `pendingReason` and `failure`. No new event.
+- After the review of #152: `order.create` with `pickup` can also fail with `PICKUP_UNAVAILABLE` and `BILL_EMPTY`, and `order.update` of a held order with `BILL_EMPTY`; a Refund's `signature` can have `waitsFor`; `recentlyClosed` has up to 50 tables and 50 Pickups. No new message or event.
 
 ### 2.7 (being built, #92–#96)
 
@@ -180,7 +181,7 @@ Staff snapshot of open sessions and their non-cancelled orders. Order objects ar
 ```jsonc
 {
   "sessions": [/* Session + "joinCode": "K7QM" + "payment": {/* Payment */} | null + "heldOrder": {/* Order */} | null */],
-  "recentlyClosed": [/* Session + "totalCents": 1800 — closed in the last 12 hours, newest first, max 50 */],
+  "recentlyClosed": [/* Session + "totalCents": 1800 — closed in the last 12 hours, newest first, at most 50 tables and 50 Pickups */],
   "orders": [/* Order — open sessions only, never a held one */],
   "tables": [{
     "_id": "string",
@@ -274,8 +275,8 @@ Resending `order.create` with a `clientOrderId` that already exists in this rest
 
 A Pickup (2.8) is a session without a table and with exactly one order, paid before the kitchen and bar see it.
 
-1. **Enter.** Staff of any position send `order.create` with `pickup: {}` or `pickup: { "guestName": "Ada" }` (at most 60 characters; blank means none), and no `tableId` or `sessionId`. It opens the session and saves the order as **held**. The ack has the order with `held: true` and its `sessionId`. Staff screens get `session.opened` with `heldOrder`; there is no `order.created`. A guest sending `pickup` is `FORBIDDEN`. With pickup switched off it is `PICKUP_DISABLED`. Resending the same `clientOrderId` returns the same order.
-2. **Change.** Until it is paid, any staff member can send `order.update`, also with `pickup: { "guestName" }` to change the name (left out: the name stays; blank: removed). Staff screens get `pickup.updated`, not `order.updated`. `pickup` on any other order is `VALIDATION`.
+1. **Enter.** Staff of any position send `order.create` with `pickup: {}` or `pickup: { "guestName": "Ada" }` (at most 60 characters; blank means none), and no `tableId` or `sessionId`. It opens the session and saves the order as **held**. The ack has the order with `held: true` and its `sessionId`. Staff screens get `session.opened` with `heldOrder`; there is no `order.created`. A guest sending `pickup` is `FORBIDDEN`. With pickup switched off it is `PICKUP_DISABLED`; while the server cannot take Pickups at all it is `PICKUP_UNAVAILABLE`. An order that costs nothing is `BILL_EMPTY`: nobody could pay it, so it would never reach the kitchen. Resending the same `clientOrderId` returns the same order.
+2. **Change.** Until it is paid, any staff member can send `order.update`, also with `pickup: { "guestName" }` to change the name (left out: the name stays; blank: removed). Staff screens get `pickup.updated`, not `order.updated`. An edit that leaves nothing to pay for is `BILL_EMPTY`; the order stays as it was. `pickup` on any other order is `VALIDATION`.
 3. **Discard.** Until it is paid, any staff member can send `order.cancel` without a `station`; no reason is needed. The session closes: staff screens get `session.closed` only. A `station` is `BILL_UNPAID`, and so is every `order.status` on a held order except `cancelled`, which discards it.
 4. **Pay.** Any payment of the bill, also one captured on a card reader, **releases** the order, once. While a card reader waits for the card, steps 2 and 3 are `BILL_FROZEN`; if it is declined, cancelled or expires, the order is still held. After the commit, in this order: `pickup.updated` with the `pickupNumber` and `heldOrder: null` (staff room), `order.created` with the order, now `held: false` and with its `rev` one higher, and `bill.paid`. From here the bill is paid: no edits, no cancels.
 5. **Work and hand over.** Tickets move with `order.status` as at a table, also when pickup has been switched off meanwhile. When the last ticket that is not cancelled becomes `served`, `order.statusChanged` is followed by `session.closed`.
@@ -316,7 +317,7 @@ Exactly one ack per message, carrying the same `requestId`:
 { "type": "ack", "requestId": "uuid", "ok": false, "error": { "code": "OUT_OF_STOCK", "message": "..." } }
 ```
 
-Error codes: `VALIDATION`, `NOT_FOUND`, `OUT_OF_STOCK`, `FORBIDDEN`, `INVALID_TRANSITION`, `SESSION_CLOSED`, `BILL_PAID`, `BILL_FROZEN`, `BILL_UNPAID`, `TABLES_DISABLED`, `PICKUP_DISABLED`, `RATE_LIMITED`, `INTERNAL`.
+Error codes: `VALIDATION`, `NOT_FOUND`, `OUT_OF_STOCK`, `FORBIDDEN`, `INVALID_TRANSITION`, `SESSION_CLOSED`, `BILL_PAID`, `BILL_FROZEN`, `BILL_UNPAID`, `BILL_EMPTY`, `TABLES_DISABLED`, `PICKUP_DISABLED`, `PICKUP_UNAVAILABLE`, `RATE_LIMITED`, `INTERNAL`.
 
 `BILL_PAID` (2.3): the session's bill is paid, so it takes no more orders or cancellations. `order.create`, `order.update`, and `order.cancel` of a ticket on that bill fail with it.
 
@@ -325,6 +326,10 @@ Error codes: `VALIDATION`, `NOT_FOUND`, `OUT_OF_STOCK`, `FORBIDDEN`, `INVALID_TR
 `TABLES_DISABLED` (2.8): the restaurant has switched tables off, so a staff `order.create` with a `tableId` opens no session.
 
 `PICKUP_DISABLED` (2.8): the restaurant does not have pickup switched on, so `order.create` with `pickup` opens no session.
+
+`BILL_EMPTY` (2.8): a counter Pickup costs 0 cents, on `order.create` with `pickup` or `order.update` of a held order. A table's order may cost nothing.
+
+`PICKUP_UNAVAILABLE` (2.8): this server cannot take Pickups yet (its database is missing a migration), so `order.create` with `pickup` opens no session. Tables, and Pickups entered before, carry on. Show the message; trying again helps only once the server is set up.
 
 `BILL_UNPAID` (2.8 on this socket): the order is held until its Pickup is paid, so none of its tickets can be moved or cancelled on its own.
 
@@ -351,7 +356,7 @@ An unknown `type` is `VALIDATION`. The 11th message within 10 seconds is `RATE_L
 { "type": "event", "event": "menu.updated", "data": { "_id": "...", "title": "...", "priceCents": 450, "inStock": true, "category": "food", "archived": false } }
 { "type": "event", "event": "bill.paid", "data": { "sessionId": "...", "paymentId": "...", "receiptToken": "...", "method": "CASH|CARD_TERMINAL|ONLINE|CARD_READER", "totalCents": 1800 } }
 { "type": "event", "event": "bill.refunded", "data": { "sessionId": "...", "refundId": "...", "amountCents": 1800, "refundedCents": 1800, "receiptToken": "..." } }
-{ "type": "event", "event": "refund.updated", "data": { "refund": { "id": "...", "status": "pending|done|failed", "pendingReason": "PROCESSING|INSUFFICIENT_BALANCE|UNCONFIRMED|null", "failure": { "reason": "DECLINED", "message": "...", "failedAt": "ISO-8601" }, "signature": { "status": "PENDING|SIGNED|FAILED" } } } }
+{ "type": "event", "event": "refund.updated", "data": { "refund": { "id": "...", "status": "pending|done|failed", "pendingReason": "PROCESSING|INSUFFICIENT_BALANCE|UNCONFIRMED|null", "failure": { "reason": "DECLINED", "message": "...", "failedAt": "ISO-8601" }, "signature": { "status": "PENDING|SIGNED|FAILED", "waitsFor": "PAYMENT" } } } }
 { "type": "event", "event": "payment.signed", "data": { "paymentId": "...", "receiptToken": "..." } }
 { "type": "event", "event": "payment.signFailed", "data": { "paymentId": "..." } }
 { "type": "event", "event": "bill.frozen", "data": { "sessionId": "...", "expiresAt": "ISO-8601", "kind": "ONLINE|CARD_READER", "readerName": "Bar|null", "totalCents": 1800 } }
@@ -368,7 +373,7 @@ From 2.7 staff also freeze the bill for a card reader payment: `bill.frozen` has
 
 `bill.paid` (2.3) is sent when staff record a payment; the bill takes no more orders or cancellations after it. `payment.signed` (2.3) is sent when the TSE has signed that payment, so the receipt at `GET /api/v1/receipts/:receiptToken` now shows the signature. Both go to the staff room and the session's room. `payment.signFailed` (2.3) goes to the staff room only, when signing the payment failed; owners and admins can retry it through `/api/v1/tse/failed`. Payloads and the REST side are in [`docs/payments-contract.md`](../../docs/payments-contract.md).
 
-`bill.refunded` (2.8) is sent once, when a Refund takes effect; `refundedCents` is the Session's new value and `receiptToken` opens `GET /api/v1/refund-receipts/:receiptToken`. It never says why. `refund.updated` (2.8, staff room only) carries the whole `Refund` each time it changes: pending at Stripe, done, failed (also after it was done), signed, or signing it failed. A `failed` one with a `refundedAt` stays in effect: change nothing on the order.
+`bill.refunded` (2.8) is sent once, when a Refund takes effect; `refundedCents` is the Session's new value and `receiptToken` opens `GET /api/v1/refund-receipts/:receiptToken`. It never says why. `refund.updated` (2.8, staff room only) carries the whole `Refund` each time it changes: pending at Stripe, done, failed (also after it was done), signed, or signing it failed. `signature.waitsFor: "PAYMENT"` is there while its signature waits for the one of its Payment; nobody has to do anything for the Refund then. A `failed` one with a `refundedAt` stays in effect: change nothing on the order.
 
 `order.statusChanged` carries the order's `status`, all its `tickets`, and its `totalCents` after the change; `station` is present when the message named one. Cancel emits it too, with `reason`; `status` is `"cancelled"` only when that was the order's last ticket. `session.opened` goes to the staff room only, when a session opens: the first guest's scan (`POST /auth/table/:qrCode` answering `opened: true`), or a staff order on a vacant table. A guest's first order joins the session their scan opened, so it sends none. `session.opened` and `pickup.updated` (2.8, staff room only) carry `heldOrder` for a Pickup. Other order events go to that session's room and the staff room.
 

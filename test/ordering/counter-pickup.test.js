@@ -6,9 +6,6 @@ process.env.ENCRYPTION_KEY = Buffer.alloc(32, 5).toString("base64");
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { WebSocket } from "ws";
-import { MongoMemoryReplSet } from "mongodb-memory-server";
-import { connectToDatabase, disconnectDatabase } from "../../src/db/db.js";
 import { generateToken } from "../../src/shared/auth.js";
 import TableSession from "../../src/modules/ordering/session.model.js";
 import { createTseSweep } from "../../src/jobs/tseSweep.js";
@@ -24,55 +21,20 @@ import Category from "../../src/modules/categories/category.model.js";
 import { createFiskalyClient } from "../../src/modules/tse/fiskaly.client.js";
 import { setFiskalyClient, setupTse } from "../../src/modules/tse/tse.service.js";
 import { createFakeFiskaly } from "../support/fakeFiskaly.js";
+import { connectSocket, LEGAL, settle, startServer } from "../support/orderingServer.js";
 
 // A Pickup entered by staff at the counter (#155): its order is held until it is
 // paid, then released to the stations. Everything goes over HTTP and the
 // WebSocket, as staff screens and guests see it.
 
-const LEGAL = {
-  legalName: "Pizza Eck GmbH",
-  address: { street: "Hauptstraße 1", zip: "10115", city: "Berlin", country: "DE" },
-  taxNumber: "27/123/45678",
-};
-
-let replset;
+let live;
 let app;
 let request;
-let server;
-let sockets;
 let port;
 let fiskaly;
 const realRequestSigning = signing.requestSigning;
 
-const waitFor = async (messages, predicate, timeout = 3000) => {
-  const start = Date.now();
-  while (Date.now() - start < timeout) {
-    const found = messages.find(predicate);
-    if (found) return found;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  throw new Error(`timed out; messages=${JSON.stringify(messages)}`);
-};
-
-const connect = (token) =>
-  new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(token)}`);
-    const messages = [];
-    ws.on("message", (buf) => messages.push(JSON.parse(buf.toString())));
-    ws.on("error", reject);
-    ws.on("open", () =>
-      resolve({
-        messages,
-        event: async (name, match = () => true) =>
-          (await waitFor(messages, (message) => message.event === name && match(message.data))).data,
-        ask: async (type, payload) => {
-          const requestId = randomUUID();
-          ws.send(JSON.stringify({ type, requestId, payload }));
-          return waitFor(messages, (message) => message.type === "ack" && message.requestId === requestId);
-        },
-      })
-    );
-  });
+const connect = (token) => connectSocket(port, token);
 
 // A restaurant with pickup on, an active TSE, table 4, a pizza (10.00 €,
 // kitchen), a beer (4.50 €, bar), and a bar and a kitchen screen connected.
@@ -161,8 +123,6 @@ const place = async (settings = {}) => {
 
 const NO_SALES = { history: [], total: 0, summary: 0, byItem: 0, byDate: 0, byCategory: 0, itemsSold: 0 };
 
-// Longer than any event takes to arrive.
-const settle = () => new Promise((resolve) => setTimeout(resolve, 100));
 const eventsOf = (screen, { _id, sessionId }) =>
   screen.messages
     .filter((message) => message.type === "event")
@@ -170,17 +130,8 @@ const eventsOf = (screen, { _id, sessionId }) =>
     .map((message) => message.event);
 
 test.before(async () => {
-  replset = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
-  process.env.MONGO_DB_URL = replset.getUri();
-  await connectToDatabase();
-  ({ default: request } = await import("supertest"));
-  ({ default: app } = await import("../../src/app.js"));
-  await Promise.all([Payment.init(), TableSession.init(), Order.init()]);
-  server = app.listen(0);
-  await new Promise((resolve) => server.once("listening", resolve));
-  port = server.address().port;
-  const { attachWebSocket } = await import("../../src/realtime/wsServer.js");
-  sockets = attachWebSocket(server);
+  live = await startServer([Payment, TableSession, Order]);
+  ({ app, request, port } = live);
 }, { timeout: 180000 });
 
 let asked;
@@ -201,13 +152,7 @@ test.afterEach(() => {
   signing.requestSigning = realRequestSigning;
 });
 
-test.after(async () => {
-  for (const client of sockets?.clients || []) client.terminate();
-  if (sockets) await new Promise((resolve) => sockets.close(() => resolve()));
-  if (server) await new Promise((resolve) => server.close(() => resolve()));
-  await disconnectDatabase();
-  await replset?.stop();
-});
+test.after(() => live?.stop());
 
 test("a counter order gets its Pickup Number and reaches the stations when it is paid", async () => {
   const p = await place();
@@ -567,4 +512,75 @@ test("a payment and an edit at the same moment: what is paid is what the kitchen
       assert.deepEqual([paid.body.code, paid.body.details], ["BILL_CHANGED", { totalCents: 450 }]);
     }
   }
+});
+
+test("a paid Pickup is not closed by hand before it is handed over", async () => {
+  const p = await place();
+  const held = await p.pickup();
+  assert.equal((await p.pay(held.sessionId)).status, 201);
+  const close = (sessionId, body = {}) => p.api("post", `/sessions/${sessionId}/close`, body);
+  const refused = async () => {
+    for (const body of [{}, { unpaidReason: "left" }]) {
+      const res = await close(held.sessionId, body);
+      assert.deepEqual([res.status, res.body.code], [409, "PICKUP_IN_PROGRESS"]);
+    }
+    assert.deepEqual((await p.board()).sessions.map(({ _id }) => _id), [held.sessionId]);
+  };
+  await refused();
+  await walk(p.bar, held._id, "bar");
+  await refused();
+  await walk(p.kitchen, held._id, "kitchen");
+  await p.bar.event("session.closed");
+  // Closed already: closing again is the no-op it was.
+  assert.equal((await close(held.sessionId)).status, 200);
+});
+
+test("recently closed tables and Pickups do not push each other off the board", async () => {
+  const p = await place();
+  let minutes = 0;
+  const closed = (count, fields) =>
+    TableSession.insertMany(
+      Array.from({ length: count }, (_, index) => ({
+        restaurantId: p.restaurantId,
+        code: randomUUID(),
+        status: "closed",
+        closedAt: new Date(Date.now() - (minutes += 1) * 60_000),
+        ...fields(index),
+      }))
+    );
+  const table = () => ({ tableId: p.table._id });
+  const pickup = (index) => ({ kind: "pickup", pickup: { channel: "counter", number: index + 1 } });
+  await closed(60, pickup);
+  await closed(60, table);
+  await closed(5, () => ({ kind: "pickup", pickup: { channel: "counter" } })); // discarded
+  const { recentlyClosed } = await p.board();
+  assert.deepEqual(
+    recentlyClosed.map(({ kind, pickupNumber }) => [kind, pickupNumber]),
+    [...Array.from({ length: 50 }, (_, index) => ["pickup", index + 1]), ...Array(50).fill(["table", null])]
+  );
+  const times = recentlyClosed.map(({ closedAt }) => closedAt);
+  assert.deepEqual(times, [...times].sort().reverse());
+});
+
+test("a counter order that costs nothing is refused, entered or edited; a table's is not", async () => {
+  const p = await place();
+  const water = await MenuItem.create({ restaurantId: p.restaurantId, title: "Tap water", priceCents: 0, categoryId: p.beer.categoryId, inStock: true });
+  const free = [{ productId: String(water._id), quantity: 2 }];
+  const clientOrderId = randomUUID();
+  const refused = await p.enter({ clientOrderId, items: free });
+  failsWith(refused, "BILL_EMPTY");
+  assert.match(refused.error.message, /costs nothing/);
+  assert.deepEqual((await p.board()).sessions, []);
+  assert.equal(p.bar.messages.some(({ event }) => event === "session.opened"), false);
+  // The same try with something to pay for.
+  const held = await p.enter({ clientOrderId, items: [...free, { productId: String(p.beer._id), quantity: 1 }] });
+  assert.equal(held.ok, true, JSON.stringify(held));
+
+  failsWith(await p.bar.ask("order.update", { orderId: held.data.order._id, items: free, pickup: { guestName: "Ada" } }), "BILL_EMPTY");
+  const [session] = (await p.board()).sessions;
+  assert.deepEqual([session.guestName, session.heldOrder], [null, held.data.order]);
+
+  const seated = await p.enter({ items: free, pickup: undefined, tableId: String(p.table._id) });
+  assert.equal(seated.ok, true, JSON.stringify(seated));
+  assert.equal(seated.data.order.totalCents, 0);
 });

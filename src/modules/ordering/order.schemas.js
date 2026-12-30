@@ -1,10 +1,17 @@
 import { z } from "zod";
 import { ORDER_STATUSES } from "./order.transitions.js";
 import { STATIONS } from "../categories/category.model.js";
+import { AppError } from "../../shared/errors.js";
 
 const objectId = z
   .string()
   .regex(/^[a-f\d]{24}$/i, "must be a valid id");
+
+// The clientOrderId belongs to an order that this caller is told nothing about.
+export const clientOrderIdTaken = () => {
+  const message = "clientOrderId was used for another order";
+  return new AppError("VALIDATION", message, 400, { fields: { clientOrderId: message } });
+};
 
 export const MAX_ITEMS = 50;
 export const MAX_QUANTITY = 99;
@@ -20,7 +27,7 @@ export const orderItemSchema = z.object({
   notes: z.string().max(MAX_NOTES, "must be at most 200 characters").optional(),
 });
 
-export const MAX_GUEST_NAME = 60;
+const MAX_GUEST_NAME = 60;
 
 // Makes the order a Pickup, for a guest who may give a name; blank means none.
 const pickup = z

@@ -1,5 +1,5 @@
-import { randomBytes } from "node:crypto";
 import { Schema, model } from "mongoose";
+import { newLinkToken } from "../../shared/linkToken.js";
 import { tenantPlugin } from "../../shared/tenantPlugin.js";
 import { VAT_RATES } from "../categories/category.model.js";
 
@@ -11,8 +11,6 @@ export const PAYMENT_METHOD = Object.freeze({
 });
 export const PAYMENT_METHODS = Object.values(PAYMENT_METHOD);
 export const SIGNATURE_STATUSES = ["PENDING", "SIGNED", "FAILED"];
-
-export const newReceiptToken = () => randomBytes(16).toString("hex");
 
 // The TSE's Kassenbeleg transaction for this payment (ADR-0003), or for a
 // Refund (ADR-0012). It is signed after the reply (ADR-0005), so it starts
@@ -86,7 +84,7 @@ const paymentSchema = new Schema(
     paidAt: { type: Date, required: true },
     paidBy: { type: Schema.Types.ObjectId, ref: "Employee" },
     clientPaymentId: { type: String, required: true },
-    receiptToken: { type: String, required: true, default: newReceiptToken },
+    receiptToken: { type: String, required: true, default: newLinkToken },
     // What a Pickup's payment paid for. Its order can change afterwards by a
     // Refund, which the Receipt and the signature must not follow (ADR-0012).
     // Absent for a table: a paid bill there never changes.

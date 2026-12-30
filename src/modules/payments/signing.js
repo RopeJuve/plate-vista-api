@@ -1,4 +1,4 @@
-import { logger } from "../../shared/logger.js";
+import { captureException, logger } from "../../shared/logger.js";
 import { postToRender, runsOnVercel } from "../../shared/renderChannel.js";
 import { signLater } from "../tse/signing.service.js";
 
@@ -24,3 +24,14 @@ export const signing = {
 };
 
 export const requestSigning = (target) => signing.requestSigning(target);
+
+// Asks for a signature once the record is committed. It stands either way: a
+// failure is only logged, and the sweep signs what was missed (ADR-0005).
+export const askToSign = async ({ restaurantId }, target) => {
+  try {
+    await requestSigning(target);
+  } catch (error) {
+    logger.error({ restaurantId: String(restaurantId), kind: target.kind, id: String(target.id), err: error }, "signing request failed");
+    captureException(error);
+  }
+};

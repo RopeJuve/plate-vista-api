@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import Payment, { SIGNATURE_STATUSES } from "../payments/payment.model.js";
 import Refund from "../payments/refund.model.js";
+import { findSignableRefunds, isPaymentUnsigned } from "../payments/refundSignature.js";
 import { paidLinesOf } from "../payments/paidLines.js";
 import { findDueOrders, isOrderSigned, resetFailedOrder, signOrder } from "../ordering/order.signing.js";
 import { centsToDecimal, centsToNegativeDecimal, totalsByVat } from "../payments/money.js";
@@ -100,18 +101,58 @@ const claim = (model, id) => {
       "tse.retryCount": { $not: { $gte: MAX_AUTO_RETRIES } },
       $or: [{ "tse.lockedUntil": null }, { "tse.lockedUntil": { $lt: now } }],
     },
-    { $set: { "tse.lockedUntil": new Date(now.getTime() + LOCK_MS) } },
+    { $set: { "tse.lockedUntil": new Date(now.getTime() + LOCK_MS) }, $unset: { "tse.waitsForPayment": 1 } },
     { new: true }
   )
     .setOptions({ skipTenant: true })
     .lean();
 };
 
+// Whether a refund has to wait for its payment's signature, and if so, says so
+// on it. It is not claimed and nothing counts as a failed attempt.
+const waitsForPayment = async (refundId) => {
+  const refund = await Refund.findById(refundId).select("restaurantId paymentId").setOptions({ skipTenant: true }).lean();
+  if (!refund || !(await isPaymentUnsigned(refund))) return false;
+  const marked = await Refund.findOneAndUpdate(
+    {
+      _id: refund._id,
+      restaurantId: refund.restaurantId,
+      "tse.status": { $in: SIGNABLE },
+      "tse.waitsForPayment": { $ne: true },
+    },
+    { $set: { "tse.waitsForPayment": true } },
+    { new: true }
+  ).lean();
+  if (marked) publishRefundUpdated(marked);
+  return true;
+};
+
+// The payment is signed: so are the refunds that waited for it, oldest first.
+// One that is missed here, or fails, is the sweep's.
+const signWaitingRefunds = async ({ _id: paymentId, restaurantId }) => {
+  try {
+    const waiting = await Refund.find({ restaurantId, paymentId, "tse.waitsForPayment": true }).sort({ refundedAt: 1 }).select("_id").lean();
+    for (const refund of waiting) await signRecord(SIGN_KINDS.REFUND, refund._id);
+  } catch (error) {
+    logger.error({ restaurantId: String(restaurantId), paymentId: String(paymentId), err: error }, "signing the refunds of a payment crashed");
+    captureException(error);
+  }
+};
+
+// Signs one payment or refund, and after a payment the refunds that waited for
+// it. Returns what signRecord returns; null also for a refund that has to wait.
+const signKassenbeleg = async (kind, id) => {
+  if (kind === SIGN_KINDS.REFUND && (await waitsForPayment(id))) return null;
+  const record = await signRecord(kind, id);
+  if (kind === SIGN_KINDS.PAYMENT && record?.tse?.status === "SIGNED") await signWaitingRefunds(record);
+  return record;
+};
+
 // Signs one payment or refund. Returns its stored state afterwards, or null
 // when it was not there to sign (signed already, another signer has it, past
 // the retry limit, or the lock ran out before we could save).
 // fiskaly errors are recorded on it, never thrown.
-const signKassenbeleg = async (kind, id) => {
+const signRecord = async (kind, id) => {
   const { model, what, schema: schemaOf, onSigned, onFailed } = KASSENBELEGE[kind];
   const record = await claim(model, id);
   if (!record) return null;
@@ -230,21 +271,22 @@ export const signLater = (target) => {
   });
 };
 
-// The payments (or refunds) the sweep should try now: waiting or failed, due,
-// and not past the automatic retry limit. Across restaurants.
-const findDueKassenbelege = (kind, { now = new Date(), limit = 50, maxRetries = MAX_AUTO_RETRIES } = {}) =>
-  KASSENBELEGE[kind].model.find({
-    "tse.status": { $in: SIGNABLE },
-    "tse.retryCount": { $not: { $gte: maxRetries } },
-    $or: [{ "tse.nextAttemptAt": null }, { "tse.nextAttemptAt": { $lte: now } }],
-  })
-    .sort({ "tse.nextAttemptAt": 1, createdAt: 1 })
+// What the sweep should try now: waiting or failed, due, and not past the
+// automatic retry limit. Across restaurants.
+const dueAt = (now, maxRetries) => ({
+  "tse.status": { $in: SIGNABLE },
+  "tse.retryCount": { $not: { $gte: maxRetries } },
+  $or: [{ "tse.nextAttemptAt": null }, { "tse.nextAttemptAt": { $lte: now } }],
+});
+const LONGEST_DUE_FIRST = { "tse.nextAttemptAt": 1, createdAt: 1 };
+
+export const findDuePayments = ({ now = new Date(), limit = 50, maxRetries = MAX_AUTO_RETRIES } = {}) =>
+  Payment.find(dueAt(now, maxRetries))
+    .sort(LONGEST_DUE_FIRST)
     .limit(limit)
     .select("_id")
     .setOptions({ skipTenant: true })
     .lean();
-
-export const findDuePayments = (query) => findDueKassenbelege(SIGN_KINDS.PAYMENT, query);
 
 // Everything the sweep should sign now, payments first, then refunds, then
 // orders, at most `limit` together.
@@ -252,7 +294,7 @@ export const findDueSignatures = async ({ now = new Date(), limit = 50, maxRetri
   const payments = await findDuePayments({ now, limit, maxRetries });
   const refunds =
     payments.length < limit
-      ? await findDueKassenbelege(SIGN_KINDS.REFUND, { now, limit: limit - payments.length, maxRetries })
+      ? await findSignableRefunds({ due: dueAt(now, maxRetries), sort: LONGEST_DUE_FIRST, limit: limit - payments.length })
       : [];
   const room = limit - payments.length - refunds.length;
   const orders = room > 0 ? await findDueOrders({ now, limit: room, maxRetries }) : [];

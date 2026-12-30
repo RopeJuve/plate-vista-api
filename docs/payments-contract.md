@@ -12,7 +12,7 @@ Background:
 - [ADR-0012: A Refund is its own signed record](adr/0012-a-refund-is-its-own-signed-record.md)
 - [`GLOSSARY.md` → Paying](../GLOSSARY.md#paying): Bill, Payment, Refund, Receipt, TSE, VAT Rate
 
-The realtime part is in [`src/realtime/PROTOCOL.md`](../src/realtime/PROTOCOL.md) as v2.3, v2.5 for online payments, and v2.7 for card reader payments.
+The realtime part is in [`src/realtime/PROTOCOL.md`](../src/realtime/PROTOCOL.md) as v2.3, v2.5 for online payments, v2.7 for card reader payments, and v2.8 for Pickups and Refunds.
 
 **Change rule:** this document is the contract between the API and `RopeJuve/plate-vista-react`. Any change to it (a path, a field, an error code, an event) is made here first, in its own commit, before the code that implements it, and the change is announced with a comment on every affected React issue.
 
@@ -100,6 +100,7 @@ RestaurantSettings = {
 | `TABLES_IN_USE` | 409 | switching tables off while a table session is live |
 | `TABLES_DISABLED` | 409 | scanning a table's QR code, or staff ordering on a table, while tables are off |
 | `PICKUP_DISABLED` | 409 | staff entering a counter order (#155), or a guest starting an online Pickup (#157), while pickup is off; Pickups already placed continue |
+| `PICKUP_UNAVAILABLE` | 409 | (#152) staff entering a counter order, or a guest starting an online Pickup, while the server cannot take Pickups: its database still has the index from before Pickups (`README.md` → Migrations). Nothing the restaurant can change; tables work, and so do Pickups already placed. It ends by itself once the migration ran |
 | `ONLINE_PICKUP_PAUSED` | 409 | a guest starting an online Pickup while `onlinePickupPaused` is on (#160) |
 | `RESTAURANT_CLOSED` | 409 | a guest starting an online Pickup outside Opening Hours (#160); `details.nextOpensAt` |
 
@@ -175,13 +176,14 @@ A Pickup's order is **held** until it is paid (see [`PROTOCOL.md` → Pickups](.
 - Recording the Payment, whatever its method, **releases** the order in the same transaction: the Pickup Number is assigned, the items sold are counted, and the order and the Payment wait for their signatures. If any of it fails, nothing is recorded.
 - For a Pickup, the `201` and `200` of `POST /sessions/:id/payments` have `pickupNumber: number` next to the `Payment` fields: the number to tell the guest. A table's have no such field. A replay answers with the same number and releases nothing again.
 - A payment and a discard at the same moment never both succeed: the later one gets `SESSION_CLOSED` or `BILL_PAID`. A payment racing an edit gets `BILL_CHANGED` when the total changed.
-- The Pickup closes by itself once every ticket that is not cancelled is `served`; nobody has to call `/close`.
+- The Pickup closes by itself once every ticket that is not cancelled is `served`; nobody has to call `/close`, and while a ticket is unfinished it is refused with `PICKUP_IN_PROGRESS` (#152).
+- A counter order that costs nothing is refused with `BILL_EMPTY` when it is entered or edited (#152), as an online one is when it starts.
 - An unpaid Pickup is ended by discarding its order (`order.cancel`). `/close` on it is `BILL_UNPAID`; an owner or admin giving an `unpaidReason` discards it.
 
 **On a Card Reader (#156)** a held Pickup is paid like a table's bill (see [Card reader payments](#card-reader-payments-stripe-terminal)), with the same requests, answers and events:
 
 - Sending it to the reader releases nothing. Only the captured payment does, once, however often Stripe reports it: `pickup.updated` with the `pickupNumber`, `order.created`, then `bill.paid`.
-- While the reader waits, `order.update` and `order.cancel` of the held order are `BILL_FROZEN`; cancel the card reader payment first. Staff can still record cash or Card Terminal, which ends it, and an owner or admin can close with an `unpaidReason`, which discards the Pickup.
+- While the reader waits, `order.update` and `order.cancel` of the held order are `BILL_FROZEN`; cancel the card reader payment first. Staff can still record cash or Card Terminal, which ends it, and an owner or admin can close with an `unpaidReason`, which discards the Pickup. If the card already went through, the Payment is recorded and the close answers `PICKUP_IN_PROGRESS`: the order was just released.
 - A decline, a cancel or an expiry opens the bill again with the order still held, so it can be retried, changed, paid another way or discarded. After a change, Retry needs the new total.
 - A card that goes through for a Pickup that was discarded meanwhile is released, never charged.
 
@@ -200,11 +202,13 @@ GET  /r/:slug/pickup
 
 POST /r/:slug/pickups  { clientOrderId: uuid, guestName: string, items: [{ productId, quantity, notes? }] }
   -> 201 PickupCheckout                   started; send the browser to url (Stripe)
-  -> 200 PickupCheckout                   the same clientOrderId again: the same Pickup, never a second one
+  -> 200 PickupCheckout                   the same clientOrderId again: the same Pickup, never a second one;
+                                          paid: true also when Stripe took the payment and its webhook is still to come (#152)
   -> 400 VALIDATION { fields }            guestName is required, 1–60 characters after trimming; items as in order.create;
                                           clientOrderId already used by another kind of order
   -> 404 NOT_FOUND                        unknown slug, or the restaurant is inactive
   -> 409 PICKUP_DISABLED                  the restaurant does not offer pickup
+  -> 409 PICKUP_UNAVAILABLE               the server cannot take Pickups at the moment (#152); nothing was started or paid
   -> 409 ONLINE_PICKUP_PAUSED             the restaurant paused online Pickups (#160)
   -> 409 RESTAURANT_CLOSED { nextOpensAt }   outside its Opening Hours (#160); nextOpensAt as in PickupAvailability
   -> 409 OUT_OF_STOCK { productIds }      every item that is sold out or no longer on the menu
@@ -219,7 +223,7 @@ POST /r/:slug/pickups  { clientOrderId: uuid, guestName: string, items: [{ produ
 ```ts
 PickupAvailability = {
   available: bool,
-  reason: 'PICKUP_DISABLED' | 'ONLINE_PAYMENT_UNAVAILABLE' | 'ONLINE_PICKUP_PAUSED' | 'RESTAURANT_CLOSED' | null,
+  reason: 'PICKUP_DISABLED' | 'PICKUP_UNAVAILABLE' | 'ONLINE_PAYMENT_UNAVAILABLE' | 'ONLINE_PICKUP_PAUSED' | 'RESTAURANT_CLOSED' | null,
                                 // the first that applies, in this order; null when available. More reasons may follow.
   nextOpensAt: string | null,   // (#160) when the restaurant next opens; only with RESTAURANT_CLOSED, null otherwise
 }
@@ -234,14 +238,16 @@ PickupCheckout = {
 ```
 
 - **Prices come from the menu.** A price in the request is ignored. Show `totalCents` if it differs from the cart's.
-- **One `clientOrderId` per attempt.** Repeat it after a double tap, a lost connection or a `502`: it answers the same checkout, or starts Stripe's again if that never finished. The items and name of a repeat are not read, so a changed cart needs a new `clientOrderId`.
+- **One `clientOrderId` per attempt.** Repeat it after a double tap, a lost connection or a `502`: it answers the same checkout, or starts Stripe's again if that never finished. Stripe is asked how that checkout stands (#152): one the guest has finished is never handed out again, but answers `paid: true`, or `BILL_PAYING_ONLINE` while the payment is processed. If Stripe can't be asked, the answer is the same `url`; a finished checkout can't be paid twice there. The items and name of a repeat are not read, so a changed cart needs a new `clientOrderId`.
 - **Back from Stripe.** Both addresses are the Pickup's status page: `${GUEST_APP_URL}/r/:slug/pickup/:pickupToken?payment=return` after paying, `...?payment=cancelled` after going back. On `cancelled`, call `POST /pickups/:pickupToken/cancel` (Following a Pickup, below) and follow its answer.
 - **Paid** means Stripe's webhook recorded the Payment, on the restaurant's own Payout Account, with a Receipt, in the same way as at a table. That releases the order, once, however often or concurrently Stripe reports it (Paying a Pickup, above).
 - **Until then it is invisible to staff:** not on the board, in events, order history, statistics or items-sold counts, not signed, without a Pickup Number; every `/sessions/:id/…` route answers staff `404` for it.
 - **Abandoned (#158).** A Pickup that is not paid closes when the guest cancels it, when its checkout expires, or when a delayed payment fails. A sweep closes the expired ones where the other jobs run (`ENABLE_JOBS=true`, within a minute), so it needs neither the guest nor Stripe's webhook. It is never opened again: trying again is a new Pickup with a new `clientOrderId`.
 - **The payment is checked first.** A Pickup closes only once Stripe says its checkout can no longer be paid. If the guest has paid, that Payment is recorded and the order released instead. If Stripe can't be asked, the Pickup stays as it is and is tried again.
-- **Delayed payment methods:** while Stripe says the payment is processing, the Pickup waits, also past `expiresAt`. It is released when the payment succeeds and abandoned when it fails.
+- **Delayed payment methods:** while Stripe says the payment is processing, the Pickup waits, also past `expiresAt`. It is released when the payment succeeds and abandoned when it fails. Should Stripe's event about the failure never arrive, the Pickup is abandoned when the guest cancels or, once `expiresAt` has passed, by the sweep, which both read the payment's own state from Stripe (#152); as long as Stripe can still complete it, it waits.
 - Money that still arrives for an abandoned Pickup is a [Late Payment](#late-payments-owner-admin) with reason `SESSION_CLOSED`: refunded in full, once, and it never releases the order.
+- One whose payment was given back as a Late Payment while it still waited (#152) is abandoned too, with its `latePaymentRefund`, as soon as its status is read, the guest cancels, Stripe repeats its event or the checkout expires.
+- **Paid but not releasable (#152).** If the server cannot release a paid Pickup, the money is not given back: the Pickup stays `awaiting_payment` and Stripe repeats its event until the release works.
 - An abandoned Pickup stays invisible to staff for good. Only the refund of a Late Payment shows, to staff and in the owner's list.
 - A checkout already started is honoured when pickup is switched off or paused, the restaurant closes, or an item sells out meanwhile.
 - **Opening Hours (#160)** are the Restaurant Profile's, in the restaurant's timezone. A range is open from its `open` up to, not including, its `close`; one that closes before it opens runs past midnight. A restaurant with no Opening Hours at all is never closed. On a day the clocks change, a range starts and ends the first time the clock shows that time or, when it is skipped, a later one. `nextOpensAt` is an instant: show it in the restaurant's timezone (`timezone` in `GET /r/:slug/profile`).
@@ -355,7 +361,8 @@ Refund = {
   createdAt,
   refundedAt: string | null,            // when it first became 'done', and so took effect; stays when it fails afterwards
   receiptToken,                         // its own; opens GET /refund-receipts/:receiptToken once 'done'
-  signature: { status: SignatureStatus } | null,   // null until it took effect: only then is it signed
+  signature: { status: SignatureStatus, waitsFor?: 'PAYMENT' } | null,   // null until it took effect: only then is it signed
+                                        // waitsFor (#152): only there while the signature waits for the Payment's own
   pendingReason: 'PROCESSING' | 'INSUFFICIENT_BALANCE' | 'UNCONFIRMED' | null,   // (#162) null unless 'pending'
   failure: { reason: RefundFailureReason, message, failedAt } | null,            // (#162) null unless 'failed'
 }
@@ -370,6 +377,7 @@ GuestRefund = Refund without reason, refundedBy, signature, pendingReason and fa
 
 - Without `lines` the request refunds the whole Bill: every item that is not refunded yet. With `lines` (#163) it refunds just those items and quantities, all of them or, when one cannot be, none. The server works the amount out from the prices and VAT Rates that were paid; an amount is never sent.
 - **What is left** of an item (#163) is its `quantity` minus the quantities in the `lines` of the bill's `refunds`, not counting a Refund that is `failed` with `refundedAt: null`. An order's `refundedQuantity` is not enough: it leaves out `pending` Refunds, which have their items reserved. The amount to show before confirming is the sum of `unitPriceCents` × quantity.
+- **Signed after its Payment** (#152): the TSE never gets a Refund's negative receipt before the positive one of its Payment. While the Payment is unsigned, `PENDING` or `FAILED`, the Refund's signature carries `waitsFor: 'PAYMENT'`; it is not tried, does not fail and is not in `GET /tse/failed` (the Payment is, if it failed). Once the Payment is signed, also by a retry from that list, the Refund is signed by itself and `refund.updated` tells it. A Payment recorded without any signature (before the TSE) holds nothing up. The Refund itself, its receipt and the tickets do not wait.
 - **Several partial Refunds** (#163) are allowed until nothing is left, each with its own amount, signatures and receipt. Together they never exceed what was paid, for an item or in total. Refunding the last items has the same result as one full Refund.
 - A Refund gives money back, so items that were free can be refunded together with others, but not alone.
 - `CASH` and `CARD_TERMINAL`: ask staff to confirm that the money was given back, then send the request. The Refund is `done` at once.
@@ -433,7 +441,10 @@ refund.updated  { refund: Refund }                                              
 ```
 POST /sessions/:id/close (existing)          -> 409 BILL_UNPAID when the bill is above 0 and unpaid
 POST /sessions/:id/close { unpaidReason }    owner/admin only: closes anyway, reason stored
+                                             -> 409 PICKUP_IN_PROGRESS a paid Pickup with a ticket that is not finished (#152)
 ```
+
+A paid **Pickup** closes by itself once every ticket is served or cancelled, or it is refunded in full. Until then `/close` answers `PICKUP_IN_PROGRESS`, whoever asks and with or without an `unpaidReason`: hand it over, or refund it. An unpaid Pickup is discarded as before (Paying a Pickup), and tables close as before, also with unfinished tickets.
 
 ## Receipt (public, no auth, rate-limited)
 

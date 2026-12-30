@@ -18,6 +18,7 @@ import {
 import { defaultVatRate } from "../categories/vatRates.js";
 import {
   cancelOrderSchema,
+  clientOrderIdTaken,
   createOrderSchema,
   statusOrderSchema,
   updateOrderSchema,
@@ -38,12 +39,14 @@ import {
   isSessionHidden,
   openPickup,
   publishPickupUpdated,
+  saveHeldOrder,
 } from "./pickup.service.js";
+import { forgetPickupReadiness, pickupUnavailable } from "./pickupReadiness.js";
 import { serializeOrder, serializeSession } from "./serialize.js";
 import { billLabelOf, findLabelSessions } from "./billLabel.js";
 import Payment from "../payments/payment.model.js";
 import { serializePayment } from "../payments/serialize.js";
-import { requestSigning } from "../payments/signing.js";
+import { askToSign } from "../payments/signing.js";
 import Restaurant from "../restaurants/restaurant.model.js";
 import { isTseActive } from "../tse/tse.service.js";
 import { correctionFor, dropsSignature } from "./order.signing.js";
@@ -234,15 +237,9 @@ const signatureChange = (before, after, { station } = {}) => {
   return { update: correction ? { $push: { tseCorrections: correction } } : {}, correction };
 };
 
-// Asks for the order's signature after the commit. The order stands either
-// way; the sweep picks it up (ADR-0005).
-const askToSign = async (ctx, orderId) => {
-  try {
-    await requestSigning({ kind: "ORDER", id: String(orderId) });
-  } catch (error) {
-    logger.error({ restaurantId: ctx.restaurantId, orderId: String(orderId), err: error }, "signing request failed");
-    captureException(error);
-  }
+// Paying is what sends a Pickup to the kitchen, and nobody can pay 0 €.
+const assertCostsSomething = ({ totalCents }) => {
+  if (totalCents === 0) throw new AppError("BILL_EMPTY", "This pickup costs nothing, so it can't be paid; add an item with a price");
 };
 
 const findExisting = async (restaurantId, clientOrderId) =>
@@ -252,8 +249,7 @@ const findExisting = async (restaurantId, clientOrderId) =>
 // online Pickup's is not told, only that the id is taken.
 const replayOf = async (ctx, existing) => {
   if (existing.held && (await isSessionHidden(ctx.restaurantId, existing.sessionId))) {
-    const message = "clientOrderId was used for another order";
-    throw new AppError("VALIDATION", message, 400, { fields: { clientOrderId: message } });
+    throw clientOrderIdTaken();
   }
   return { order: serializeOrder(existing), replayed: true };
 };
@@ -283,9 +279,20 @@ export const createOrder = async (ctx, input) => {
             openedMeta = { session, tableNumber: resolved.tableNumber };
           }
           const priced = await priceItems(ctx.restaurantId, payload.items, mongoSession);
-          // A Pickup's order counts and is signed once it is paid (releaseHeldOrder).
-          const held = isPickup(session);
           const byEmployeeId = ctx.actor?.type === "employee" ? ctx.actor.id : null;
+          if (isPickup(session)) {
+            assertCostsSomething(priced);
+            const held = await saveHeldOrder({
+              restaurantId: ctx.restaurantId,
+              sessionId: session._id,
+              clientOrderId: payload.clientOrderId,
+              priced,
+              byEmployeeId,
+              mongoSession,
+            });
+            await touchOpenSession(ctx.restaurantId, session._id, mongoSession);
+            return held;
+          }
           const [order] = await Order.create(
             [
               {
@@ -303,18 +310,16 @@ export const createOrder = async (ctx, input) => {
                 status: "pending",
                 rev: 1,
                 statusHistory: [{ status: "pending", at: new Date(), byEmployeeId }],
-                ...(held ? { held } : await signatureFor(ctx.restaurantId, mongoSession)),
+                ...(await signatureFor(ctx.restaurantId, mongoSession)),
               },
             ],
             { session: mongoSession }
           );
-          if (!held) {
-            await stock.adjust(
-              priced.items.map((item) => ({ productId: item.productId, delta: item.quantity })),
-              ctx.restaurantId,
-              mongoSession
-            );
-          }
+          await stock.adjust(
+            priced.items.map((item) => ({ productId: item.productId, delta: item.quantity })),
+            ctx.restaurantId,
+            mongoSession
+          );
           if (stock.afterSave) await stock.afterSave();
           await touchOpenSession(ctx.restaurantId, session._id, mongoSession);
           return order;
@@ -325,6 +330,11 @@ export const createOrder = async (ctx, input) => {
         if (dup === "clientOrderId" || dup === "unknown") {
           const again = await findExisting(ctx.restaurantId, payload.clientOrderId);
           if (again) return await replayOf(ctx, again);
+        }
+        if (dup === "tableId" && payload.pickup) {
+          // A Pickup has no table: only the old index can have refused it.
+          forgetPickupReadiness();
+          throw pickupUnavailable();
         }
         if (dup === "tableId" && attempt < 2) continue;
         throw error;
@@ -339,7 +349,7 @@ export const createOrder = async (ctx, input) => {
       });
     }
     if (!saved.held) publishOrder(ctx.restaurantId, order.sessionId, "order.created", { order });
-    if (saved.tse) await askToSign(ctx, saved._id);
+    if (saved.tse) await askToSign(ctx, { kind: "ORDER", id: String(saved._id) });
     return { order, replayed: false };
   } catch (error) {
     logFailure(ctx, sessionId, error);
@@ -398,6 +408,7 @@ export const updateOrder = async (ctx, input) => {
         );
       }
       const priced = await priceItems(ctx.restaurantId, payload.items, mongoSession);
+      if (current.held) assertCostsSomething(priced);
       const previous = quantityMap(current.items, "productId");
       const next = quantityMap(priced.items, "productId");
       const productIds = new Set([...previous.keys(), ...next.keys()]);
@@ -435,7 +446,7 @@ export const updateOrder = async (ctx, input) => {
     const dto = serializeOrder(order);
     if (pickup) publishPickupUpdated(ctx.restaurantId, pickup, { heldOrder: order });
     else publishOrder(ctx.restaurantId, dto.sessionId, "order.updated", { order: dto });
-    if (corrected) await askToSign(ctx, order._id);
+    if (corrected) await askToSign(ctx, { kind: "ORDER", id: String(order._id) });
     return { order: dto };
   } catch (error) {
     logFailure(ctx, sessionId, error);
@@ -646,7 +657,7 @@ export const cancelOrder = async (ctx, input) => {
       ...statusChange(dto, payload.station),
       reason: payload.reason || "",
     });
-    if (corrected) await askToSign(ctx, order._id);
+    if (corrected) await askToSign(ctx, { kind: "ORDER", id: String(order._id) });
     return { order: dto };
   } catch (error) {
     logFailure(ctx, sessionId, error);

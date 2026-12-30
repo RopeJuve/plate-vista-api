@@ -3,6 +3,7 @@
 // restaurants, like a receipt's.
 import Order from "./order.model.js";
 import TableSession from "./session.model.js";
+import { isPaidPickup } from "./pickup.service.js";
 import { ticketsOf } from "./tickets.js";
 import { reconcileOnlinePayment } from "../payments/onlinePayment.service.js";
 import { latePaymentRefundOf } from "../payments/latePayment.service.js";
@@ -25,9 +26,6 @@ export const findByToken = async (pickupToken) => {
   return session;
 };
 
-// A Pickup gets its number in the transaction that records its Payment.
-const isPaid = (session) => session.pickup.number != null;
-
 // The guest may be back from Stripe before its webhook. When Stripe cannot be
 // asked, the Pickup still waits for its payment and the guest reads again.
 const recordIfPaid = async ({ restaurantId, _id }) => {
@@ -41,7 +39,7 @@ const recordIfPaid = async ({ restaurantId, _id }) => {
 };
 
 const statusOf = (session, order) => {
-  if (isPaid(session)) return order.status;
+  if (isPaidPickup(session)) return order.status;
   return session.status === "paying" ? "awaiting_payment" : "abandoned";
 };
 

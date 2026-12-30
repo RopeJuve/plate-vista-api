@@ -19,6 +19,8 @@
 //   fake.completeCheckoutSession(id);                     // the guest paid: expiring it now fails as Stripe does
 //   fake.completeCheckoutSession(id, { type: "paypal" }); // ... with these payment_method_details (default: a Visa card)
 //   fake.processCheckoutSession(id);                      // the guest finished Checkout with a delayed method (a bank debit): complete, still unpaid
+//   fake.failDelayedPayment(id);                         // ... and that delayed payment failed: the PaymentIntent says so, the Checkout Session looks the same
+//   fake.changeCheckoutIntent(id, { status: "requires_action" }); // the PaymentIntent of a finished Checkout Session, as Stripe has it now
 //   fake.pairingCode({ deviceType: "stripe_s700" });     // a code a real reader shows on screen; returns it
 //   fake.setReaderStatus(readerId, "offline");           // what the reader reports to Stripe now
 //   fake.readersOn(stripeAccount);                       // readers Stripe has registered on that account
@@ -303,6 +305,7 @@ export const createFakeStripe = () => {
         payment_intent: {
           id: `pi_${suffix}`,
           object: "payment_intent",
+          status: "succeeded",
           application_fee_amount: checkouts.get(id).application_fee_amount,
           latest_charge: {
             id: `ch_${suffix}`,
@@ -321,8 +324,17 @@ export const createFakeStripe = () => {
       Object.assign(checkouts.get(id), {
         status: "complete",
         payment_status: "unpaid",
-        payment_intent: { id: `pi_${randomBytes(8).toString("hex")}`, object: "payment_intent", latest_charge: null },
+        payment_intent: { id: `pi_${randomBytes(8).toString("hex")}`, object: "payment_intent", status: "processing", latest_charge: null },
       });
+    },
+    failDelayedPayment(id) {
+      this.changeCheckoutIntent(id, {
+        status: "requires_payment_method",
+        last_payment_error: { type: "card_error", code: "payment_intent_payment_attempt_failed", message: "The payment failed." },
+      });
+    },
+    changeCheckoutIntent(id, fields) {
+      Object.assign(checkouts.get(id).payment_intent, fields);
     },
     failNext(op) {
       failing.add(op);
@@ -442,9 +454,12 @@ export const createFakeStripe = () => {
           maybeFail("checkout.sessions.retrieve");
           const { stripeAccount, application_fee_amount, ...session } = checkoutSession(id, options.stripeAccount);
           // Stripe returns the PaymentIntent's id unless it is expanded.
-          const expanded = params?.expand?.includes("payment_intent.latest_charge");
-          if (session.payment_intent && !expanded) {
+          const expand = params?.expand ?? [];
+          if (session.payment_intent && !expand.some((path) => path.startsWith("payment_intent"))) {
             return { ...session, payment_intent: session.payment_intent.id };
+          }
+          if (session.payment_intent && !expand.includes("payment_intent.latest_charge")) {
+            return { ...session, payment_intent: unexpanded(session.payment_intent) };
           }
           return structuredClone(session);
         },
@@ -705,7 +720,7 @@ export const createFakeStripe = () => {
         maybeFail("paymentIntents.retrieve");
         const checkout = [...checkouts.values()].find((found) => found.payment_intent?.id === id);
         if (checkout?.stripeAccount === options.stripeAccount) {
-          return unexpanded({ ...checkout.payment_intent, amount: checkout.amount_total, status: "succeeded" }, params);
+          return unexpanded({ ...checkout.payment_intent, amount: checkout.amount_total }, params);
         }
         return unexpanded(terminalObject(intents, "payment_intent", id, options.stripeAccount), params);
       },

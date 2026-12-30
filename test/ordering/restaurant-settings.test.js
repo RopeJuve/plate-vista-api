@@ -6,9 +6,6 @@ process.env.ALLOW_LEGACY_WS_TOKEN = "true";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { WebSocket } from "ws";
-import { MongoMemoryReplSet } from "mongodb-memory-server";
-import { connectToDatabase, disconnectDatabase } from "../../src/db/db.js";
 import { generateToken, hashPassword } from "../../src/shared/auth.js";
 import Restaurant from "../../src/modules/restaurants/restaurant.model.js";
 import Employee from "../../src/modules/staff/employee.model.js";
@@ -16,42 +13,18 @@ import Table from "../../src/modules/tables/table.model.js";
 import MenuItem from "../../src/modules/menu/menuItem.model.js";
 import Category from "../../src/modules/categories/category.model.js";
 import TableSession from "../../src/modules/ordering/session.model.js";
+import { connectSocket, startServer } from "../support/orderingServer.js";
 
 const RESTAURANT_DEFAULTS = { type: "restaurant", tablesEnabled: true, pickupEnabled: false, onlinePickupPaused: false };
 const IMBISS_DEFAULTS = { type: "imbiss", tablesEnabled: false, pickupEnabled: true, onlinePickupPaused: false };
 
-let replset;
+let live;
 let app;
 let request;
-let server;
-let sockets;
 let port;
 let passwordHash;
 
-const waitFor = async (messages, predicate, timeout = 5000) => {
-  const start = Date.now();
-  while (Date.now() - start < timeout) {
-    const found = messages.find(predicate);
-    if (found) return found;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  throw new Error(`timed out; messages=${JSON.stringify(messages)}`);
-};
-
-const connect = (token) =>
-  new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(token)}`);
-    const messages = [];
-    ws.on("message", (buf) => messages.push(JSON.parse(buf.toString())));
-    ws.on("open", () => resolve({ ws, messages }));
-    ws.on("error", reject);
-  });
-
-const ask = async (client, type, payload) => {
-  const requestId = randomUUID();
-  client.ws.send(JSON.stringify({ type, requestId, payload }));
-  return waitFor(client.messages, (message) => message.type === "ack" && message.requestId === requestId);
-};
+const connect = (token) => connectSocket(port, token);
 
 const api = (token) => (method, path, body) => {
   const req = request(app)[method](`/api/v1${path}`).set("Authorization", `Bearer ${token}`);
@@ -134,28 +107,12 @@ const change = (token, body) => api(token)("patch", "/restaurant/settings", body
 const boardOf = async (token) => (await api(token)("get", "/staff/board")).body;
 
 test.before(async () => {
-  replset = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
-  process.env.MONGO_DB_URL = replset.getUri();
-  await connectToDatabase();
-  // Collections and indexes exist before the first transaction needs them.
-  await Promise.all([TableSession.init(), Table.init(), Restaurant.init()]);
-  ({ default: request } = await import("supertest"));
-  ({ default: app } = await import("../../src/app.js"));
+  live = await startServer([TableSession, Table, Restaurant]);
+  ({ app, request, port } = live);
   passwordHash = await hashPassword("supersecret1");
-  server = app.listen(0);
-  await new Promise((resolve) => server.once("listening", resolve));
-  port = server.address().port;
-  const { attachWebSocket } = await import("../../src/realtime/wsServer.js");
-  sockets = attachWebSocket(server);
 }, { timeout: 180000 });
 
-test.after(async () => {
-  for (const client of sockets?.clients || []) client.terminate();
-  if (sockets) await new Promise((resolve) => sockets.close(() => resolve()));
-  if (server) await new Promise((resolve) => server.close(() => resolve()));
-  await disconnectDatabase();
-  await replset?.stop();
-});
+test.after(() => live?.stop());
 
 test("registering without a type, or as a Restaurant, starts with tables on and pickup off", async () => {
   for (const fields of [{}, { type: "restaurant" }]) {
@@ -319,7 +276,7 @@ test("with tables off, staff cannot open a table by ordering on it", async () =>
   assert.equal((await change(owner, { tablesEnabled: false })).status, 200);
   const staff = await connect(bar);
 
-  const ack = await ask(staff, "order.create", orderOn(tables[0]));
+  const ack = await staff.ask("order.create", orderOn(tables[0]));
 
   assert.equal(ack.ok, false);
   assert.equal(ack.error.code, "TABLES_DISABLED");
@@ -328,7 +285,7 @@ test("with tables off, staff cannot open a table by ordering on it", async () =>
   assert.deepEqual(board.orders, []);
 
   assert.equal((await change(owner, { tablesEnabled: true })).status, 200);
-  assert.equal((await ask(staff, "order.create", orderOn(tables[0]))).ok, true);
+  assert.equal((await staff.ask("order.create", orderOn(tables[0]))).ok, true);
 });
 
 test("a table opening while tables are switched off never ends up open with tables off", async () => {
@@ -338,13 +295,13 @@ test("a table opening while tables are switched off never ends up open with tabl
     const [switched, scanned, ordered] = await Promise.all([
       change(owner, { tablesEnabled: false }),
       scan(tables[0]),
-      ask(staff, "order.create", orderOn(tables[1])),
+      staff.ask("order.create", orderOn(tables[1])),
     ]);
     const opened = (await boardOf(owner)).sessions.length;
     assert.equal(opened, (scanned.status === 200 ? 1 : 0) + (ordered.ok ? 1 : 0));
     if (switched.status === 200) assert.equal(opened, 0);
     else assert.equal(switched.body.code, "TABLES_IN_USE");
-    staff.ws.close();
+    staff.close();
   }
 });
 

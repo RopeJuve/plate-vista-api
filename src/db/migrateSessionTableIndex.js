@@ -1,7 +1,6 @@
 import mongoose from "mongoose";
+import { findOldSessionTableIndexes } from "../modules/ordering/pickupReadiness.js";
 import TableSession, { OPEN_SESSION_PER_TABLE_INDEX } from "../modules/ordering/session.model.js";
-
-const isUniqueOnTable = ({ key, unique }) => unique && Object.keys(key).join() === "tableId";
 
 // One open session per table was once enforced by an index that also counted
 // every open session without a table as the same table, so a restaurant could
@@ -13,7 +12,7 @@ export const migrateSessionTableIndex = async () => {
   const sessions = mongoose.connection.db.collection(TableSession.collection.name);
   const { fields, options } = OPEN_SESSION_PER_TABLE_INDEX;
   await sessions.createIndex(fields, options);
-  const old = (await sessions.indexes()).filter((index) => isUniqueOnTable(index) && index.name !== options.name);
-  for (const { name } of old) await sessions.dropIndex(name);
-  return { replacedIndexes: old.map((index) => index.name) };
+  const old = await findOldSessionTableIndexes();
+  for (const name of old) await sessions.dropIndex(name);
+  return { replacedIndexes: old };
 };

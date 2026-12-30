@@ -1,5 +1,5 @@
 // The limiter of a Pickup's status page, exactly: 120 requests a minute per
-// IP, over both of its routes. Malformed tokens are rejected before any
+// IP, over all of its routes. Malformed tokens are rejected before any
 // database read, so this needs no database.
 import test from "node:test";
 import assert from "node:assert/strict";

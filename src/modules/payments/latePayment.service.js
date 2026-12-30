@@ -13,7 +13,7 @@ const isDuplicateKey = (error) => error?.code === 11000;
 
 // `session` is the bill's, read now: a Pickup may be paid, and so get its
 // number, after its Late Payment was refunded.
-export const serializeRefund = (refund, session) => ({
+const serializeLatePaymentRefund = (refund, session) => ({
   id: String(refund._id),
   sessionId: String(refund.sessionId),
   tableNumber: refund.tableNumber ?? null,
@@ -66,7 +66,7 @@ export const refundLatePayment = async ({ restaurantId, sessionId, checkout, str
     if (isDuplicateKey(error)) return null;
     throw error;
   }
-  const item = serializeRefund(refund, session);
+  const item = serializeLatePaymentRefund(refund, session);
   publishOnlinePaymentRefunded(restaurantId, item);
   return item;
 };
@@ -91,6 +91,6 @@ export const listOnlinePaymentRefunds = async (restaurantId, query) => {
   if (before) filter.refundedAt = { $lt: new Date(before) };
   const refunds = await OnlinePaymentRefund.find(filter).sort({ refundedAt: -1, _id: -1 }).limit(limit).lean();
   const sessions = await findLabelSessions(restaurantId, refunds.map((refund) => refund.sessionId));
-  const items = refunds.map((refund) => serializeRefund(refund, sessions.get(String(refund.sessionId))));
+  const items = refunds.map((refund) => serializeLatePaymentRefund(refund, sessions.get(String(refund.sessionId))));
   return { items, nextBefore: items.length === limit ? items[items.length - 1].refundedAt : null };
 };

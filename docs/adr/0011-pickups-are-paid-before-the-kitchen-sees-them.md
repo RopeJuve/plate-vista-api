@@ -13,6 +13,6 @@ Recording the Payment releases the Order in the same transaction, whatever the p
 ## Consequences
 
 - Whatever reads Orders as placed ones must leave held ones out. A held counter Order is shown to staff as waiting for payment; a held online Order is not shown to them at all.
-- Orders otherwise change only through the WebSocket. An online guest has no token yet, so placing a Pickup is one public HTTP request: it prices the items, saves the held Order and freezes its Bill in one transaction, then asks Stripe for the Checkout Session.
+- Staff and guests at a table change Orders only through the WebSocket. Over HTTP an Order is placed by starting an online Pickup and discarded by cancelling one; paying a Pickup releases its Order, and a Refund (ADR-0012) takes items off it. An online guest has no token yet, so placing a Pickup is one public HTTP request: it prices the items, saves the held Order and freezes its Bill in one transaction, then asks Stripe for the Checkout Session.
 - A crash after that transaction leaves a frozen Bill that no one was sent to Stripe for. The same client-generated order id picks it up again, so the guest never has two.
 - The `Bestellung` is signed after the payment rather than before it. To be confirmed with a tax adviser before real sales.
