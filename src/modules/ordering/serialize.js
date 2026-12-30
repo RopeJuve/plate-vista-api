@@ -1,4 +1,5 @@
 import { SESSION_KIND } from "./session.model.js";
+import { namedBillLabelOf } from "./billLabel.js";
 import { serializePayment } from "../payments/serialize.js";
 import { ticketsOf } from "./tickets.js";
 import { toIso } from "../../shared/iso.js";
@@ -39,12 +40,9 @@ export const serializeSession = (session, tableNumber = null) => {
   const source = session?.toObject ? session.toObject() : session;
   return {
     _id: idOf(source._id),
-    // Sessions saved before there were kinds are all a table's.
-    kind: source.kind ?? SESSION_KIND.TABLE,
     tableId: idOf(source.tableId),
     tableNumber: tableNumber ?? source.tableNumber ?? null,
-    pickupNumber: source.pickup?.number ?? null,
-    guestName: source.pickup?.guestName ?? null,
+    ...namedBillLabelOf(source),
     status: source.status,
     openedAt: iso(source.openedAt),
     closedAt: iso(source.closedAt),

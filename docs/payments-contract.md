@@ -21,6 +21,15 @@ All paths are under `/api/v1`. The tenant comes from the auth token, like existi
 
 A bill can have no table (ADR-0010; the session's `kind` is `pickup`, see [`PROTOCOL.md` → Session](../src/realtime/PROTOCOL.md#session)). Every `tableNumber` below is then `null`, and a Receipt leaves it out.
 
+**Which bill it is (#156).** Every shape below with a `tableNumber` also says what the bill is for, so a screen can show "Table 4" or "Pickup 47":
+
+```ts
+kind: 'table' | 'pickup',
+pickupNumber: number | null,   // null for a table, and for a Pickup that was never paid
+```
+
+A Pickup gets its number with its Payment, so one that is still being paid, or was abandoned, has none. The staff shapes that can show such a Pickup (a Card Reader's `busyWith`, `CARD_READER_BUSY`, `bill.paymentFailed`, `OnlinePaymentRefund`) therefore also have `guestName: string | null`, the name the Pickup is for; `null` for a table or when none was given. `sessionId` always identifies it. `FailedSignature` already has a `kind` of its own, so there it is `billKind`. For tables only these fields are new.
+
 ## Enums
 
 ```ts
@@ -106,6 +115,8 @@ FailedSignature = {
   kind: 'PAYMENT' | 'ORDER',
   id,
   tableNumber: number | null,
+  billKind: 'table' | 'pickup',        // the bill's kind (#156); `kind` here is the signature's
+  pickupNumber: number | null,
   at,
   amountCents,
   error,
@@ -161,6 +172,15 @@ A Pickup's order is **held** until it is paid (see [`PROTOCOL.md` → Pickups](.
 - The Pickup closes by itself once every ticket that is not cancelled is `served`; nobody has to call `/close`.
 - An unpaid Pickup is ended by discarding its order (`order.cancel`). `/close` on it is `BILL_UNPAID`; an owner or admin giving an `unpaidReason` discards it.
 
+**On a Card Reader (#156)** a held Pickup is paid like a table's bill (see [Card reader payments](#card-reader-payments-stripe-terminal)), with the same requests, answers and events:
+
+- Sending it to the reader releases nothing. Only the captured payment does, once, however often Stripe reports it: `pickup.updated` with the `pickupNumber`, `order.created`, then `bill.paid`.
+- While the reader waits, `order.update` and `order.cancel` of the held order are `BILL_FROZEN`; cancel the card reader payment first. Staff can still record cash or Card Terminal, which ends it, and an owner or admin can close with an `unpaidReason`, which discards the Pickup.
+- A decline, a cancel or an expiry opens the bill again with the order still held, so it can be retried, changed, paid another way or discarded. After a change, Retry needs the new total.
+- A card that goes through for a Pickup that was discarded meanwhile is released, never charged.
+
+`GET /orders` and `GET /orders/:id` (staff) give each `Order` with `kind` and `pickupNumber` added; the table is still its `tableId`. Orders on the board and in events don't have them: their session does.
+
 A held order, and one that was discarded, is not in `GET /orders`, `GET /orders/:id`, `/statistics`, a menu item's items-sold count, the board's `recentlyClosed`, or anything the TSE signs.
 
 ## Closing a table
@@ -181,6 +201,8 @@ Receipt = {
   restaurant: { name, legalName, address, taxNumber?, vatId? },
   receiptNumber: number | null,        // the TSE transaction number (ADR-0007); null until the payment is signed
   tableNumber?,                        // absent when the bill has no table
+  kind: 'table' | 'pickup',            // (#156)
+  pickupNumber: number | null,         // a Pickup's number, next to the receiptNumber and never in its place
   servicePeriod: { start, end },       // first order not wholly cancelled → paidAt
   lines: [{ title, quantity, unitPriceCents, lineTotalCents, vatRate }],  // merged by item + unit price + VAT rate across the bill (a rate change mid-visit gives two lines, each taxed right)
   totalsByVat: [{ vatRate, netCents, vatCents, grossCents }],
@@ -296,6 +318,9 @@ OnlinePaymentRefund = {
   id,
   sessionId,
   tableNumber: number | null,
+  kind: 'table' | 'pickup',            // (#156)
+  pickupNumber: number | null,         // null when the Pickup was never paid
+  guestName: string | null,
   amountCents,
   reason: 'BILL_ALREADY_PAID' | 'BILL_NOT_FROZEN' | 'SESSION_CLOSED',
   refundedAt,
@@ -347,7 +372,7 @@ CardReader = {
   serialNumber,
   status: 'online' | 'offline',         // as Stripe last reported it, at most 30 s old
   simulated: bool,                      // a Simulated Reader (test mode only)
-  busyWith: { sessionId, tableNumber: number | null } | null,   // the bill whose card reader payment it is taking now
+  busyWith: { sessionId, tableNumber: number | null, kind: 'table' | 'pickup', pickupNumber: number | null, guestName: string | null } | null,   // the bill whose card reader payment it is taking now
   addedAt,
 }
 
@@ -403,7 +428,7 @@ POST   /restaurant/card-readers/simulated  { name }
   -> 502 PAYMENT_PROVIDER_ERROR
 DELETE /restaurant/card-readers/:id
   -> 204                                 removed here and at Stripe; the device can be registered again with a new code
-  -> 409 CARD_READER_BUSY { tableNumber: number | null }   it is taking a payment; cancel that first
+  -> 409 CARD_READER_BUSY { tableNumber, kind, pickupNumber, guestName }   it is taking a payment; cancel that first
   -> 404
   -> 502 PAYMENT_PROVIDER_ERROR          the reader stays
 ```
@@ -416,7 +441,7 @@ DELETE /restaurant/card-readers/:id
   "items": [
     { "id": "6650c0ffee0000000000a001", "name": "Bar", "deviceType": "stripe_s700", "serialNumber": "STRM26138003393", "status": "online", "simulated": false, "busyWith": null, "addedAt": "2026-11-20T09:12:00.000Z" },
     { "id": "6650c0ffee0000000000a002", "name": "Terrasse", "deviceType": "bbpos_wisepos_e", "serialNumber": "WSC513105011295", "status": "offline", "simulated": false, "busyWith": null, "addedAt": "2026-11-20T09:15:00.000Z" },
-    { "id": "6650c0ffee0000000000a003", "name": "Test reader", "deviceType": "simulated_wisepos_e", "serialNumber": "SIMULATED-1", "status": "online", "simulated": true, "busyWith": { "sessionId": "6650c0ffee0000000000b001", "tableNumber": 4 }, "addedAt": "2026-11-21T14:00:00.000Z" }
+    { "id": "6650c0ffee0000000000a003", "name": "Test reader", "deviceType": "simulated_wisepos_e", "serialNumber": "SIMULATED-1", "status": "online", "simulated": true, "busyWith": { "sessionId": "6650c0ffee0000000000b001", "tableNumber": 4, "kind": "table", "pickupNumber": null, "guestName": null }, "addedAt": "2026-11-21T14:00:00.000Z" }
   ],
   "testMode": true,
   "payoutAccountReady": true
@@ -435,7 +460,7 @@ DELETE /restaurant/card-readers/:id
 // 409
 { "code": "PAYOUT_ACCOUNT_NOT_READY", "message": "The Payout Account cannot take payments yet." }
 { "code": "SIMULATED_READER_LIVE_MODE", "message": "Simulated readers exist only in test mode." }
-{ "code": "CARD_READER_BUSY", "message": "The card reader is taking a payment.", "details": { "tableNumber": 4 } }
+{ "code": "CARD_READER_BUSY", "message": "The card reader is taking a payment.", "details": { "tableNumber": 4, "kind": "table", "pickupNumber": null, "guestName": null } }
 
 // 422
 { "code": "CARD_READER_CODE_INVALID", "message": "The registration code is invalid, expired or already used." }
@@ -519,7 +544,7 @@ POST /sessions/:id/card-reader-payment  { readerId, expectedTotalCents }
   -> 409 BILL_CHANGED { totalCents }
   -> 422 BILL_EMPTY
   -> 409 PAYMENT_IN_PROGRESS { kind: 'ONLINE' | 'CARD_READER', readerName: string | null }
-  -> 409 CARD_READER_BUSY { tableNumber: number | null }
+  -> 409 CARD_READER_BUSY { tableNumber, kind, pickupNumber, guestName }
   -> 409 CARD_READER_OFFLINE
   -> 409 CARD_READER_PAYMENT_UNAVAILABLE { reason: 'PAYOUT_ACCOUNT_NOT_READY' | 'TSE_NOT_ACTIVE' }
   -> 502 PAYMENT_PROVIDER_ERROR          the bill stays open
@@ -542,7 +567,8 @@ POST /sessions/:id/card-reader-payment/retry  { expectedTotalCents }
 // -> 200 the CardReaderPayment shown under Availability (IN_PROGRESS)
 
 // 409
-{ "code": "CARD_READER_BUSY", "message": "The card reader is taking another table's payment.", "details": { "tableNumber": 7 } }
+{ "code": "CARD_READER_BUSY", "message": "The card reader is taking another table's payment.", "details": { "tableNumber": 7, "kind": "table", "pickupNumber": null, "guestName": null } }
+{ "code": "CARD_READER_BUSY", "message": "The card reader is taking another bill's payment.", "details": { "tableNumber": null, "kind": "pickup", "pickupNumber": null, "guestName": "Ada" } }
 { "code": "PAYMENT_IN_PROGRESS", "message": "A payment is already in progress for this bill.", "details": { "kind": "ONLINE", "readerName": null } }
 { "code": "CARD_READER_PAYMENT_UNAVAILABLE", "message": "Card reader payments are not available.", "details": { "reason": "TSE_NOT_ACTIVE" } }
 
@@ -684,7 +710,7 @@ PaymentMethodSales = {
 | `BILL_CHANGED` | 409 | `expectedTotalCents` is not the bill's total; `details.totalCents` is |
 | `BILL_EMPTY` | 422 | starting or retrying when the total is 0 |
 | `PAYMENT_IN_PROGRESS` | 409 | starting while the bill is frozen for an online payment, or for a card reader payment on another reader; `details.kind`, `details.readerName` |
-| `CARD_READER_BUSY` | 409 | the reader is taking another bill's payment (`details.tableNumber`; `null` when that bill has no table, or the reader is busy with something outside Plate Vista), or removing a reader while it takes one |
+| `CARD_READER_BUSY` | 409 | the reader is taking another bill's payment (`details` has that bill's `tableNumber`, `kind`, `pickupNumber` and `guestName`; all four are `null` when the reader is busy with something outside Plate Vista), or removing a reader while it takes one |
 | `CARD_READER_OFFLINE` | 409 | starting or retrying on a reader Stripe reports offline |
 | `CARD_READER_PAYMENT_UNAVAILABLE` | 409 | starting or retrying while the Payout Account cannot take charges or the TSE is not active; `details.reason` |
 | `PAYMENT_PROVIDER_ERROR` | 502 | Stripe failed when adding or removing a reader, starting or retrying (the bill stays open), or presenting a test card |
@@ -696,7 +722,7 @@ PaymentMethodSales = {
 bill.frozen         { sessionId, expiresAt, kind: 'ONLINE' | 'CARD_READER', readerName: string | null, totalCents }   // staff room + session room
 bill.unfrozen       { sessionId, reason: 'CANCELLED' | 'EXPIRED' | 'STAFF_PAYMENT' | 'FAILED' }                    // staff room + session room
 bill.paid           { sessionId, paymentId, receiptToken, method: 'CARD_READER', totalCents }                    // staff room + session room (existing event)
-bill.paymentFailed  { sessionId, tableNumber: number | null, readerName, amountCents, reason: PaymentFailureReason, message, failedAt }  // staff room only
+bill.paymentFailed  { sessionId, tableNumber: number | null, kind: 'table' | 'pickup', pickupNumber: number | null, guestName: string | null, readerName, amountCents, reason: PaymentFailureReason, message, failedAt }  // staff room only
 ```
 
 - `bill.frozen` and `bill.unfrozen` gain fields for online payments too: `kind: 'ONLINE'` with `readerName: null`; the guest going back or staff cancelling is `CANCELLED`, the Checkout Session expiring is `EXPIRED`, staff recording a payment or closing the table is `STAFF_PAYMENT`, a delayed online payment failing is `FAILED`. Clients on v2.5/2.6 ignore the new fields.

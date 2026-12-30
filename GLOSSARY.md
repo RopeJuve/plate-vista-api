@@ -73,7 +73,7 @@ A bill with no table, for exactly one order that the guest collects at the count
 _Avoid_: Takeaway, collection, delivery, counter table
 
 **Pickup Number**:
-The short number a guest is called by when their pickup is ready. A pickup gets it when it is paid. Numbers start at 1 for each restaurant and business day, which begins at 04:00 in the restaurant's timezone; some may be skipped.
+The short number a guest is called by when their pickup is ready. A pickup gets it when it is paid. Numbers start at 1 for each restaurant and business day, which begins at 04:00 in the restaurant's timezone; some may be skipped. Wherever a table's number says which bill something belongs to, a pickup shows this number; its receipt shows it next to the receipt number.
 _Avoid_: Order number, receipt number (the TSE's number for a payment), queue number
 
 **Ticket**:

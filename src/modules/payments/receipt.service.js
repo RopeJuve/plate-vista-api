@@ -1,6 +1,7 @@
 import Payment from "./payment.model.js";
 import Restaurant from "../restaurants/restaurant.model.js";
 import TableSession from "../ordering/session.model.js";
+import { billLabelOf, LABEL_FIELDS } from "../ordering/billLabel.js";
 import { tableNumberOf } from "../tables/tableNumbers.js";
 import { serializeLegalDetails } from "../restaurants/legal.js";
 import { getBillLines } from "../ordering/order.service.js";
@@ -78,9 +79,10 @@ export const getReceipt = async (receiptToken) => {
   }
   const payment = await Payment.findOne({ receiptToken }).setOptions({ skipTenant: true }).lean();
   if (!payment) throw notFound();
-  const [restaurant, tableNumber, billLines] = await Promise.all([
+  const [restaurant, tableNumber, session, billLines] = await Promise.all([
     Restaurant.findById(payment.restaurantId).select("name legal").lean(),
     tableNumberOf(payment.restaurantId, payment.tableId),
+    TableSession.findOne({ _id: payment.sessionId, restaurantId: payment.restaurantId }).select(LABEL_FIELDS).lean(),
     getBillLines(payment.restaurantId, payment.sessionId),
   ]);
   if (!restaurant) throw notFound();
@@ -95,6 +97,7 @@ export const getReceipt = async (receiptToken) => {
     // The Receipt Number is the TSE's transaction number (ADR-0007).
     receiptNumber: payment.tse?.status === "SIGNED" && payment.tse.txNumber != null ? payment.tse.txNumber : null,
     ...(tableNumber != null ? { tableNumber } : {}),
+    ...billLabelOf(session),
     servicePeriod: { start: iso(servedFrom) ?? iso(payment.paidAt), end: iso(payment.paidAt) },
     lines,
     totalsByVat: totals,
