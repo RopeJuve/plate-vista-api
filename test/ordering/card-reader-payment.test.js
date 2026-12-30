@@ -706,7 +706,7 @@ test("a reader taking another table's payment is refused with that table, and th
   assert.deepEqual(res.body, {
     code: "CARD_READER_BUSY",
     message: "The card reader is taking another table's payment.",
-    details: { tableNumber: 4 },
+    details: { tableNumber: 4, kind: "table", pickupNumber: null, guestName: null },
   });
 
   const other = (await table5.bill()).body;
@@ -741,7 +741,7 @@ test("a reader Stripe says is busy with something outside Plate Vista is refused
   assert.deepEqual(res.body, {
     code: "CARD_READER_BUSY",
     message: "The card reader is taking another table's payment.",
-    details: { tableNumber: null },
+    details: { tableNumber: null, kind: null, pickupNumber: null, guestName: null },
   });
   assert.equal((await p.bill()).body.session.status, "open");
   assert.equal(fake.reader(stripeReaderId).action.process_payment_intent.payment_intent, outside.id);
@@ -813,11 +813,11 @@ test("a reader taking a table's payment shows that table, and is not available t
   const other = (await table5.bill()).body.cardReader;
   assert.equal(other.state, "DISABLED");
   assert.equal(other.reason, "NO_READER_AVAILABLE");
-  assert.deepEqual(other.readers[0].busyWith, { sessionId: p.sessionId, tableNumber: 4 });
+  assert.deepEqual(other.readers[0].busyWith, { sessionId: p.sessionId, tableNumber: 4, kind: "table", pickupNumber: null, guestName: null });
 
   const own = (await p.bill()).body.cardReader;
   assert.equal(own.reason, "PAYMENT_IN_PROGRESS");
-  assert.deepEqual(own.readers[0].busyWith, { sessionId: p.sessionId, tableNumber: 4 });
+  assert.deepEqual(own.readers[0].busyWith, { sessionId: p.sessionId, tableNumber: 4, kind: "table", pickupNumber: null, guestName: null });
 
   const terrasse = await p.addReader("Terrasse");
   const withSpare = (await table5.bill()).body.cardReader;
@@ -834,7 +834,7 @@ test("a reader taking a payment cannot be removed; once that payment ends it can
   assert.deepEqual(res.body, {
     code: "CARD_READER_BUSY",
     message: "The card reader is taking a payment.",
-    details: { tableNumber: 4 },
+    details: { tableNumber: 4, kind: "table", pickupNumber: null, guestName: null },
   });
   assert.equal(callsOf("terminal.readers.del").length, 0);
   assert.equal(fake.readersOn(p.stripeAccountId).length, 1);

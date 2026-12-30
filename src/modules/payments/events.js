@@ -81,7 +81,7 @@ export const publishBillUnfrozen = ({ restaurantId, sessionId, reason }) =>
 
 // A card reader payment failed (PROTOCOL 2.7); staff only, so the decline
 // reason never shows on the table's devices. `bill.unfrozen` follows.
-export const publishBillPaymentFailed = ({ restaurantId, sessionId, tableNumber, readerName, amountCents, failure, failedAt }) =>
+export const publishBillPaymentFailed = ({ restaurantId, sessionId, tableNumber, billLabel, readerName, amountCents, failure, failedAt }) =>
   send({
     restaurantId,
     sessionId,
@@ -89,6 +89,7 @@ export const publishBillPaymentFailed = ({ restaurantId, sessionId, tableNumber,
     message: event("bill.paymentFailed", {
       sessionId: String(sessionId),
       tableNumber,
+      ...billLabel,
       readerName,
       amountCents,
       reason: failure.reason,

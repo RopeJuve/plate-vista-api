@@ -3,6 +3,7 @@ import OnlinePaymentRefund from "./onlinePaymentRefund.model.js";
 import Restaurant from "../restaurants/restaurant.model.js";
 import { tableNumberOf } from "../tables/tableNumbers.js";
 import TableSession from "../ordering/session.model.js";
+import { findLabelSessions, LABEL_FIELDS, namedBillLabelOf } from "../ordering/billLabel.js";
 import { refundOnlinePayment } from "../payouts/stripe.js";
 import { publishOnlinePaymentRefunded } from "./events.js";
 import { parseOrThrow } from "../../shared/validate.js";
@@ -10,10 +11,13 @@ import { toIso as iso } from "../../shared/iso.js";
 
 const isDuplicateKey = (error) => error?.code === 11000;
 
-export const serializeRefund = (refund) => ({
+// `session` is the bill's, read now: a Pickup may be paid, and so get its
+// number, after its Late Payment was refunded.
+export const serializeRefund = (refund, session) => ({
   id: String(refund._id),
   sessionId: String(refund.sessionId),
   tableNumber: refund.tableNumber ?? null,
+  ...namedBillLabelOf(session),
   amountCents: refund.amountCents,
   reason: refund.reason,
   refundedAt: iso(refund.refundedAt),
@@ -29,7 +33,7 @@ export const isRefunded = async (restaurantId, checkoutSessionId) =>
 export const refundLatePayment = async ({ restaurantId, sessionId, checkout, stripeAccountId, reason }) => {
   const [restaurant, session] = await Promise.all([
     Restaurant.findById(restaurantId).select("payoutAccount.stripeAccountId").lean(),
-    TableSession.findOne({ _id: sessionId, restaurantId }).select("tableId").lean(),
+    TableSession.findOne({ _id: sessionId, restaurantId }).select(`tableId ${LABEL_FIELDS}`).lean(),
   ]);
   await refundOnlinePayment({
     stripeAccountId: stripeAccountId || restaurant?.payoutAccount?.stripeAccountId,
@@ -55,7 +59,7 @@ export const refundLatePayment = async ({ restaurantId, sessionId, checkout, str
     if (isDuplicateKey(error)) return null;
     throw error;
   }
-  const item = serializeRefund(refund);
+  const item = serializeRefund(refund, session);
   publishOnlinePaymentRefunded(restaurantId, item);
   return item;
 };
@@ -79,6 +83,7 @@ export const listOnlinePaymentRefunds = async (restaurantId, query) => {
   const filter = { restaurantId };
   if (before) filter.refundedAt = { $lt: new Date(before) };
   const refunds = await OnlinePaymentRefund.find(filter).sort({ refundedAt: -1, _id: -1 }).limit(limit).lean();
-  const items = refunds.map(serializeRefund);
+  const sessions = await findLabelSessions(restaurantId, refunds.map((refund) => refund.sessionId));
+  const items = refunds.map((refund) => serializeRefund(refund, sessions.get(String(refund.sessionId))));
   return { items, nextBefore: items.length === limit ? items[items.length - 1].refundedAt : null };
 };
