@@ -4,6 +4,7 @@ import { AppError } from "../../shared/errors.js";
 import { checkId, requireAuth, requireRole, requireTenant } from "../staff/auth.middleware.js";
 import { closeSession } from "./session.service.js";
 import { getSessionBill } from "./order.service.js";
+import { assertNotHidden } from "./pickup.service.js";
 import { recordPayment } from "../payments/payment.service.js";
 import { listBillRefunds, refundPickup } from "../payments/refund.service.js";
 import { getReceiptTokenForSession } from "../payments/receipt.service.js";
@@ -23,6 +24,15 @@ import { cancelCardReaderPayment } from "../payments/cardReaderPaymentEnd.js";
 
 const sessionRouter = express.Router();
 
+// A valid id, and for staff not that of an online Pickup nobody has paid.
+const checkSession = [
+  checkId,
+  asyncRoute(async (req, _res, next) => {
+    if (req.user.role !== "guest") await assertNotHidden(req.tenant.restaurantId, req.params.id);
+    next();
+  }),
+];
+
 // Staff read any session of their restaurant; a guest reads only the session
 // bound to their table token, even after it is closed.
 sessionRouter.get(
@@ -30,7 +40,7 @@ sessionRouter.get(
   requireAuth,
   requireRole("employee", "guest"),
   requireTenant,
-  checkId,
+  checkSession,
   asyncRoute(async (req, res) => {
     if (req.user.role === "guest" && req.user.sessionId !== req.params.id) {
       throw new AppError("NOT_FOUND", "Not found", 404);
@@ -54,7 +64,7 @@ sessionRouter.get(
   requireAuth,
   requireRole("employee", "guest"),
   requireTenant,
-  checkId,
+  checkSession,
   asyncRoute(async (req, res) => {
     if (req.user.role === "guest" && req.user.sessionId !== req.params.id) {
       throw new AppError("NOT_FOUND", "Not found", 404);
@@ -69,7 +79,7 @@ sessionRouter.post(
   requireAuth,
   requireRole("employee"),
   requireTenant,
-  checkId,
+  checkSession,
   asyncRoute(async (req, res) => {
     const { unpaidReason } = parseOrThrow(closeSessionSchema, req.body || {});
     const session = await closeSession(
@@ -95,7 +105,7 @@ sessionRouter.post(
   requireAuth,
   requireRole("employee"),
   requireTenant,
-  checkId,
+  checkSession,
   asyncRoute(async (req, res) => {
     const { payment, replayed } = await recordPayment(
       {
@@ -117,7 +127,7 @@ sessionRouter.post(
   requireAuth,
   requireRole("employee", "guest"),
   requireTenant,
-  checkId,
+  checkSession,
   asyncRoute(async (req, res) => {
     if (req.user.role === "guest" && req.user.sessionId !== req.params.id) {
       throw new AppError("NOT_FOUND", "Not found", 404);
@@ -138,7 +148,7 @@ sessionRouter.post(
   requireAuth,
   requireRole("admin", "guest"),
   requireTenant,
-  checkId,
+  checkSession,
   asyncRoute(async (req, res) => {
     const isGuest = req.user.role === "guest";
     if (isGuest && req.user.sessionId !== req.params.id) {
@@ -165,7 +175,7 @@ sessionRouter.post(
   requireAuth,
   requireRole("admin"),
   requireTenant,
-  checkId,
+  checkSession,
   asyncRoute(async (req, res) => {
     const { refund, replayed } = await refundPickup(staffCtx(req), req.params.id, req.body);
     res.status(replayed ? 200 : 201).json(refund);
@@ -179,7 +189,7 @@ sessionRouter.post(
   requireAuth,
   requireRole("employee"),
   requireTenant,
-  checkId,
+  checkSession,
   asyncRoute(async (req, res) => {
     res.status(200).json(await startCardReaderPayment(staffCtx(req), req.params.id, req.body));
   })
@@ -192,7 +202,7 @@ sessionRouter.post(
   requireAuth,
   requireRole("employee"),
   requireTenant,
-  checkId,
+  checkSession,
   asyncRoute(async (req, res) => {
     res.status(200).json(await retryCardReaderPayment(staffCtx(req), req.params.id, req.body));
   })
@@ -205,7 +215,7 @@ sessionRouter.post(
   requireAuth,
   requireRole("employee"),
   requireTenant,
-  checkId,
+  checkSession,
   asyncRoute(async (req, res) => {
     res.status(200).json(await cancelCardReaderPayment(staffCtx(req), req.params.id));
   })
@@ -217,7 +227,7 @@ sessionRouter.post(
   requireAuth,
   requireRole("employee"),
   requireTenant,
-  checkId,
+  checkSession,
   asyncRoute(async (req, res) => {
     res.status(200).json(await presentTestCard(staffCtx(req), req.params.id, req.body));
   })

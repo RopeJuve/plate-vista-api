@@ -65,6 +65,8 @@ const sessionSchema = new Schema(
           guestName: { type: String },
           number: { type: Number },
           businessDay: { type: String },
+          // The online guest's only key to this Pickup, unguessable; never shown to staff.
+          token: { type: String },
           // What its Refunds that are done gave back.
           refundedCents: { type: Number },
         },
@@ -137,6 +139,8 @@ sessionSchema.index(
   { restaurantId: 1, "pickup.businessDay": 1, "pickup.number": 1 },
   { unique: true, partialFilterExpression: { "pickup.number": { $type: "number" } } }
 );
+
+sessionSchema.index({ "pickup.token": 1 }, { unique: true, partialFilterExpression: { "pickup.token": { $type: "string" } } });
 
 sessionSchema.plugin(tenantPlugin);
 

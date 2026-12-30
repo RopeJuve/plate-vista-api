@@ -30,7 +30,15 @@ import {
   openOrJoinSession,
   touchSession,
 } from "./session.service.js";
-import { closeFinishedPickup, discardPickup, isPickup, openPickup, publishPickupUpdated } from "./pickup.service.js";
+import {
+  assertNotHidden,
+  closeFinishedPickup,
+  discardPickup,
+  isPickup,
+  isSessionHidden,
+  openPickup,
+  publishPickupUpdated,
+} from "./pickup.service.js";
 import { serializeOrder, serializeSession } from "./serialize.js";
 import { billLabelOf, findLabelSessions } from "./billLabel.js";
 import Payment from "../payments/payment.model.js";
@@ -110,6 +118,7 @@ const resolveSession = async (ctx, payload, mongoSession) => {
     return { session, opened: false, tableNumber: null };
   }
   if (payload.sessionId) {
+    await assertNotHidden(ctx.restaurantId, payload.sessionId, mongoSession);
     const session = await findOpenSession(ctx.restaurantId, payload.sessionId, mongoSession);
     return { session, opened: false, tableNumber: null };
   }
@@ -239,13 +248,23 @@ const askToSign = async (ctx, orderId) => {
 const findExisting = async (restaurantId, clientOrderId) =>
   Order.findOne({ restaurantId, clientOrderId });
 
+// The order an earlier order.create with this clientOrderId placed. An unpaid
+// online Pickup's is not told, only that the id is taken.
+const replayOf = async (ctx, existing) => {
+  if (existing.held && (await isSessionHidden(ctx.restaurantId, existing.sessionId))) {
+    const message = "clientOrderId was used for another order";
+    throw new AppError("VALIDATION", message, 400, { fields: { clientOrderId: message } });
+  }
+  return { order: serializeOrder(existing), replayed: true };
+};
+
 export const createOrder = async (ctx, input) => {
   let sessionId = ctx.actor?.sessionId || null;
   try {
     const payload = parseOrThrow(createOrderSchema, input);
     sessionId = sessionId || payload.sessionId || null;
     const existing = await findExisting(ctx.restaurantId, payload.clientOrderId);
-    if (existing) return { order: serializeOrder(existing), replayed: true };
+    if (existing) return await replayOf(ctx, existing);
 
     let saved;
     let openedMeta = null;
@@ -305,7 +324,7 @@ export const createOrder = async (ctx, input) => {
         const dup = duplicateKeyOn(error);
         if (dup === "clientOrderId" || dup === "unknown") {
           const again = await findExisting(ctx.restaurantId, payload.clientOrderId);
-          if (again) return { order: serializeOrder(again), replayed: true };
+          if (again) return await replayOf(ctx, again);
         }
         if (dup === "tableId" && attempt < 2) continue;
         throw error;
@@ -355,6 +374,7 @@ export const updateOrder = async (ctx, input) => {
         restaurantId: ctx.restaurantId,
       }).session(mongoSession);
       if (!current) throw new AppError("NOT_FOUND", "Not found", 404);
+      if (current.held) await assertNotHidden(ctx.restaurantId, current.sessionId, mongoSession);
       sessionId = String(current.sessionId);
       if (ctx.actor?.type === "guest" && String(current.sessionId) !== String(ctx.actor.sessionId)) {
         throw new AppError("NOT_FOUND", "Not found", 404);
@@ -457,6 +477,7 @@ export const changeStatus = async (ctx, input) => {
       if (ctx.actor?.type !== "employee") {
         throw new AppError("FORBIDDEN", "Forbidden");
       }
+      if (order.held) await assertNotHidden(ctx.restaurantId, order.sessionId);
       sessionId = String(order.sessionId);
       if (payload.status === "cancelled") {
         return cancelOrder(ctx, {
@@ -531,6 +552,7 @@ export const cancelOrder = async (ctx, input) => {
         restaurantId: ctx.restaurantId,
       }).session(mongoSession);
       if (!current) throw new AppError("NOT_FOUND", "Not found", 404);
+      if (current.held) await assertNotHidden(ctx.restaurantId, current.sessionId, mongoSession);
       sessionId = String(current.sessionId);
       if (ctx.actor.type === "guest" && String(current.sessionId) !== String(ctx.actor.sessionId)) {
         throw new AppError("NOT_FOUND", "Not found", 404);

@@ -37,6 +37,15 @@ export const createOrderSchema = z.object({
   pickup,
 });
 
+// An online Pickup, placed by its guest over HTTP; staff call them by name.
+export const startOnlinePickupSchema = createOrderSchema.pick({ clientOrderId: true, items: true }).extend({
+  guestName: z
+    .string({ error: "guestName is required" })
+    .trim()
+    .min(1, "guestName is required")
+    .max(MAX_GUEST_NAME, `must be at most ${MAX_GUEST_NAME} characters`),
+});
+
 export const updateOrderSchema = z.object({
   orderId: objectId,
   items: z.array(orderItemSchema).min(1, "must contain at least 1 item").max(MAX_ITEMS, "must contain at most 50 items"),

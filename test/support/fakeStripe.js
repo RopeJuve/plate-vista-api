@@ -307,6 +307,11 @@ export const createFakeStripe = () => {
           maybeFail("checkout.sessions.create");
           const key = options.idempotencyKey && `${options.stripeAccount}|${options.idempotencyKey}`;
           if (key && idempotent.has(key)) return { ...idempotent.get(key) };
+          if (params.expires_at < Math.floor(Date.now() / 1000) + 30 * 60) {
+            const error = new Error("The `expires_at` timestamp must be at least 30 minutes from Checkout Session creation.");
+            error.type = "StripeInvalidRequestError";
+            throw error;
+          }
           const id = `cs_test_${randomBytes(12).toString("hex")}`;
           const amountTotal = params.line_items.reduce(
             (sum, line) => sum + line.price_data.unit_amount * line.quantity,

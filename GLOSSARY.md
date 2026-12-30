@@ -69,7 +69,7 @@ What a guest asks for in one go, at a table or without one: one or more menu ite
 _Avoid_: Ticket (a ticket is one station's part of an order), round
 
 **Pickup**:
-A bill with no table, for exactly one order that the guest collects at the counter; more food means a new pickup. It is paid before anything is prepared: until then its order is held, and staff can change or discard it. Paying releases the order to the stations, and once every ticket that is not cancelled is served (handed over), or everything is refunded, the pickup closes by itself. It exists only while the restaurant has pickup switched on; pickups already placed continue when it is switched off.
+A bill with no table, for exactly one order that the guest collects at the counter; more food means a new pickup. Staff enter it at the counter, or the guest places it online, where a name is required. It is paid before anything is prepared: until then its order is held. Staff can change or discard a held counter order; a held online order is not shown to staff at all. Paying releases the order to the stations, and once every ticket that is not cancelled is served (handed over), or everything is refunded, the pickup closes by itself. It exists only while the restaurant has pickup switched on; pickups already placed continue when it is switched off.
 _Avoid_: Takeaway, collection, delivery, counter table
 
 **Pickup Number**:

@@ -10,7 +10,7 @@ import { AppError, duplicateKeyOn } from "../../shared/errors.js";
 import { captureException, logger } from "../../shared/logger.js";
 import { publish } from "../../realtime/events.js";
 import { serializeBoardSession, serializeOrder, serializeSession } from "./serialize.js";
-import { cancelHeldOrder, isPickup } from "./pickup.service.js";
+import { cancelHeldOrder, isPickup, NOT_HIDDEN_FROM_STAFF } from "./pickup.service.js";
 import { endPaymentInProgress } from "../payments/unfreeze.js";
 import { reconcileBillPayment } from "../payments/reconcile.js";
 
@@ -271,7 +271,7 @@ const billTotals = async (restaurantId, sessionIds) => {
 
 export const getBoard = async (restaurantId) => {
   const [sessions, closed] = await Promise.all([
-    TableSession.find({ restaurantId, status: { $in: LIVE_STATUSES } }).lean(),
+    TableSession.find({ restaurantId, status: { $in: LIVE_STATUSES }, ...NOT_HIDDEN_FROM_STAFF }).lean(),
     TableSession.find({
       restaurantId,
       status: "closed",

@@ -97,7 +97,7 @@ RestaurantSettings = {
 |---|---|---|
 | `TABLES_IN_USE` | 409 | switching tables off while a table session is live |
 | `TABLES_DISABLED` | 409 | scanning a table's QR code, or staff ordering on a table, while tables are off |
-| `PICKUP_DISABLED` | 409 | staff entering a counter order while pickup is off (#155); Pickups already placed continue |
+| `PICKUP_DISABLED` | 409 | staff entering a counter order (#155), or a guest starting an online Pickup (#157), while pickup is off; Pickups already placed continue |
 
 ## TSE (owner, admin)
 
@@ -184,6 +184,51 @@ A Pickup's order is **held** until it is paid (see [`PROTOCOL.md` → Pickups](.
 `GET /orders` and `GET /orders/:id` (staff) give each `Order` with `kind` and `pickupNumber` added; the table is still its `tableId`. Orders on the board and in events don't have them: their session does.
 
 A held order, and one that was discarded, is not in `GET /orders`, `GET /orders/:id`, `/statistics`, a menu item's items-sold count, the board's `recentlyClosed`, or anything the TSE signs.
+
+## Online Pickups (public, no auth, #157)
+
+A guest orders from the restaurant's public address and pays before anyone prepares anything ([ADR-0011](adr/0011-pickups-are-paid-before-the-kitchen-sees-them.md)). The menu for the page is the existing public `GET /r/:slug/menu-items`.
+
+```
+GET  /r/:slug/pickup
+  -> 200 PickupAvailability               whether a guest can start one now; ask before a cart is filled
+  -> 404 NOT_FOUND                        unknown slug, or the restaurant is inactive
+
+POST /r/:slug/pickups  { clientOrderId: uuid, guestName: string, items: [{ productId, quantity, notes? }] }
+  -> 201 PickupCheckout                   started; send the browser to url (Stripe)
+  -> 200 PickupCheckout                   the same clientOrderId again: the same Pickup, never a second one
+  -> 400 VALIDATION { fields }            guestName is required, 1–60 characters after trimming; items as in order.create;
+                                          clientOrderId already used by another kind of order
+  -> 404 NOT_FOUND                        unknown slug, or the restaurant is inactive
+  -> 409 PICKUP_DISABLED                  the restaurant does not offer pickup
+  -> 409 OUT_OF_STOCK { productIds }      every item that is sold out or no longer on the menu
+  -> 409 ONLINE_PAYMENT_UNAVAILABLE       it cannot take online payments now (Payout Account, the owner's switch, TSE, Stripe not configured)
+  -> 409 SESSION_CLOSED                   this clientOrderId's Pickup ended unpaid (expired or abandoned): send a new clientOrderId
+  -> 422 BILL_EMPTY                       the total is 0
+  -> 502 PAYMENT_PROVIDER_ERROR           Stripe failed; send the same clientOrderId again
+```
+
+```ts
+PickupAvailability = {
+  available: bool,
+  reason: 'PICKUP_DISABLED' | 'ONLINE_PAYMENT_UNAVAILABLE' | null,   // the first that applies; null when available. More reasons may follow.
+}
+
+PickupCheckout = {
+  pickupToken: string,          // 32 hex characters; the only key to this Pickup, so keep it out of logs and shared pages
+  paid: bool,                   // true: go to the status page; url and expiresAt are null
+  url: string | null,           // Stripe Checkout
+  expiresAt: string | null,     // about 30 min after the start
+  totalCents: int,
+}
+```
+
+- **Prices come from the menu.** A price in the request is ignored. Show `totalCents` if it differs from the cart's.
+- **One `clientOrderId` per attempt.** Repeat it after a double tap, a lost connection or a `502`: it answers the same checkout, or starts Stripe's again if that never finished. The items and name of a repeat are not read, so a changed cart needs a new `clientOrderId`.
+- **Back from Stripe.** Both addresses are the Pickup's status page: `${GUEST_APP_URL}/r/:slug/pickup/:pickupToken?payment=return` after paying, `...?payment=cancelled` after going back.
+- **Paid** means Stripe's webhook recorded the Payment, on the restaurant's own Payout Account, with a Receipt, in the same way as at a table. That releases the order, once, however often or concurrently Stripe reports it (Paying a Pickup, above).
+- **Until then it is invisible to staff:** not on the board, in events, order history, statistics or items-sold counts, not signed, without a Pickup Number; every `/sessions/:id/…` route answers staff `404` for it.
+- A checkout already started is honoured when pickup is switched off or an item sells out meanwhile.
 
 ## Refunds (#161)
 
