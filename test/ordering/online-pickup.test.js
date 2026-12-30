@@ -479,6 +479,20 @@ test("when Stripe fails, the same order id starts the checkout again, also much 
   assert.equal(stripe.refundsCreated(), 0);
 });
 
+test("a crash after Stripe made the checkout, before it was kept, comes back to that same checkout", async () => {
+  const p = await place();
+  const clientOrderId = randomUUID();
+  const { body } = await p.start({ clientOrderId });
+  await TableSession.updateOne(
+    { restaurantId: p.restaurantId, status: "paying" },
+    { $unset: { "paymentInProgress.url": 1, "paymentInProgress.checkoutSessionId": 1 } }
+  );
+  const again = await p.start({ clientOrderId });
+  assert.deepEqual([again.status, again.body], [200, body]);
+  await pay(p, again.body.url);
+  assert.equal((await p.start({ clientOrderId })).body.paid, true);
+});
+
 test("a payment whose webhook never came is found when the guest repeats an expired checkout", async () => {
   const p = await place();
   const expire = () =>
