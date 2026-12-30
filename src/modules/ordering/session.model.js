@@ -140,6 +140,9 @@ sessionSchema.index(
 
 sessionSchema.index({ "pickup.token": 1 }, { unique: true, partialFilterExpression: { "pickup.token": { $type: "string" } } });
 
+// For the guest name sweep (guestNames.js): only sessions that still have one.
+sessionSchema.index({ "pickup.guestName": 1 }, { partialFilterExpression: { "pickup.guestName": { $type: "string" } } });
+
 sessionSchema.plugin(tenantPlugin);
 
 const TableSession = model("TableSession", sessionSchema);
