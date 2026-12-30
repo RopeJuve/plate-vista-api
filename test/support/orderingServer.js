@@ -39,7 +39,7 @@ export const startServer = async (models) => {
   };
 };
 
-export const waitFor = async (messages, predicate, timeout = 3000) => {
+const waitFor = async (messages, predicate, timeout = 5000) => {
   const start = Date.now();
   while (Date.now() - start < timeout) {
     const found = messages.find(predicate);
@@ -50,7 +50,8 @@ export const waitFor = async (messages, predicate, timeout = 3000) => {
 };
 
 // A connected socket: every message so far, the names of its events, one
-// event's data (waits for it), a request with its ack, and its close code.
+// event's data (waits for it), a request with its ack, and closing it (`closed` resolves
+// to the close code).
 // `as` is the query parameter the token goes in.
 export const connectSocket = (port, token, { as = "token" } = {}) =>
   new Promise((resolve, reject) => {
@@ -65,6 +66,7 @@ export const connectSocket = (port, token, { as = "token" } = {}) =>
       resolve({
         messages,
         closed,
+        close: () => ws.close(),
         events: () => messages.filter((message) => message.type === "event").map((message) => message.event),
         event: async (name, match = () => true) =>
           (await waitFor(messages, (message) => message.event === name && match(message.data))).data,

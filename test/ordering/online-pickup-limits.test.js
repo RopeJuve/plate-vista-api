@@ -8,9 +8,6 @@ process.env.ENCRYPTION_KEY = Buffer.alloc(32, 5).toString("base64");
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { WebSocket } from "ws";
-import { MongoMemoryReplSet } from "mongodb-memory-server";
-import { connectToDatabase, disconnectDatabase } from "../../src/db/db.js";
 import { generateToken } from "../../src/shared/auth.js";
 import TableSession from "../../src/modules/ordering/session.model.js";
 import Payment from "../../src/modules/payments/payment.model.js";
@@ -26,6 +23,7 @@ import { createFiskalyClient } from "../../src/modules/tse/fiskaly.client.js";
 import { setFiskalyClient, setupTse } from "../../src/modules/tse/tse.service.js";
 import { createFakeFiskaly } from "../support/fakeFiskaly.js";
 import { createFakeStripe } from "../support/fakeStripe.js";
+import { checkoutIdOf, connectSocket, LEGAL, sendStripeEvent, startServer } from "../support/orderingServer.js";
 
 // When a guest can start an online Pickup (#160): not while it is paused, not
 // outside Opening Hours, and not too often. Everything goes over HTTP and the
@@ -40,52 +38,15 @@ const STRIPE_ENV = {
   STRIPE_APPLICATION_FEE_BPS: "100",
 };
 
-const LEGAL = {
-  legalName: "Pizza Eck GmbH",
-  address: { street: "Hauptstraße 1", zip: "10115", city: "Berlin", country: "DE" },
-  taxNumber: "27/123/45678",
-};
-
-let replset;
+let live;
 let app;
 let request;
-let server;
-let sockets;
 let port;
 let stripe;
 let fiskaly;
 const realRequestSigning = signing.requestSigning;
 
-const waitFor = async (messages, predicate, timeout = 3000) => {
-  const start = Date.now();
-  while (Date.now() - start < timeout) {
-    const found = messages.find(predicate);
-    if (found) return found;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  throw new Error(`timed out; messages=${JSON.stringify(messages)}`);
-};
-
-const connect = (token) =>
-  new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(token)}`);
-    const messages = [];
-    ws.on("message", (buf) => messages.push(JSON.parse(buf.toString())));
-    ws.on("error", reject);
-    ws.on("open", () =>
-      resolve({
-        messages,
-        events: () => messages.filter((message) => message.type === "event").map((message) => message.event),
-        event: async (name, match = () => true) =>
-          (await waitFor(messages, (message) => message.event === name && match(message.data))).data,
-        ask: async (type, payload) => {
-          const requestId = randomUUID();
-          ws.send(JSON.stringify({ type, requestId, payload }));
-          return waitFor(messages, (message) => message.type === "ack" && message.requestId === requestId);
-        },
-      })
-    );
-  });
+const connect = (token) => connectSocket(port, token);
 
 // A restaurant that takes online Pickups, with a pizza (10.00 €, kitchen), a
 // beer (4.50 €, bar), and a staff screen connected.
@@ -137,28 +98,8 @@ const place = async (settings = {}) => {
   };
 };
 
-const deliver = (account, type, object) => {
-  const { body, signature } = stripe.signedEvent(
-    {
-      id: `evt_${randomUUID()}`,
-      object: "event",
-      type,
-      account,
-      livemode: false,
-      created: Math.floor(Date.now() / 1000),
-      data: { object },
-    },
-    WEBHOOK_SECRET
-  );
-  return request(app)
-    .post("/api/v1/webhooks/stripe")
-    .set("Content-Type", "application/json")
-    .set("Stripe-Signature", signature)
-    .send(body);
-};
-
-// The Checkout Session behind the address the guest was sent to.
-const checkoutIdOf = (url) => url.split("/").at(-1);
+const deliver = (account, type, object) =>
+  sendStripeEvent({ agent: request(app), stripe, secret: WEBHOOK_SECRET, account, type, object });
 
 // The guest pays on Stripe, and Stripe tells us.
 const pay = async (p, url) => {
@@ -170,17 +111,8 @@ const pay = async (p, url) => {
 };
 
 test.before(async () => {
-  replset = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
-  process.env.MONGO_DB_URL = replset.getUri();
-  await connectToDatabase();
-  ({ default: request } = await import("supertest"));
-  ({ default: app } = await import("../../src/app.js"));
-  await Promise.all([Payment.init(), TableSession.init(), Order.init()]);
-  server = app.listen(0);
-  await new Promise((resolve) => server.once("listening", resolve));
-  port = server.address().port;
-  const { attachWebSocket } = await import("../../src/realtime/wsServer.js");
-  sockets = attachWebSocket(server);
+  live = await startServer([Payment, TableSession, Order]);
+  ({ app, request, port } = live);
 }, { timeout: 180000 });
 
 test.beforeEach(async () => {
@@ -202,13 +134,7 @@ test.afterEach(() => {
   signing.requestSigning = realRequestSigning;
 });
 
-test.after(async () => {
-  for (const client of sockets?.clients || []) client.terminate();
-  if (sockets) await new Promise((resolve) => sockets.close(() => resolve()));
-  if (server) await new Promise((resolve) => server.close(() => resolve()));
-  await disconnectDatabase();
-  await replset?.stop();
-});
+test.after(() => live?.stop());
 
 const settingsAre = async (p, change) => {
   const res = await p.api("patch", "/restaurant/settings", change);
