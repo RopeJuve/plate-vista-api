@@ -10,6 +10,8 @@ import { migrateSessionTableIndex } from "../../src/db/migrateSessionTableIndex.
 import { generateToken } from "../../src/shared/auth.js";
 import TableSession from "../../src/modules/ordering/session.model.js";
 import Order from "../../src/modules/ordering/order.model.js";
+import OnlinePaymentRefund from "../../src/modules/payments/onlinePaymentRefund.model.js";
+import { createOnlinePickupExpirySweep } from "../../src/jobs/onlinePickupExpirySweep.js";
 import Payment from "../../src/modules/payments/payment.model.js";
 import { signing } from "../../src/modules/payments/signing.js";
 import MenuItem from "../../src/modules/menu/menuItem.model.js";
@@ -226,3 +228,58 @@ test("a card authorized for a Pickup that cannot be released is neither charged 
   assert.equal(stripe.captures(), 1);
   await p.staff.event("bill.paid", (data) => data.sessionId === sessionId);
 });
+
+test("a guest cancels an unpaid Pickup also while the old index exists and another one is open", async () => {
+  const p = await place();
+  const [open, unpaid] = [await begin(p), await begin(p)];
+  await oldVersionStarts();
+  p.payOnStripe(open);
+  assert.equal((await p.tellAbout(open)).status, 200);
+  const cancelled = await p.cancel(unpaid);
+  assert.deepEqual([cancelled.status, cancelled.body], [200, { paid: false, latePaymentRefund: null }]);
+  assert.equal((await p.status(unpaid)).status, "abandoned");
+});
+
+// What the version before this one left behind: it took the old index for a
+// paid bill, gave the money back and let the Pickup wait.
+const refundedButWaiting = async (p) => {
+  const pickup = await begin(p);
+  p.payOnStripe(pickup);
+  const session = await TableSession.findOne({ restaurantId: p.restaurantId, "pickup.token": pickup.pickupToken }).lean();
+  await OnlinePaymentRefund.create({
+    restaurantId: p.restaurantId,
+    sessionId: session._id,
+    checkoutSessionId: checkoutIdOf(pickup.url),
+    paymentIntentId: "pi_given_back",
+    amountCents: 1000,
+    reason: "BILL_ALREADY_PAID",
+    refundedAt: new Date("2026-12-30T12:00:00.000Z"),
+  });
+  return pickup;
+};
+const GIVEN_BACK = { amountCents: 1000, refundedAt: "2026-12-30T12:00:00.000Z" };
+
+for (const [what, happens] of [
+  ["the guest looks", async () => {}],
+  ["Stripe tells again", async (p, pickup) => assert.equal((await p.tellAbout(pickup)).status, 200)],
+  ["the guest cancels", async (p, pickup) =>
+    assert.deepEqual((await p.cancel(pickup)).body, { paid: false, latePaymentRefund: GIVEN_BACK })],
+  ["its checkout expires", () =>
+    createOnlinePickupExpirySweep({ now: () => new Date(Date.now() + 32 * 60_000) }).runOnce()],
+]) {
+  test(`a Pickup whose payment was given back is over once ${what}, and shows the money`, async () => {
+    const p = await place();
+    const pickup = await refundedButWaiting(p);
+    await happens(p, pickup);
+    // Without the status read's own help, except when that is what happens.
+    if (what !== "the guest looks") {
+      assert.equal(await TableSession.countDocuments({ restaurantId: p.restaurantId, status: "closed" }), 1);
+    }
+    const { status, latePaymentRefund, closedAt, pickupNumber } = await p.status(pickup);
+    assert.deepEqual([status, latePaymentRefund, pickupNumber], ["abandoned", GIVEN_BACK, null]);
+    assert.ok(closedAt);
+    assert.equal(stripe.refundsCreated(), 0);
+    await settle();
+    assert.deepEqual(p.staff.events(), []);
+  });
+}

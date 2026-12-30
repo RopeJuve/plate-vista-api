@@ -1,8 +1,8 @@
 import mongoose from "mongoose";
 import TableSession, { PAYMENT_IN_PROGRESS_KIND, PICKUP_CHANNEL, SESSION_KIND } from "../ordering/session.model.js";
-import { discardPickup } from "../ordering/pickup.service.js";
+import { cancelHeldOrder } from "../ordering/pickup.service.js";
 import { expireOnlinePaymentCheckout } from "../payouts/stripe.js";
-import { reopenFrozenBill } from "./billFreeze.js";
+import { isRefunded } from "./latePayment.service.js";
 import { reconcileOnlinePayment } from "./onlinePayment.service.js";
 import { stripeAccountOf } from "./stripeContext.js";
 import { captureException, logger } from "../../shared/logger.js";
@@ -36,16 +36,21 @@ const close = async ({ restaurantId }, sessionId, { attemptId, checkoutSessionId
   try {
     return await mongoSession.withTransaction(async () => {
       // Writes the session, so a payment being recorded at this moment
-      // conflicts: one of the two runs again and sees the other.
-      const stillWaiting = await reopenFrozenBill({
-        restaurantId,
-        sessionId,
-        attemptId,
-        match: { "paymentInProgress.checkoutSessionId": checkoutSessionId ?? { $exists: false } },
-        mongoSession,
-      });
-      if (!stillWaiting) return false;
-      await discardPickup({ restaurantId, sessionId, mongoSession });
+      // conflicts: one of the two runs again and sees the other. Never `open`
+      // in between, which the index from before Pickups could refuse
+      // (ordering/pickupReadiness.js).
+      const closed = await TableSession.updateOne(
+        {
+          _id: sessionId,
+          restaurantId,
+          status: "paying",
+          "paymentInProgress.attemptId": attemptId,
+          "paymentInProgress.checkoutSessionId": checkoutSessionId ?? { $exists: false },
+        },
+        { $set: { status: "closed", closedAt: new Date() }, $unset: { paymentInProgress: 1 } }
+      ).session(mongoSession);
+      if (closed.matchedCount === 0) return false;
+      await cancelHeldOrder({ restaurantId, sessionId, mongoSession });
       return true;
     });
   } finally {
@@ -75,6 +80,12 @@ export const endOnlinePickup = async (ctx, sessionId, { onlyIf = () => true, pay
     if (processing === attempt.attemptId) return PICKUP_END.PROCESSING;
 
     const { checkoutSessionId } = attempt;
+    // Its payment was given back while it still waited: Stripe calls that
+    // checkout paid for good, but there is nothing left to wait for.
+    if (checkoutSessionId && (await isRefunded(ctx.restaurantId, checkoutSessionId))) {
+      if (await close(ctx, sessionId, attempt)) return PICKUP_END.ABANDONED;
+      continue;
+    }
     // Without a Checkout Session on the bill nobody was ever sent to one.
     const outcome = checkoutSessionId
       ? await expireOnlinePaymentCheckout({ stripeAccountId: await stripeAccountOf(ctx.restaurantId), checkoutSessionId })

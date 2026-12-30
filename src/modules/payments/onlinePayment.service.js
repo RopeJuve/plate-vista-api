@@ -259,8 +259,14 @@ export const completeOnlinePayment = async (event) => {
   const bill = await verifiedBillOf(event);
   if (!bill) return;
   const log = { eventId: event.id, checkoutSessionId: checkout.id, ...bill };
-  // Refunded already: a redelivered event changes nothing.
-  if (await isRefunded(bill.restaurantId, checkout.id)) return;
+  // Refunded already: a redelivered event changes nothing, except that an
+  // online Pickup still waiting for this money is over.
+  if (await isRefunded(bill.restaurantId, checkout.id)) {
+    await endOnlinePickup({ restaurantId: bill.restaurantId, requestId: event.id }, bill.sessionId, {
+      onlyIf: ({ checkoutSessionId }) => checkoutSessionId === checkout.id,
+    });
+    return;
+  }
   const ctx = { restaurantId: bill.restaurantId, requestId: event.id, actor: STRIPE_ACTOR };
   let recorded;
   try {
