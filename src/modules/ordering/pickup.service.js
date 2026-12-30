@@ -1,7 +1,8 @@
 // A Pickup (GLOSSARY.md): a session without a table, whose one Order is held
 // until its bill is paid. Everything that opens, releases, discards or closes
 // one is here, so that counter and online Pickups and every payment method
-// share it (payments/payment.service.js releases, order.service.js does the rest).
+// share it (payments/payment.service.js releases, session.service.js closes one
+// by hand, order.service.js does the rest).
 import { customAlphabet } from "nanoid";
 import Order, { NOT_HELD } from "./order.model.js";
 import PickupCounter from "./pickupCounter.model.js";

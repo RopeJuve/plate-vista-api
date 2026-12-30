@@ -48,7 +48,7 @@ export const receiptTokenLimiter = rateLimit({
   message: { code: "RATE_LIMITED", message: "Too many requests, please try again later" },
 });
 
-// Guards a Pickup's status page (its status and its guest token) against
+// Guards a Pickup's status page (its status, guest token and cancel) against
 // token guessing and scraping. Guests waiting at one counter often share its
 // Wi-Fi, and each reads again on every event, so it is looser than a receipt's.
 export const pickupStatusLimiter = rateLimit({
@@ -72,7 +72,7 @@ pickupCheckouts.init({ windowMs: 15 * 60 * 1000 });
 export const countPickupCheckout = async ({ clientIp, restaurantId }) => {
   const { totalHits, resetTime } = await pickupCheckouts.increment(`${ipKeyGenerator(clientIp)}:${restaurantId}`);
   if (totalHits <= PICKUP_CHECKOUT_LIMIT) return;
-  throw new AppError("RATE_LIMITED", "Too many orders were started from here, please try again later", undefined, {
+  throw new AppError("RATE_LIMITED", "Too many online pickups were started from here, please try again later", undefined, {
     retryAfterMs: Math.max(0, resetTime.getTime() - Date.now()),
   });
 };

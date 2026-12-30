@@ -73,7 +73,7 @@ const REFUSALS = {
   PICKUP_DISABLED: "This restaurant does not take pickup orders",
   PICKUP_UNAVAILABLE: pickupUnavailable().message,
   ONLINE_PAYMENT_UNAVAILABLE: "This restaurant cannot take online payments right now",
-  ONLINE_PICKUP_PAUSED: "This restaurant has paused online orders for now",
+  ONLINE_PICKUP_PAUSED: "This restaurant has paused online pickups for now",
   RESTAURANT_CLOSED: "This restaurant is closed right now",
 };
 const refusal = (reason, details) => new AppError(reason, REFUSALS[reason], undefined, details);
