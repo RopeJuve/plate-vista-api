@@ -10,7 +10,7 @@ import { AppError, duplicateKeyOn } from "../../shared/errors.js";
 import { captureException, logger } from "../../shared/logger.js";
 import { publish } from "../../realtime/events.js";
 import { serializeBoardSession, serializeOrder, serializeSession } from "./serialize.js";
-import { cancelHeldOrder, isPickup, NOT_HIDDEN_FROM_STAFF } from "./pickup.service.js";
+import { cancelHeldOrder, hasUnfinishedTickets, isPickup, NOT_HIDDEN_FROM_STAFF } from "./pickup.service.js";
 import { endPaymentInProgress } from "../payments/unfreeze.js";
 import { reconcileBillPayment } from "../payments/reconcile.js";
 
@@ -195,7 +195,9 @@ const unfreezeToClose = async (ctx, sessionId, unpaidReason) => {
 };
 
 // A bill above 0 closes once it is paid; an owner or admin can close it unpaid
-// by giving a reason, which is kept on the session.
+// by giving a reason, which is kept on the session. A paid Pickup closes by
+// itself when it is handed over (closeFinishedPickup); before that nobody can,
+// or its guest's food would be gone from every screen.
 export const closeSession = async (ctx, sessionId, { unpaidReason } = {}) => {
   if (unpaidReason !== undefined && !canCloseUnpaid(ctx.actor)) {
     throw new AppError("FORBIDDEN", "Only an owner or admin can close an unpaid bill", 403);
@@ -225,6 +227,11 @@ export const closeSession = async (ctx, sessionId, { unpaidReason } = {}) => {
         if (isPickup(session)) {
           await cancelHeldOrder({ restaurantId: ctx.restaurantId, sessionId: session._id, actor: ctx.actor, mongoSession });
         }
+      } else if (
+        isPickup(session) &&
+        (await hasUnfinishedTickets({ restaurantId: ctx.restaurantId, sessionId: session._id, mongoSession }))
+      ) {
+        throw new AppError("PICKUP_IN_PROGRESS", "This pickup is paid but not handed over yet; hand it over or refund it");
       }
       session.status = "closed";
       session.closedAt = new Date();

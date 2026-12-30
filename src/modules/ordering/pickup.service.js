@@ -3,7 +3,7 @@
 // one is here, so that counter and online Pickups and every payment method
 // share it (payments/payment.service.js releases, order.service.js does the rest).
 import { customAlphabet } from "nanoid";
-import Order from "./order.model.js";
+import Order, { NOT_HELD } from "./order.model.js";
 import PickupCounter from "./pickupCounter.model.js";
 import TableSession, { PICKUP_CHANNEL, SESSION_KIND } from "./session.model.js";
 import { serializeBoardSession, serializeOrder } from "./serialize.js";
@@ -230,17 +230,23 @@ export const discardPickup = async ({ restaurantId, sessionId, actor, mongoSessi
   session: await closeNow(restaurantId, sessionId, mongoSession),
 });
 
+// Whether a paid Pickup still has a ticket that is neither served nor cancelled.
+export const hasUnfinishedTickets = async ({ restaurantId, sessionId, mongoSession }) =>
+  Boolean(
+    await Order.exists({
+      restaurantId,
+      sessionId,
+      status: { $nin: ["served", "cancelled"] },
+      ...NOT_HELD,
+    }).session(mongoSession)
+  );
+
 // Closes a paid Pickup once every ticket that is not cancelled is served, in
 // the transaction that moved or cancelled its last one. Returns the closed
 // session, or null when it stays open (or is a table's).
 export const closeFinishedPickup = async ({ restaurantId, sessionId, mongoSession }) => {
   const paid = await Payment.exists({ restaurantId, sessionId }).session(mongoSession);
   if (!paid) return null;
-  const unfinished = await Order.exists({
-    restaurantId,
-    sessionId,
-    status: { $nin: ["served", "cancelled"] },
-  }).session(mongoSession);
-  if (unfinished) return null;
+  if (await hasUnfinishedTickets({ restaurantId, sessionId, mongoSession })) return null;
   return closeNow(restaurantId, sessionId, mongoSession);
 };

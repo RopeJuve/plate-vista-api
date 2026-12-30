@@ -13,6 +13,8 @@ export const ErrorCodes = {
   PICKUP_DISABLED: "PICKUP_DISABLED",
   // The database still has the index from before Pickups (ordering/pickupReadiness.js).
   PICKUP_UNAVAILABLE: "PICKUP_UNAVAILABLE",
+  // A paid Pickup with a ticket that is not served or cancelled is not closed by hand.
+  PICKUP_IN_PROGRESS: "PICKUP_IN_PROGRESS",
   ONLINE_PICKUP_PAUSED: "ONLINE_PICKUP_PAUSED",
   RESTAURANT_CLOSED: "RESTAURANT_CLOSED",
   RATE_LIMITED: "RATE_LIMITED",
@@ -74,6 +76,7 @@ export const STATUS_BY_CODE = {
   TABLES_IN_USE: 409,
   PICKUP_DISABLED: 409,
   PICKUP_UNAVAILABLE: 409,
+  PICKUP_IN_PROGRESS: 409,
   ONLINE_PICKUP_PAUSED: 409,
   RESTAURANT_CLOSED: 409,
   RATE_LIMITED: 429,

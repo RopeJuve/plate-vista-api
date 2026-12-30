@@ -568,3 +568,24 @@ test("a payment and an edit at the same moment: what is paid is what the kitchen
     }
   }
 });
+
+test("a paid Pickup is not closed by hand before it is handed over", async () => {
+  const p = await place();
+  const held = await p.pickup();
+  assert.equal((await p.pay(held.sessionId)).status, 201);
+  const close = (sessionId, body = {}) => p.api("post", `/sessions/${sessionId}/close`, body);
+  const refused = async () => {
+    for (const body of [{}, { unpaidReason: "left" }]) {
+      const res = await close(held.sessionId, body);
+      assert.deepEqual([res.status, res.body.code], [409, "PICKUP_IN_PROGRESS"]);
+    }
+    assert.deepEqual((await p.board()).sessions.map(({ _id }) => _id), [held.sessionId]);
+  };
+  await refused();
+  await walk(p.bar, held._id, "bar");
+  await refused();
+  await walk(p.kitchen, held._id, "kitchen");
+  await p.bar.event("session.closed");
+  // Closed already: closing again is the no-op it was.
+  assert.equal((await close(held.sessionId)).status, 200);
+});

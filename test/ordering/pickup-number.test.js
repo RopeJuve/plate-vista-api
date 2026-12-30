@@ -633,6 +633,16 @@ test("cash wins over a waiting Card Reader and releases a Pickup once; closing i
   assert.deepEqual(board.recentlyClosed, []);
 });
 
+test("closing a Pickup whose card just went through records the payment and keeps the released order", async () => {
+  const p = await place();
+  const order = await p.order(p.pickup);
+  ok(await send(p, order.sessionId, await addReader(p)));
+  await tap(p, order.sessionId, "APPROVED"); // its webhook has not arrived
+  const closed = await p.api("post", `/sessions/${order.sessionId}/close`, { unpaidReason: "Guest left" });
+  assert.deepEqual([closed.status, closed.body.code], [409, "PICKUP_IN_PROGRESS"]);
+  await assertReleasedOnce(p, order);
+});
+
 test("sales statistics count paid Pickups next to tables, whatever the payment method", async () => {
   const p = await place();
   await p.order(p.pickup); // never paid
