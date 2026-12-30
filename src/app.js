@@ -27,6 +27,7 @@ import restaurantRouter, { publicRestaurantRouter } from "./modules/restaurants/
 import tseRouter from "./modules/tse/tse.routes.js";
 import receiptRouter, { refundReceiptRouter } from "./modules/payments/receipt.routes.js";
 import onlinePickupRouter from "./modules/ordering/onlinePickup.routes.js";
+import pickupStatusRouter from "./modules/ordering/pickupStatus.routes.js";
 import refundRouter from "./modules/payments/refund.routes.js";
 import cardReaderRouter from "./modules/cardReaders/cardReader.routes.js";
 import { payoutAccountRouter, stripeWebhookRouter } from "./modules/payouts/payout.routes.js";
@@ -125,6 +126,7 @@ app.use("/api/v1/menu-imports", menuImportRouter);
 app.use("/api/v1/r", publicMenuRouter);
 app.use("/api/v1/r", publicRestaurantRouter);
 app.use("/api/v1/r", onlinePickupRouter);
+app.use("/api/v1/pickups", pickupStatusRouter);
 app.use("/api/v1/orders", orderRouter);
 app.use("/api/v1/sessions", sessionRouter);
 app.use("/api/v1/table", tableRouter);

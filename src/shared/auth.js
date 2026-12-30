@@ -62,6 +62,17 @@ export const generateTableToken = ({ restaurantId, tableId, sessionId, user }) =
   });
 };
 
+// The guest of an online Pickup has a role of its own: no HTTP route allows it
+// (requireRole), and its socket only listens (realtime/handlers.js).
+export const PICKUP_GUEST_ROLE = "pickup_guest";
+
+export const generatePickupGuestToken = ({ restaurantId, sessionId }) =>
+  jwt.sign(
+    { typ: "guest", role: PICKUP_GUEST_ROLE, restaurantId: String(restaurantId), sessionId: String(sessionId) },
+    process.env.JWT_SECRET,
+    { algorithm: "HS256", expiresIn: "4h" }
+  );
+
 export const sanitizedUser = (user) => {
   const { password, __v, ...rest } = user._doc || user;
   return rest;

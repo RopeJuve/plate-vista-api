@@ -1,6 +1,6 @@
 import { WebSocketServer } from "ws";
 import { parse as parseUrl } from "node:url";
-import { verifyToken } from "../shared/auth.js";
+import { PICKUP_GUEST_ROLE, verifyToken } from "../shared/auth.js";
 import { AppError } from "../shared/errors.js";
 import { logger } from "../shared/logger.js";
 import { join, leaveAll, staffRoom, sessionRoom } from "./rooms.js";
@@ -42,6 +42,8 @@ export const sweepDeadSockets = (clients) => {
 // ALLOW_LEGACY_WS_TOKEN=false once no client sends it.
 export const legacyTokenAllowed = () => process.env.ALLOW_LEGACY_WS_TOKEN !== "false";
 
+const ROLES = new Set(["employee", "guest", PICKUP_GUEST_ROLE]);
+
 const authenticate = (query) => {
   const ticket = typeof query.ticket === "string" ? query.ticket : "";
   const legacy =
@@ -66,7 +68,7 @@ const authenticate = (query) => {
   if (ticket && auth.purpose !== "ws") {
     return { ok: false, code: 4003, reason: "forbidden" };
   }
-  if (auth.role !== "employee" && auth.role !== "guest") {
+  if (!ROLES.has(auth.role)) {
     return { ok: false, code: 4003, reason: "forbidden" };
   }
   if (!auth.restaurantId) {
@@ -148,7 +150,7 @@ export const attachWebSocket = (server) => {
       leaveAll(connection);
     });
     try {
-      if (auth.role === "guest") {
+      if (auth.role !== "employee") {
         await assertLiveSession(auth.restaurantId, auth.sessionId);
       }
     } catch (error) {
@@ -162,9 +164,9 @@ export const attachWebSocket = (server) => {
     if (pending === null) return;
 
     join(
-      auth.role === "guest"
-        ? sessionRoom(auth.restaurantId, auth.sessionId)
-        : staffRoom(auth.restaurantId),
+      auth.role === "employee"
+        ? staffRoom(auth.restaurantId)
+        : sessionRoom(auth.restaurantId, auth.sessionId),
       connection
     );
     connection.isAlive = true;
