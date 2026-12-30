@@ -278,7 +278,7 @@ Another `order.create` with a Pickup's `sessionId` is `VALIDATION` (`BILL_PAID` 
 
 A guest places an online Pickup (#157) over HTTP and pays it on Stripe; see [`docs/payments-contract.md`](../../docs/payments-contract.md) → Online Pickups. Its bill is frozen from the start, and there is nothing for staff to do before it is paid, so until then staff cannot see it at all:
 
-- No event is sent about it: no `session.opened`, `bill.frozen` or `bill.unfrozen`.
+- No event is sent about it: no `session.opened`, `bill.frozen` or `bill.unfrozen`. Only a Late Payment for one is announced, with `online_payment.refunded`.
 - It is not on the board, and every `/sessions/:id/…` route answers staff `404` for it.
 - `order.create` with its `sessionId`, and `order.update`, `order.status` and `order.cancel` with its `orderId`, are `NOT_FOUND`. `order.create` with a `clientOrderId` it already uses is `VALIDATION`.
 
