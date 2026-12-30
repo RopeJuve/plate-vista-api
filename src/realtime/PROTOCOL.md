@@ -13,6 +13,7 @@ This release is **2.6**. Clients connect with `/ws?v=2`. A missing `v` defaults 
 - Counter Pickups (#155, see [Pickups](#pickups)). Staff `order.create` takes `pickup` in place of a table. `Order` gains `held`; `Session` gains `pickupNumber` and `guestName`; `sessions` on the board and `session.opened` gain `heldOrder`. New event to the staff room: `pickup.updated`. New error `PICKUP_DISABLED`; `BILL_UNPAID` is now also an ack error. **Do not switch pickup on for a restaurant before its web app understands `kind`.**
 - Online Pickups (#157, see [Online Pickups](#online-pickups)). No new message or event: staff first hear of one through `pickup.updated` and `order.created` when it is paid.
 - `bill.paymentFailed` and the `refund` of `online_payment.refunded` gain `kind`, `pickupNumber` and `guestName` (#156). A held Pickup can be paid on a card reader: while the reader waits, changing or discarding its order is `BILL_FROZEN`.
+- Pausing online Pickups and Opening Hours (#160) stop only `POST /r/:slug/pickups`. No message, event or error changes: `order.create`, for a table or a counter Pickup, works while paused and outside Opening Hours.
 
 ### 2.7 (being built, #92–#96)
 

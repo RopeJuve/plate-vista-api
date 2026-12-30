@@ -11,11 +11,11 @@ One business using Plate Vista, identified to guests and staff by its slug. Ever
 _Avoid_: Tenant (in product language), shop, venue
 
 **Restaurant Profile**:
-What guests see about a restaurant: its logo, its address, and its weekly opening hours. Separate from the legal details a receipt needs; a profile without an address of its own shows the legal address. Opening hours are shown to guests only and never stop them ordering.
+What guests see about a restaurant: its logo, its address, and its weekly opening hours. Separate from the legal details a receipt needs; a profile without an address of its own shows the legal address.
 _Avoid_: About page, branding, public details
 
 **Opening Hours**:
-The times in a restaurant's own timezone, per weekday, when it is open; a day has up to three ranges, and a range that closes before it opens runs past midnight.
+The times in a restaurant's own timezone, per weekday, when it is open; a day has up to three ranges, and a range that closes before it opens runs past midnight. Outside them a guest cannot start an online pickup; tables, the counter and pickups already started are not affected. A restaurant with none set is never closed.
 _Avoid_: Business hours, service times
 
 **Restaurant Type**:
@@ -69,7 +69,7 @@ What a guest asks for in one go, at a table or without one: one or more menu ite
 _Avoid_: Ticket (a ticket is one station's part of an order), round
 
 **Pickup**:
-A bill with no table, for exactly one order that the guest collects at the counter; more food means a new pickup. Staff enter it at the counter, or the guest places it online, where a name is required. It is paid before anything is prepared: until then its order is held. Staff can change or discard a held counter order; a held online order is not shown to staff at all. Paying releases the order to the stations, and once every ticket that is not cancelled is served (handed over) the pickup closes by itself. It exists only while the restaurant has pickup switched on; pickups already placed continue when it is switched off.
+A bill with no table, for exactly one order that the guest collects at the counter; more food means a new pickup. Staff enter it at the counter, or the guest places it online, where a name is required. It is paid before anything is prepared: until then its order is held. Staff can change or discard a held counter order; a held online order is not shown to staff at all. Paying releases the order to the stations, and once every ticket that is not cancelled is served (handed over) the pickup closes by itself. It exists only while the restaurant has pickup switched on; pickups already placed continue when it is switched off. Online pickups can also be paused, which stops guests from starting new ones and leaves the counter as it is.
 _Avoid_: Takeaway, collection, delivery, counter table
 
 **Pickup Number**:
