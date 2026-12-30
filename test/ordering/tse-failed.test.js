@@ -196,7 +196,7 @@ test("the failed list is newest first with the fields of each signature", async 
   const { items } = res.body;
   assert.equal(items.length, 3);
   for (const item of items) {
-    assert.deepEqual(Object.keys(item).sort(), ["amountCents", "at", "error", "id", "kind", "retryCount", "tableNumber"]);
+    assert.deepEqual(Object.keys(item).sort(), ["amountCents", "at", "billKind", "error", "id", "kind", "pickupNumber", "retryCount", "tableNumber"]);
     assert.equal(item.tableNumber, 12);
     assert.equal(item.retryCount, 1);
     assert.match(item.error, /^fiskaly 503 E_UNAVAILABLE: fiskaly is down$/);

@@ -469,6 +469,7 @@ test("refund signatures that fail are listed and can be retried; the refund stan
     ]
   );
   assert.equal(failed.find(({ kind }) => kind === "REFUND").at, refund.refundedAt);
+  assert.deepEqual(failed.map(({ billKind, pickupNumber }) => [billKind, pickupNumber]), [["pickup", 1], ["pickup", 1]]);
   assert.equal((await p.api("get", "/tse")).body.failedSignatures, 2);
   await p.bar.event("refund.updated", (data) => data.refund.signature.status === "FAILED");
   const [shown] = (await p.bill(pickup.sessionId)).refunds;

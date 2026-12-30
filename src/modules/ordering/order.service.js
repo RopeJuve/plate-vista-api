@@ -32,6 +32,7 @@ import {
 } from "./session.service.js";
 import { closeFinishedPickup, discardPickup, isPickup, openPickup, publishPickupUpdated } from "./pickup.service.js";
 import { serializeOrder, serializeSession } from "./serialize.js";
+import { billLabelOf, findLabelSessions } from "./billLabel.js";
 import Payment from "../payments/payment.model.js";
 import { serializePayment } from "../payments/serialize.js";
 import { requestSigning } from "../payments/signing.js";
@@ -676,10 +677,16 @@ export const billLinesOf = (orders) =>
     }))
   );
 
+// Orders as the order history shows them: each with what its bill is for.
+const withBillLabels = async (restaurantId, orders) => {
+  const sessions = await findLabelSessions(restaurantId, orders.map((order) => order.sessionId));
+  return orders.map((order) => ({ ...serializeOrder(order), ...billLabelOf(sessions.get(String(order.sessionId))) }));
+};
+
 export const getOrder = async (restaurantId, orderId) => {
   const order = await Order.findOne({ _id: orderId, restaurantId, ...NOT_HELD });
   if (!order) throw new AppError("NOT_FOUND", "Not found", 404);
-  return serializeOrder(order);
+  return (await withBillLabels(restaurantId, [order]))[0];
 };
 
 export const listOrders = async (restaurantId, { skip, limit }) => {
@@ -688,7 +695,7 @@ export const listOrders = async (restaurantId, { skip, limit }) => {
     Order.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
     Order.countDocuments(filter),
   ]);
-  return { orders: orders.map((order) => serializeOrder(order)), total };
+  return { orders: await withBillLabels(restaurantId, orders), total };
 };
 
 export const anonymizeUser = async (userId) => {

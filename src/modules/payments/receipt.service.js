@@ -3,6 +3,7 @@ import Refund, { REFUND_STATUS } from "./refund.model.js";
 import { paidLinesOf } from "./paidLines.js";
 import Restaurant from "../restaurants/restaurant.model.js";
 import TableSession from "../ordering/session.model.js";
+import { billLabelOf, LABEL_FIELDS } from "../ordering/billLabel.js";
 import { tableNumberOf } from "../tables/tableNumbers.js";
 import { serializeLegalDetails } from "../restaurants/legal.js";
 import { mergeReceiptLines, totalsByVat } from "./money.js";
@@ -82,9 +83,10 @@ export const getReceipt = async (receiptToken) => {
   }
   const payment = await Payment.findOne({ receiptToken }).setOptions({ skipTenant: true }).lean();
   if (!payment) throw notFound();
-  const [restaurant, tableNumber, billLines] = await Promise.all([
+  const [restaurant, tableNumber, session, billLines] = await Promise.all([
     Restaurant.findById(payment.restaurantId).select("name legal").lean(),
     tableNumberOf(payment.restaurantId, payment.tableId),
+    TableSession.findOne({ _id: payment.sessionId, restaurantId: payment.restaurantId }).select(LABEL_FIELDS).lean(),
     paidLinesOf(payment),
   ]);
   if (!restaurant) throw notFound();
@@ -98,6 +100,7 @@ export const getReceipt = async (receiptToken) => {
     restaurant: serializeRestaurant(restaurant),
     receiptNumber: receiptNumberOf(payment),
     ...(tableNumber != null ? { tableNumber } : {}),
+    ...billLabelOf(session),
     servicePeriod: { start: iso(servedFrom) ?? iso(payment.paidAt), end: iso(payment.paidAt) },
     lines,
     totalsByVat: totals,
@@ -119,7 +122,7 @@ export const getRefundReceipt = async (receiptToken) => {
   const [restaurant, payment, session] = await Promise.all([
     Restaurant.findById(restaurantId).select("name legal").lean(),
     Payment.findOne({ _id: refund.paymentId, restaurantId }).select("paidAt tse.status tse.txNumber").lean(),
-    TableSession.findOne({ _id: refund.sessionId, restaurantId }).select("pickup.number").lean(),
+    TableSession.findOne({ _id: refund.sessionId, restaurantId }).select(LABEL_FIELDS).lean(),
   ]);
   if (!restaurant || !payment) throw notFound();
   const lines = mergeReceiptLines(refund.lines);
@@ -127,7 +130,7 @@ export const getRefundReceipt = async (receiptToken) => {
     restaurant: serializeRestaurant(restaurant),
     receiptNumber: receiptNumberOf(refund),
     originalReceiptNumber: receiptNumberOf(payment),
-    pickupNumber: session?.pickup?.number ?? null,
+    pickupNumber: billLabelOf(session).pickupNumber,
     lines,
     totalsByVat: totalsByVat(lines),
     totalCents: refund.amountCents,
