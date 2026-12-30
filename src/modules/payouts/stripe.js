@@ -159,9 +159,14 @@ export const createOnlinePaymentCheckout = async ({
 };
 
 // Reads a Checkout Session from the restaurant's Payout Account, as Stripe
-// keeps it now: the same object `checkout.session.completed` carries.
-export const retrieveOnlinePaymentCheckout = ({ stripeAccountId, checkoutSessionId }) =>
-  client().checkout.sessions.retrieve(checkoutSessionId, {}, { stripeAccount: stripeAccountId });
+// keeps it now: the same object `checkout.session.completed` carries. With
+// `timeoutMs` it asks once and gives up after that, for a guest who waits.
+export const retrieveOnlinePaymentCheckout = ({ stripeAccountId, checkoutSessionId, timeoutMs }) =>
+  client().checkout.sessions.retrieve(
+    checkoutSessionId,
+    {},
+    { stripeAccount: stripeAccountId, ...(timeoutMs ? { timeout: timeoutMs, maxNetworkRetries: 0 } : {}) }
+  );
 
 // Whether the payment of a completed Checkout Session has failed for good. The
 // Checkout Session itself looks the same as while a delayed payment (a bank

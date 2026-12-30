@@ -23,6 +23,8 @@ import {
 } from "../payments/onlinePayment.service.js";
 import { endOnlinePickup, PICKUP_END } from "../payments/onlinePickupEnd.js";
 import { latePaymentRefundOf } from "../payments/latePayment.service.js";
+import { stripeAccountOf } from "../payments/stripeContext.js";
+import { retrieveOnlinePaymentCheckout } from "../payouts/stripe.js";
 import { AppError, duplicateKeyOn } from "../../shared/errors.js";
 import { countPickupCheckout } from "../../shared/rateLimiters.js";
 import { captureException, logger } from "../../shared/logger.js";
@@ -138,6 +140,8 @@ const openCheckout = async (ctx, session) => {
 const findPayment = ({ restaurantId }, session) =>
   Payment.findOne({ restaurantId, sessionId: session._id }).select("amountCents").lean();
 
+const stillProcessing = () => new AppError("BILL_PAYING_ONLINE", "The payment for this pickup is still being processed");
+
 // Ends the wait for the payment: Stripe is asked first, so afterwards the
 // Pickup is either paid (true) or abandoned (false).
 const endWait = async (ctx, session) => {
@@ -153,9 +157,29 @@ const endWait = async (ctx, session) => {
     throw new AppError("PAYMENT_PROVIDER_ERROR", "The payment provider could not be asked about this pickup");
   }
   if (end === PICKUP_END.PROCESSING) {
-    throw new AppError("BILL_PAYING_ONLINE", "The payment for this pickup is still being processed");
+    throw stillProcessing();
   }
   return end === PICKUP_END.PAID;
+};
+
+const STRIPE_PATIENCE_MS = 5000;
+
+// Whether the guest can still pay on the checkout they were sent to. When
+// Stripe cannot be asked the answer is yes: a finished checkout takes no second
+// payment, so sending the guest back there costs them nothing.
+const isStillPayable = async (ctx, session) => {
+  const { checkoutSessionId } = session.paymentInProgress;
+  try {
+    const stripeAccountId = await stripeAccountOf(ctx.restaurantId);
+    const { status } = await retrieveOnlinePaymentCheckout({ stripeAccountId, checkoutSessionId, timeoutMs: STRIPE_PATIENCE_MS });
+    return status === "open";
+  } catch (error) {
+    logger.warn(
+      { restaurantId: String(ctx.restaurantId), sessionId: String(session._id), requestId: ctx.requestId, err: error },
+      "a repeated online Pickup could not be checked with Stripe; the guest gets the same checkout"
+    );
+    return true;
+  }
 };
 
 // Where a Pickup started earlier stands: paid, on its way to Stripe, or over.
@@ -169,9 +193,19 @@ const resume = async (ctx, session) => {
     if (!(await canTakeOnlinePayments(ctx.restaurantId))) throw unavailable();
     return openCheckout(ctx, session);
   }
-  if (attempt.expiresAt.getTime() > Date.now()) return present(session, attempt);
-  // Expired: it can only have been paid already, with the webhook still to come.
-  if (!(await endWait(ctx, session))) throw over();
+  const expired = attempt.expiresAt.getTime() <= Date.now();
+  if (!expired && (await isStillPayable(ctx, session))) return present(session, attempt);
+  // The guest has finished it, with the webhook still to come, or it expired.
+  let paid;
+  try {
+    paid = await endWait(ctx, session);
+  } catch (error) {
+    // Stripe just said that the guest finished it: until it is known how that
+    // ended, they must not start another.
+    if (!expired && error?.code === "PAYMENT_PROVIDER_ERROR") throw stillProcessing();
+    throw error;
+  }
+  if (!paid) throw over();
   return presentPaid(session, await findPayment(ctx, session));
 };
 

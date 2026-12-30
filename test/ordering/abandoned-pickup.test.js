@@ -523,6 +523,53 @@ test("when Stripe cannot say whether a delayed payment failed, the Pickup waits"
   assert.equal((await p.status(pickup.pickupToken)).status, "abandoned");
 });
 
+test("repeating an order whose checkout is paid answers as paid and releases it, though the webhook is late", async () => {
+  const p = await place();
+  const pickup = await begin(p);
+  await payOnStripe(p, pickup.url);
+  for (let turn = 0; turn < 2; turn += 1) {
+    const { status, body } = await pickup.repeat();
+    assert.deepEqual([status, body.paid, body.url, body.pickupToken], [200, true, null, pickup.pickupToken]);
+  }
+  await isReleased(p);
+  await told(p, pickup.checkoutId, "completed");
+  await isReleased(p);
+});
+
+test("repeating an order whose payment is still processed says so, and one whose payment failed is over", async () => {
+  const p = await place();
+  const pickup = await begin(p);
+  stripe.processCheckoutSession(pickup.checkoutId);
+  const processing = await pickup.repeat();
+  assert.deepEqual([processing.status, processing.body.code], [409, "BILL_PAYING_ONLINE"]);
+  // Nobody is told to pay again only because Stripe stopped answering half way.
+  stripe.failNext("checkout.sessions.expire");
+  assert.equal((await pickup.repeat()).body.code, "BILL_PAYING_ONLINE");
+  stripe.failDelayedPayment(pickup.checkoutId);
+  await isOver(pickup);
+});
+
+test("repeating an order the guest has not paid gives the same checkout, also when Stripe cannot be asked", async () => {
+  const p = await place();
+  const pickup = await begin(p);
+  const same = async () => {
+    const { status, body } = await pickup.repeat();
+    assert.deepEqual([status, body.url, body.paid], [200, pickup.url, false]);
+  };
+  await same();
+  stripe.setDown(true);
+  await same();
+  stripe.setDown(false);
+  await pay(p, pickup.url);
+  await isReleased(p);
+});
+
+test("the first request asks Stripe only for the checkout", async () => {
+  const p = await place();
+  await begin(p);
+  assert.deepEqual(stripe.calls.map(([op]) => op), ["checkout.sessions.create"]);
+});
+
 test("money that arrives after the Pickup closed is given back once, listed for the owner, and never releases the order", async () => {
   const p = await place();
   const pickup = await begin(p);
