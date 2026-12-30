@@ -176,13 +176,13 @@ A Pickup's order is **held** until it is paid (see [`PROTOCOL.md` → Pickups](.
 - Recording the Payment, whatever its method, **releases** the order in the same transaction: the Pickup Number is assigned, the items sold are counted, and the order and the Payment wait for their signatures. If any of it fails, nothing is recorded.
 - For a Pickup, the `201` and `200` of `POST /sessions/:id/payments` have `pickupNumber: number` next to the `Payment` fields: the number to tell the guest. A table's have no such field. A replay answers with the same number and releases nothing again.
 - A payment and a discard at the same moment never both succeed: the later one gets `SESSION_CLOSED` or `BILL_PAID`. A payment racing an edit gets `BILL_CHANGED` when the total changed.
-- The Pickup closes by itself once every ticket that is not cancelled is `served`; nobody has to call `/close`.
+- The Pickup closes by itself once every ticket that is not cancelled is `served`; nobody has to call `/close`, and while a ticket is unfinished it is refused with `PICKUP_IN_PROGRESS` (#152).
 - An unpaid Pickup is ended by discarding its order (`order.cancel`). `/close` on it is `BILL_UNPAID`; an owner or admin giving an `unpaidReason` discards it.
 
 **On a Card Reader (#156)** a held Pickup is paid like a table's bill (see [Card reader payments](#card-reader-payments-stripe-terminal)), with the same requests, answers and events:
 
 - Sending it to the reader releases nothing. Only the captured payment does, once, however often Stripe reports it: `pickup.updated` with the `pickupNumber`, `order.created`, then `bill.paid`.
-- While the reader waits, `order.update` and `order.cancel` of the held order are `BILL_FROZEN`; cancel the card reader payment first. Staff can still record cash or Card Terminal, which ends it, and an owner or admin can close with an `unpaidReason`, which discards the Pickup.
+- While the reader waits, `order.update` and `order.cancel` of the held order are `BILL_FROZEN`; cancel the card reader payment first. Staff can still record cash or Card Terminal, which ends it, and an owner or admin can close with an `unpaidReason`, which discards the Pickup. If the card already went through, the Payment is recorded and the close answers `PICKUP_IN_PROGRESS`: the order was just released.
 - A decline, a cancel or an expiry opens the bill again with the order still held, so it can be retried, changed, paid another way or discarded. After a change, Retry needs the new total.
 - A card that goes through for a Pickup that was discarded meanwhile is released, never charged.
 
@@ -437,7 +437,10 @@ refund.updated  { refund: Refund }                                              
 ```
 POST /sessions/:id/close (existing)          -> 409 BILL_UNPAID when the bill is above 0 and unpaid
 POST /sessions/:id/close { unpaidReason }    owner/admin only: closes anyway, reason stored
+                                             -> 409 PICKUP_IN_PROGRESS a paid Pickup with a ticket that is not finished (#152)
 ```
+
+A paid **Pickup** closes by itself once every ticket is served or cancelled, or it is refunded in full. Until then `/close` answers `PICKUP_IN_PROGRESS`, whoever asks and with or without an `unpaidReason`: hand it over, or refund it. An unpaid Pickup is discarded as before (Paying a Pickup), and tables close as before, also with unfinished tickets.
 
 ## Receipt (public, no auth, rate-limited)
 
