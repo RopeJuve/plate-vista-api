@@ -1,11 +1,21 @@
 import { Schema, model } from "mongoose";
 import { WEEKDAYS } from "./profile.schemas.js";
+import { DEFAULT_TYPE, RESTAURANT_TYPES } from "./settings.schemas.js";
 
 const restaurantSchema = new Schema(
   {
     name: { type: String, required: true, trim: true },
     slug: { type: String, required: true, unique: true, lowercase: true, trim: true },
     status: { type: String, enum: ["active", "inactive"], default: "active" },
+    // The Restaurant Type and what it switched on at registration; settings.js
+    // reads and changes them, also for records without these fields.
+    type: { type: String, enum: RESTAURANT_TYPES, default: DEFAULT_TYPE },
+    tablesEnabled: { type: Boolean, default: true },
+    pickupEnabled: { type: Boolean, default: false },
+    onlinePickupPaused: { type: Boolean, default: false },
+    // Counts up with every table opened, only so that opening a table writes
+    // this document and conflicts with switching tables off.
+    tableOpenings: { type: Number, default: 0 },
     settings: {
       currency: { type: String, default: "EUR" },
       timezone: { type: String, default: "Europe/Berlin" },

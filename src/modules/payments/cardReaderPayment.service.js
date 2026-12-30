@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import mongoose from "mongoose";
 import { z } from "zod";
 import Restaurant from "../restaurants/restaurant.model.js";
-import TableSession, { PAYMENT_IN_PROGRESS_KIND } from "../ordering/session.model.js";
+import TableSession, { PAYMENT_IN_PROGRESS_KIND, SESSION_KIND } from "../ordering/session.model.js";
 import CardReader from "../cardReaders/cardReader.model.js";
-import { busyReaders, withStripeStatus } from "../cardReaders/cardReader.service.js";
+import { busyDetails, busyReaders, withStripeStatus } from "../cardReaders/cardReader.service.js";
 import { getSessionBill } from "../ordering/order.service.js";
 import { findSession } from "../ordering/session.service.js";
 import { isTseActive } from "../tse/tse.service.js";
@@ -70,13 +70,15 @@ const withStatusNow = async (restaurantId, reader) => {
 
 const offline = () => new AppError("CARD_READER_OFFLINE", "The card reader is offline.");
 
-const busy = (tableNumber) =>
-  new AppError("CARD_READER_BUSY", "The card reader is taking another table's payment.", undefined, { tableNumber });
+const busy = (busyWith) => {
+  const other = busyWith?.kind === SESSION_KIND.PICKUP ? "bill" : "table";
+  return new AppError("CARD_READER_BUSY", `The card reader is taking another ${other}'s payment.`, undefined, busyDetails(busyWith));
+};
 
 // The error staff get when Stripe refuses the reader; null for other failures.
 const readerRefusal = (error) => {
   if (error?.code === "terminal_reader_offline") return offline();
-  if (error?.code === "terminal_reader_busy") return busy(null);
+  if (error?.code === "terminal_reader_busy") return busy();
   return null;
 };
 
@@ -129,7 +131,7 @@ const freeze = async (ctx, sessionId, expectedTotalCents, { reader, retry = fals
       }
       if (retry) reader = await findReader(ctx.restaurantId, previous.readerId, mongoSession);
       const busyWith = (await busyReaders(ctx.restaurantId, mongoSession)).get(String(reader._id));
-      if (busyWith) throw busy(busyWith.tableNumber);
+      if (busyWith) throw busy(busyWith);
       if (reader.status !== "online") throw offline();
       const attempt = {
         kind: PAYMENT_IN_PROGRESS_KIND.CARD_READER,

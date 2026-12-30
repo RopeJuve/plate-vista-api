@@ -5,6 +5,7 @@ import { parseOrThrow } from "../../shared/validate.js";
 import { isTseActive } from "../tse/tse.service.js";
 import { completeOnlinePayment, expireOnlinePayment, failOnlinePayment } from "../payments/onlinePayment.service.js";
 import { captureCardReaderAuthorization } from "../payments/cardReaderCapture.service.js";
+import { followStripeRefund } from "../payments/stripeRefund.service.js";
 import { failCardReaderAttempt } from "../payments/cardReaderFailure.service.js";
 import { updatePayoutAccountSchema } from "./payout.schemas.js";
 import {
@@ -86,14 +87,23 @@ export const updatePayoutAccount = async (restaurantId, input) => {
   return serializePayoutAccount(updated);
 };
 
-// Whether a guest may pay this bill online right now. Only the answer leaves
-// this function; guests never learn why or anything about the Payout Account.
-export const canPayBillOnline = async (restaurantId, bill) => {
+// Whether the restaurant can take an online payment at all right now. Only the
+// answer leaves this function; guests never learn why or anything about the
+// Payout Account.
+export const canTakeOnlinePayments = async (restaurantId) => {
   if (!process.env.STRIPE_SECRET_KEY) return false;
-  if (bill.session?.status !== "open" || bill.payment || !(bill.totalCents > 0)) return false;
   const restaurant = await Restaurant.findById(restaurantId).select("payoutAccount tse.setupStep").lean();
   const account = serializePayoutAccount(restaurant);
   return account.chargesEnabled && account.onlinePaymentsEnabled && isTseActive(restaurant);
+};
+
+// Whether a guest may pay this bill online right now.
+export const canPayBillOnline = async (restaurantId, bill) => {
+  // Stripe sends the guest back to the table's page, so there must be one. An
+  // online Pickup is paid through its own start (ordering/onlinePickup.service.js).
+  if (!bill.session?.tableId) return false;
+  if (bill.session.status !== "open" || bill.payment || !(bill.totalCents > 0)) return false;
+  return canTakeOnlinePayments(restaurantId);
 };
 
 // The Payout Account is created once; every later call reuses it, so an owner
@@ -139,6 +149,8 @@ const HANDLERS = {
   "payment_intent.amount_capturable_updated": (event) => captureCardReaderAuthorization(event),
   "payment_intent.payment_failed": (event) => failCardReaderAttempt(event),
   "terminal.reader.action_failed": (event) => failCardReaderAttempt(event),
+  "refund.updated": (event) => followStripeRefund(event),
+  "refund.failed": (event) => followStripeRefund(event),
 };
 
 export const handleStripeEvent = async (event) => {

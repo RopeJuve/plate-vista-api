@@ -1,6 +1,6 @@
 import mongoose from "mongoose";
 import currency from "currency.js";
-import Order from "./order.model.js";
+import Order, { NOT_HELD } from "./order.model.js";
 import { AppError } from "../../shared/errors.js";
 import Restaurant from "../restaurants/restaurant.model.js";
 
@@ -22,6 +22,8 @@ export const parseDateRange = (startDate, endDate) => {
 const activeMatch = (restaurantId, extra = {}) => ({
   restaurantId: asId(restaurantId),
   status: { $ne: "cancelled" },
+  refundedInFull: { $ne: true },
+  ...NOT_HELD,
   ...extra,
 });
 
@@ -47,8 +49,21 @@ const parseLimit = (value, fallback) => {
 const bestSellersFirst = { numSold: -1, totalCents: -1, menu_item: 1 };
 
 // One document per line that was sold: lines of a cancelled ticket are left
-// out even when the rest of their order went ahead.
-const soldLines = [{ $unwind: "$items" }, { $match: { "items.status": { $ne: "cancelled" } } }];
+// out even when the rest of their order went ahead, and so are refunded items.
+const refundedQuantity = { $ifNull: ["$items.refundedQuantity", 0] };
+const soldLines = [
+  { $unwind: "$items" },
+  { $match: { "items.status": { $ne: "cancelled" } } },
+  {
+    $set: {
+      "items.quantity": { $subtract: ["$items.quantity", refundedQuantity] },
+      "items.lineTotalCents": {
+        $subtract: ["$items.lineTotalCents", { $multiply: [refundedQuantity, "$items.unitPriceCents"] }],
+      },
+    },
+  },
+  { $match: { "items.quantity": { $gt: 0 } } },
+];
 
 const groupByMenuItem = {
   $group: {
@@ -215,7 +230,7 @@ export const getOrdersByDate = async (restaurantId, query) => {
 };
 
 export const getUserOrders = async (restaurantId, userId) => {
-  const orders = await Order.find({ restaurantId, userId, status: { $ne: "cancelled" } })
+  const orders = await Order.find({ restaurantId, userId, status: { $ne: "cancelled" }, ...NOT_HELD })
     .sort({ createdAt: -1 })
     .lean();
   if (orders.length === 0) throw new AppError("NOT_FOUND", "Not found", 404);

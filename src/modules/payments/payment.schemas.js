@@ -16,6 +16,34 @@ export const recordPaymentSchema = z.object({
     .min(0, "expectedTotalCents must be >= 0"),
 });
 
+export const refundSchema = z.object({
+  reason: z
+    .string({ error: "reason is required" })
+    .trim()
+    .min(1, "reason is required")
+    .max(500, "reason must be at most 500 characters"),
+  clientRefundId: z
+    .string({ error: "clientRefundId is required" })
+    .trim()
+    .min(1, "clientRefundId is required")
+    .max(100, "clientRefundId must be at most 100 characters"),
+  // Left out: everything that is left. An empty list never means that.
+  lines: z
+    .array(
+      z.object({
+        productId: z.string({ error: "productId is required" }).min(1, "productId is required"),
+        quantity: z
+          .number({ error: "quantity must be a whole number" })
+          .int("quantity must be a whole number")
+          .min(1, "quantity must be at least 1"),
+      }),
+      { error: "lines must be a list of items" }
+    )
+    .min(1, "lines must name at least one item")
+    .refine((lines) => new Set(lines.map(({ productId }) => productId)).size === lines.length, "lines must name each item once")
+    .optional(),
+});
+
 export const closeSessionSchema = z.object({
   unpaidReason: z
     .string()

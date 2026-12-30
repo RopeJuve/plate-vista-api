@@ -1,6 +1,7 @@
-import { randomBytes } from "node:crypto";
 import { Schema, model } from "mongoose";
+import { newLinkToken } from "../../shared/linkToken.js";
 import { tenantPlugin } from "../../shared/tenantPlugin.js";
+import { VAT_RATES } from "../categories/category.model.js";
 
 export const PAYMENT_METHOD = Object.freeze({
   CASH: "CASH",
@@ -11,11 +12,10 @@ export const PAYMENT_METHOD = Object.freeze({
 export const PAYMENT_METHODS = Object.values(PAYMENT_METHOD);
 export const SIGNATURE_STATUSES = ["PENDING", "SIGNED", "FAILED"];
 
-export const newReceiptToken = () => randomBytes(16).toString("hex");
-
-// The TSE's Kassenbeleg transaction for this payment (ADR-0003). It is signed
-// after the reply (ADR-0005), so a payment starts PENDING.
-const tseSchema = new Schema(
+// The TSE's Kassenbeleg transaction for this payment (ADR-0003), or for a
+// Refund (ADR-0012). It is signed after the reply (ADR-0005), so it starts
+// PENDING.
+export const kassenbelegTseSchema = new Schema(
   {
     status: { type: String, enum: SIGNATURE_STATUSES, default: "PENDING" },
     txId: { type: String },
@@ -61,18 +61,35 @@ const cardDetailsSchema = new Schema(
   { _id: false }
 );
 
+// One line of the bill that was paid (or refunded), at the price and VAT rate
+// it was sold at.
+export const billLineFields = {
+  productId: { type: Schema.Types.ObjectId, required: true },
+  title: { type: String, required: true },
+  quantity: { type: Number, required: true, min: 1 },
+  unitPriceCents: { type: Number, required: true },
+  lineTotalCents: { type: Number, required: true },
+  vatRate: { type: String, enum: VAT_RATES, required: true },
+};
+const paidLineSchema = new Schema({ ...billLineFields, orderedAt: { type: Date } }, { _id: false });
+
 const paymentSchema = new Schema(
   {
     restaurantId: { type: Schema.Types.ObjectId, ref: "Restaurant", required: true },
     sessionId: { type: Schema.Types.ObjectId, ref: "TableSession", required: true },
-    tableId: { type: Schema.Types.ObjectId, ref: "Table", required: true },
+    // Absent when the session has no table (ADR-0010).
+    tableId: { type: Schema.Types.ObjectId, ref: "Table" },
     method: { type: String, enum: PAYMENT_METHODS, required: true },
     amountCents: { type: Number, required: true, min: 1 },
     paidAt: { type: Date, required: true },
     paidBy: { type: Schema.Types.ObjectId, ref: "Employee" },
     clientPaymentId: { type: String, required: true },
-    receiptToken: { type: String, required: true, default: newReceiptToken },
-    tse: { type: tseSchema, default: () => ({}) },
+    receiptToken: { type: String, required: true, default: newLinkToken },
+    // What a Pickup's payment paid for. Its order can change afterwards by a
+    // Refund, which the Receipt and the signature must not follow (ADR-0012).
+    // Absent for a table: a paid bill there never changes.
+    lines: { type: [paidLineSchema], default: undefined },
+    tse: { type: kassenbelegTseSchema, default: () => ({}) },
     card: { type: cardDetailsSchema },
   },
   { timestamps: true }

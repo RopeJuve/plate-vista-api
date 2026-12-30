@@ -8,6 +8,15 @@ export const ErrorCodes = {
   JOIN_CODE_INVALID: "JOIN_CODE_INVALID",
   INVALID_TRANSITION: "INVALID_TRANSITION",
   SESSION_CLOSED: "SESSION_CLOSED",
+  TABLES_DISABLED: "TABLES_DISABLED",
+  TABLES_IN_USE: "TABLES_IN_USE",
+  PICKUP_DISABLED: "PICKUP_DISABLED",
+  // The database still has the index from before Pickups (ordering/pickupReadiness.js).
+  PICKUP_UNAVAILABLE: "PICKUP_UNAVAILABLE",
+  // A paid Pickup with a ticket that is not served or cancelled is not closed by hand.
+  PICKUP_IN_PROGRESS: "PICKUP_IN_PROGRESS",
+  ONLINE_PICKUP_PAUSED: "ONLINE_PICKUP_PAUSED",
+  RESTAURANT_CLOSED: "RESTAURANT_CLOSED",
   RATE_LIMITED: "RATE_LIMITED",
   RESTAURANT_DETAILS_MISSING: "RESTAURANT_DETAILS_MISSING",
   TSE_SETUP_FAILED: "TSE_SETUP_FAILED",
@@ -16,6 +25,8 @@ export const ErrorCodes = {
   BILL_CHANGED: "BILL_CHANGED",
   BILL_EMPTY: "BILL_EMPTY",
   BILL_UNPAID: "BILL_UNPAID",
+  REFUND_UNAVAILABLE: "REFUND_UNAVAILABLE",
+  NOTHING_TO_REFUND: "NOTHING_TO_REFUND",
   STRIPE_NOT_CONFIGURED: "STRIPE_NOT_CONFIGURED",
   STRIPE_SIGNATURE_INVALID: "STRIPE_SIGNATURE_INVALID",
   // A webhook event destination set up with the other payload style (thin vs snapshot).
@@ -61,6 +72,13 @@ export const STATUS_BY_CODE = {
   JOIN_CODE_INVALID: 403,
   INVALID_TRANSITION: 409,
   SESSION_CLOSED: 409,
+  TABLES_DISABLED: 409,
+  TABLES_IN_USE: 409,
+  PICKUP_DISABLED: 409,
+  PICKUP_UNAVAILABLE: 409,
+  PICKUP_IN_PROGRESS: 409,
+  ONLINE_PICKUP_PAUSED: 409,
+  RESTAURANT_CLOSED: 409,
   RATE_LIMITED: 429,
   RESTAURANT_DETAILS_MISSING: 422,
   TSE_SETUP_FAILED: 502,
@@ -69,6 +87,8 @@ export const STATUS_BY_CODE = {
   BILL_CHANGED: 409,
   BILL_EMPTY: 422,
   BILL_UNPAID: 409,
+  REFUND_UNAVAILABLE: 409,
+  NOTHING_TO_REFUND: 409,
   STRIPE_NOT_CONFIGURED: 503,
   STRIPE_SIGNATURE_INVALID: 400,
   STRIPE_WEBHOOK_WRONG_PAYLOAD: 400,
@@ -118,6 +138,7 @@ export const duplicateKeyOn = (error) => {
   const text = `${error.message || ""} ${error.cause?.message || ""}`;
   if (text.includes("clientOrderId")) return "clientOrderId";
   if (text.includes("clientPaymentId")) return "clientPaymentId";
+  if (text.includes("pickup.number")) return "pickupNumber";
   if (text.includes("tableId")) return "tableId";
   if (text.includes("title")) return "title";
   if (text.includes("tableNumber")) return "tableNumber";

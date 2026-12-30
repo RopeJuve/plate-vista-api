@@ -159,9 +159,34 @@ export const createOnlinePaymentCheckout = async ({
 };
 
 // Reads a Checkout Session from the restaurant's Payout Account, as Stripe
-// keeps it now: the same object `checkout.session.completed` carries.
-export const retrieveOnlinePaymentCheckout = ({ stripeAccountId, checkoutSessionId }) =>
-  client().checkout.sessions.retrieve(checkoutSessionId, {}, { stripeAccount: stripeAccountId });
+// keeps it now: the same object `checkout.session.completed` carries. With
+// `timeoutMs` it asks once and gives up after that, for a guest who waits.
+export const retrieveOnlinePaymentCheckout = ({ stripeAccountId, checkoutSessionId, timeoutMs }) =>
+  client().checkout.sessions.retrieve(
+    checkoutSessionId,
+    {},
+    { stripeAccount: stripeAccountId, ...(timeoutMs ? { timeout: timeoutMs, maxNetworkRetries: 0 } : {}) }
+  );
+
+// Whether the payment of a completed Checkout Session has failed for good. The
+// Checkout Session itself looks the same as while a delayed payment (a bank
+// debit) is processed, so its PaymentIntent is read: a failed payment puts it
+// back to `requires_payment_method`, or cancels it. Nobody can give a completed
+// Checkout Session another payment method, so neither can still succeed. Every
+// other status, also one we don't know, can.
+const FAILED_FOR_GOOD = ["requires_payment_method", "canceled"];
+export const hasOnlinePaymentFailed = async ({ stripeAccountId, checkoutSessionId }) => {
+  const checkout = await client().checkout.sessions.retrieve(
+    checkoutSessionId,
+    { expand: ["payment_intent"] },
+    { stripeAccount: stripeAccountId }
+  );
+  return (
+    checkout.status === "complete" &&
+    checkout.payment_status === "unpaid" &&
+    FAILED_FOR_GOOD.includes(checkout.payment_intent?.status)
+  );
+};
 
 const fromUnix = (seconds) => (Number.isFinite(seconds) ? new Date(seconds * 1000) : undefined);
 
@@ -274,15 +299,88 @@ export const constructWebhookEvent = (rawBody, signature) => {
   }
 };
 
+// Has a refund give the platform fee back too, in proportion. Stripe refuses to
+// give back a fee that was never taken. The fee of a paid PaymentIntent never
+// changes, so the same refund is always asked for with the same parameters.
+const feeRefundOf = async (paymentIntentId, options) => {
+  const intent = await client().paymentIntents.retrieve(paymentIntentId, {}, options);
+  return intent.application_fee_amount > 0 ? { refund_application_fee: true } : {};
+};
+
 // Refunds a Late Payment in full on the restaurant's Payout Account, with the
 // platform fee given back too. The Checkout Session id is the idempotency
 // key, so a retried webhook never refunds twice.
 export const refundOnlinePayment = async ({ stripeAccountId, paymentIntentId, checkoutSessionId }) => {
+  const feeRefund = await feeRefundOf(paymentIntentId, { stripeAccount: stripeAccountId });
   const refund = await client().refunds.create(
-    { payment_intent: paymentIntentId, refund_application_fee: true },
+    { payment_intent: paymentIntentId, ...feeRefund },
     { stripeAccount: stripeAccountId, idempotencyKey: checkoutSessionId }
   );
   return { refundId: refund.id };
+};
+
+// A Refund's money (ADR-0012), one Stripe refund per attempt. Without an
+// account Stripe would act on the platform's own.
+const onAccount = (stripeAccountId) => {
+  if (!stripeAccountId) throw new Error("a refund needs the restaurant's Payout Account");
+  return { stripeAccount: stripeAccountId };
+};
+
+const toStripeRefund = (refund) => ({
+  id: refund.id,
+  attempt: Number(refund.metadata?.attempt),
+  // pending, requires_action, succeeded, failed or canceled.
+  status: refund.status,
+  pendingReason: refund.pending_reason,
+  failureReason: refund.failure_reason,
+});
+
+// Every Stripe refund that was made for this Refund, whichever attempt it was.
+export const findStripeRefunds = async ({ stripeAccountId, paymentIntentId, refundId }) => {
+  const found = [];
+  let startingAfter;
+  for (;;) {
+    const page = await client().refunds.list(
+      { payment_intent: paymentIntentId, limit: 100, ...(startingAfter ? { starting_after: startingAfter } : {}) },
+      onAccount(stripeAccountId)
+    );
+    found.push(...page.data.filter((refund) => refund.metadata?.refundId === String(refundId)).map(toStripeRefund));
+    if (!page.has_more || page.data.length === 0) return found;
+    startingAfter = page.data[page.data.length - 1].id;
+  }
+};
+
+// How long Stripe gets to answer, with one repeat by the SDK, so that sending
+// a refund always ends well within the time a caller holds it for.
+const REFUND_TIMEOUT = { timeout: 20_000, maxNetworkRetries: 1 };
+
+// Sends the money back to the card, with the platform's fee in proportion. The
+// same attempt gets the same Stripe refund again, for as long as Stripe
+// remembers the key (a day). Returns { refund }, or { refused: { code, message } }
+// when Stripe said no. Anything else throws, and then the money may have left.
+export const sendRefund = async ({ stripeAccountId, paymentIntentId, restaurantId, refundId, attempt, amountCents }) => {
+  const options = onAccount(stripeAccountId);
+  const feeRefund = await feeRefundOf(paymentIntentId, options);
+  try {
+    const refund = await client().refunds.create(
+      {
+        payment_intent: paymentIntentId,
+        amount: amountCents,
+        ...feeRefund,
+        metadata: { restaurantId: String(restaurantId), refundId: String(refundId), attempt: String(attempt) },
+      },
+      { ...options, ...REFUND_TIMEOUT, idempotencyKey: `refund-${refundId}-${attempt}` }
+    );
+    return { refund: toStripeRefund(refund) };
+  } catch (error) {
+    if (error?.type !== "StripeInvalidRequestError" && error?.type !== "StripeCardError") throw error;
+    return { refused: { code: error.code, message: error.message } };
+  }
+};
+
+// Throws STRIPE_NOT_CONFIGURED unless the server can reach Stripe.
+export const assertRefundsConfigured = () => {
+  client();
 };
 
 // Stripe Terminal (ADR-0008). Card readers and their Location live on the

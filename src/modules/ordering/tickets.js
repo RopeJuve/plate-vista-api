@@ -44,11 +44,17 @@ export const linesOnActiveTickets = (items, tickets) => {
   return items.filter((line) => active.has(stationOf(line)));
 };
 
-// Lines of a cancelled ticket come off the total. A fully cancelled order
+// What is left of a line after Refunds (ADR-0012).
+export const remainingQuantity = (line) => line.quantity - (line.refundedQuantity || 0);
+
+// Lines of a cancelled ticket and refunded items come off the total. A fully cancelled order
 // keeps the total of what was cancelled.
 export const orderTotalCents = (items, tickets) => {
-  const counted = tickets.some(isActive) ? linesOnActiveTickets(items, tickets) : items;
-  return counted.reduce((sum, line) => sum + line.lineTotalCents, 0);
+  if (!tickets.some(isActive)) return items.reduce((sum, line) => sum + line.lineTotalCents, 0);
+  return linesOnActiveTickets(items, tickets).reduce(
+    (sum, line) => sum + line.lineTotalCents - (line.refundedQuantity || 0) * line.unitPriceCents,
+    0
+  );
 };
 
 // What to store after the tickets changed: the tickets, each line's copy of

@@ -11,7 +11,7 @@ import mongoose from "mongoose";
 import "../src/config/load-dotenv.js";
 import { connectToDatabase, disconnectDatabase } from "../src/db/db.js";
 
-const COLLECTIONS = ["orders", "tablesessions", "tables", "menuitems", "employees"];
+const COLLECTIONS = ["orders", "tablesessions", "pickupcounters", "tables", "menuitems", "employees"];
 
 const arg = (name) => {
   const index = process.argv.indexOf(`--${name}`);

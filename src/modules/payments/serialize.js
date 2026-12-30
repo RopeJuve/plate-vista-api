@@ -1,3 +1,4 @@
+import { REFUND_STATUS } from "./refund.model.js";
 import { toIso as iso } from "../../shared/iso.js";
 
 // How the guest paid by card, as kept on the Payment (`card`): the contract's
@@ -35,3 +36,42 @@ export const serializePayment = (payment) => {
     paymentDetails: source.method === "CARD_READER" ? serializePaymentDetails(source.card) : null,
   };
 };
+
+const serializeRefundSignature = ({ status, waitsForPayment }) => ({
+  status,
+  ...(waitsForPayment && status !== "SIGNED" ? { waitsFor: "PAYMENT" } : {}),
+});
+
+// The contract's Refund. A guest's says nothing about why, by whom, its
+// signature, or what went wrong with it.
+export const serializeRefund = (refund, { guest = false } = {}) => ({
+  id: String(refund._id),
+  sessionId: String(refund.sessionId),
+  paymentId: String(refund.paymentId),
+  status: refund.status,
+  method: refund.method,
+  lines: refund.lines.map((line) => ({
+    productId: String(line.productId),
+    title: line.title,
+    quantity: line.quantity,
+    unitPriceCents: line.unitPriceCents,
+    lineTotalCents: line.lineTotalCents,
+    vatRate: line.vatRate,
+  })),
+  amountCents: refund.amountCents,
+  createdAt: iso(refund.createdAt),
+  refundedAt: iso(refund.refundedAt),
+  receiptToken: refund.receiptToken,
+  ...(guest
+    ? {}
+    : {
+        reason: refund.reason,
+        refundedBy: refund.refundedBy ? String(refund.refundedBy) : null,
+        signature: refund.tse ? serializeRefundSignature(refund.tse) : null,
+        pendingReason: refund.status === REFUND_STATUS.PENDING ? (refund.pendingReason ?? "UNCONFIRMED") : null,
+        failure:
+          refund.status === REFUND_STATUS.FAILED && refund.failure
+            ? { reason: refund.failure.reason, message: refund.failure.message, failedAt: iso(refund.failure.at) }
+            : null,
+      }),
+});

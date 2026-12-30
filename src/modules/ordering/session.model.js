@@ -1,9 +1,20 @@
 import { Schema, model } from "mongoose";
+import { customAlphabet } from "nanoid";
 import { tenantPlugin } from "../../shared/tenantPlugin.js";
+
+// What guests read to each other to join a table's session. No 0/O or 1/I.
+export const newSessionCode = customAlphabet("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", 4);
 
 // The kinds of payment a bill can be frozen for.
 export const PAYMENT_IN_PROGRESS_KIND = Object.freeze({ ONLINE: "online", CARD_READER: "card_reader" });
 export const PAYMENT_IN_PROGRESS_KINDS = Object.values(PAYMENT_IN_PROGRESS_KIND);
+
+// What a session (the Bill) is for: a table's visit, or a Pickup, which has no
+// table (docs/adr/0010-a-pickup-is-a-session-without-a-table.md).
+export const SESSION_KIND = Object.freeze({ TABLE: "table", PICKUP: "pickup" });
+
+// Where a Pickup was entered: by staff at the counter, or online by the guest.
+export const PICKUP_CHANNEL = Object.freeze({ COUNTER: "counter", ONLINE: "online" });
 
 // One attempt to take the bill's payment; see paymentInProgress below.
 const attemptFields = {
@@ -34,7 +45,39 @@ const sessionSchema = new Schema(
       required: true,
       index: true,
     },
-    tableId: { type: Schema.Types.ObjectId, ref: "Table", required: true },
+    kind: { type: String, enum: Object.values(SESSION_KIND), default: SESSION_KIND.TABLE, required: true },
+    // Present exactly when the kind is `table`.
+    tableId: {
+      type: Schema.Types.ObjectId,
+      ref: "Table",
+      required() {
+        return this.kind === SESSION_KIND.TABLE;
+      },
+      validate: {
+        validator(tableId) {
+          return tableId == null || this.kind === SESSION_KIND.TABLE;
+        },
+        message: "a session without a table takes no tableId",
+      },
+    },
+    // Only for the kind `pickup`. The number and its business day come with the
+    // Payment, so a Pickup without a number was never paid.
+    pickup: {
+      type: new Schema(
+        {
+          channel: { type: String, enum: Object.values(PICKUP_CHANNEL), required: true },
+          guestName: { type: String },
+          number: { type: Number },
+          businessDay: { type: String },
+          // The online guest's only key to this Pickup, unguessable; never shown to staff.
+          token: { type: String },
+          // What its Refunds that are done gave back.
+          refundedCents: { type: Number },
+        },
+        { _id: false }
+      ),
+      default: undefined,
+    },
     status: {
       type: String,
       enum: ["open", "paying", "closed"],
@@ -81,10 +124,30 @@ const sessionSchema = new Schema(
   { timestamps: true }
 );
 
+// One open session per table. It covers only sessions that have a table: a
+// restaurant has many open sessions without one. The name differs from the
+// older index's (`tableId_1`, which counted those as one table) so that both
+// can exist while migrateSessionTableIndex.js replaces it.
+export const OPEN_SESSION_PER_TABLE_INDEX = Object.freeze({
+  fields: { tableId: 1 },
+  options: {
+    name: "tableId_1_open",
+    unique: true,
+    partialFilterExpression: { status: "open", tableId: { $type: "objectId" } },
+  },
+});
+sessionSchema.index(OPEN_SESSION_PER_TABLE_INDEX.fields, { ...OPEN_SESSION_PER_TABLE_INDEX.options });
+
+// A safeguard: the counter gives each Pickup Number out once (pickup.service.js).
 sessionSchema.index(
-  { tableId: 1 },
-  { unique: true, partialFilterExpression: { status: "open" } }
+  { restaurantId: 1, "pickup.businessDay": 1, "pickup.number": 1 },
+  { unique: true, partialFilterExpression: { "pickup.number": { $type: "number" } } }
 );
+
+sessionSchema.index({ "pickup.token": 1 }, { unique: true, partialFilterExpression: { "pickup.token": { $type: "string" } } });
+
+// For the guest name sweep (guestNames.js): only sessions that still have one.
+sessionSchema.index({ "pickup.guestName": 1 }, { partialFilterExpression: { "pickup.guestName": { $type: "string" } } });
 
 sessionSchema.plugin(tenantPlugin);
 

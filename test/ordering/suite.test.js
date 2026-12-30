@@ -38,6 +38,7 @@ import Restaurant from "../../src/modules/restaurants/restaurant.model.js";
 import Category from "../../src/modules/categories/category.model.js";
 import ImportDraft from "../../src/modules/menuImports/importDraft.model.js";
 import OnlinePaymentRefund from "../../src/modules/payments/onlinePaymentRefund.model.js";
+import Refund from "../../src/modules/payments/refund.model.js";
 import CardReader from "../../src/modules/cardReaders/cardReader.model.js";
 import { registerRestaurant } from "../../src/modules/staff/staff.service.js";
 import { hasCompleteLegalDetails } from "../../src/modules/restaurants/legal.js";
@@ -2480,6 +2481,8 @@ const AUTHENTICATED_ROUTES = [
   "GET /api/v1/sessions/:id/receipt-token",
   "POST /api/v1/sessions/:id/close",
   "POST /api/v1/sessions/:id/payments",
+  "POST /api/v1/sessions/:id/refunds",
+  "POST /api/v1/sessions/:id/refunds/:refundId/retry",
   "POST /api/v1/sessions/:id/online-payment",
   "POST /api/v1/sessions/:id/online-payment/cancel",
   "POST /api/v1/sessions/:id/card-reader-payment",
@@ -2503,6 +2506,8 @@ const AUTHENTICATED_ROUTES = [
   "GET /api/v1/staff/board",
   "GET /api/v1/restaurant/legal",
   "PUT /api/v1/restaurant/legal",
+  "GET /api/v1/restaurant/settings",
+  "PATCH /api/v1/restaurant/settings",
   "GET /api/v1/restaurant/profile",
   "PUT /api/v1/restaurant/profile",
   "POST /api/v1/restaurant/profile/logo-upload-signature",
@@ -2510,6 +2515,7 @@ const AUTHENTICATED_ROUTES = [
   "POST /api/v1/restaurant/payout-account",
   "PATCH /api/v1/restaurant/payout-account",
   "GET /api/v1/restaurant/online-payment-refunds",
+  "GET /api/v1/restaurant/refunds/attention",
   "GET /api/v1/restaurant/card-readers",
   "POST /api/v1/restaurant/card-readers",
   "POST /api/v1/restaurant/card-readers/simulated",
@@ -2738,6 +2744,19 @@ test("cross-tenant lists, creates, stats, public menu, and sockets stay inside r
   const bLegalNow = await Restaurant.findById(b.restaurant._id).lean();
   assert.equal(bLegalNow.legal.legalName, `B Legal ${tag}`);
   assert.equal(bLegalNow.legal.vatId ?? null, null);
+  // Restaurant type and switches: A only ever reads and changes its own.
+  await Restaurant.updateOne({ _id: b.restaurant._id }, { $set: { type: "imbiss" } });
+  const aSettings = await asA("get", "/api/v1/restaurant/settings");
+  cover("GET", "/api/v1/restaurant/settings");
+  assert.equal(aSettings.status, 200);
+  assert.equal(aSettings.body.type, "restaurant");
+  const aSettingsSaved = await asA("patch", "/api/v1/restaurant/settings").send({
+    restaurantId: String(b.restaurant._id),
+    pickupEnabled: true,
+  });
+  cover("PATCH", "/api/v1/restaurant/settings");
+  assert.equal(aSettingsSaved.status, 200);
+  assert.equal((await Restaurant.findById(b.restaurant._id).lean()).pickupEnabled, false);
   // Restaurant Profile: A only ever reads and writes its own, and cannot use B's logo.
   const bHours = { mon: [{ open: "08:00", close: "09:00" }] };
   await Restaurant.updateOne({ _id: b.restaurant._id }, { $set: { "profile.openingHours": bHours } });
@@ -2811,6 +2830,20 @@ test("cross-tenant lists, creates, stats, public menu, and sockets stay inside r
   cover("GET", "/api/v1/restaurant/online-payment-refunds");
   assert.equal(aRefunds.status, 200);
   assert.deepEqual(aRefunds.body, { items: [], nextBefore: null });
+  // Refunds that need attention: A's list never shows B's.
+  const bRefund = await Refund.create({
+    restaurantId: b.restaurant._id,
+    sessionId: orderB.order.sessionId,
+    paymentId: new mongoose.Types.ObjectId(),
+    clientRefundId: `refund-${tag}`,
+    method: "ONLINE",
+    lines: [{ productId: hidden._id, title: "Beer", quantity: 1, unitPriceCents: 450, lineTotalCents: 450, vatRate: "NORMAL" }],
+    amountCents: 450,
+    reason: "Sold out",
+  });
+  const aAttention = await asA("get", "/api/v1/restaurant/refunds/attention");
+  cover("GET", "/api/v1/restaurant/refunds/attention");
+  assert.deepEqual([aAttention.status, aAttention.body], [200, { items: [] }]);
   // Payout Account: A's owner reads and sets up only A's, never B's.
   const bStripeAccountId = `acct_b_${tag}`;
   await Restaurant.updateOne(
@@ -3061,6 +3094,8 @@ test("cross-tenant lists, creates, stats, public menu, and sockets stay inside r
     ["get", `/api/v1/sessions/${orderB.order.sessionId}/receipt-token`, "GET /api/v1/sessions/:id/receipt-token"],
     ["post", `/api/v1/sessions/${orderB.order.sessionId}/close`, "POST /api/v1/sessions/:id/close"],
     ["post", `/api/v1/sessions/${orderB.order.sessionId}/payments`, "POST /api/v1/sessions/:id/payments"],
+    ["post", `/api/v1/sessions/${orderB.order.sessionId}/refunds`, "POST /api/v1/sessions/:id/refunds"],
+    ["post", `/api/v1/sessions/${orderB.order.sessionId}/refunds/${bRefund._id}/retry`, "POST /api/v1/sessions/:id/refunds/:refundId/retry"],
     ["post", `/api/v1/sessions/${orderB.order.sessionId}/online-payment`, "POST /api/v1/sessions/:id/online-payment"],
     ["post", `/api/v1/sessions/${orderB.order.sessionId}/online-payment/cancel`, "POST /api/v1/sessions/:id/online-payment/cancel"],
     ["post", `/api/v1/sessions/${orderB.order.sessionId}/card-reader-payment`, "POST /api/v1/sessions/:id/card-reader-payment"],

@@ -9,9 +9,18 @@
 //   fake.failNext("checkout.sessions.create");            // the next such call throws a Stripe error
 //   fake.setDown(true);                                   // every call throws a Stripe error until setDown(false)
 //   fake.refundsCreated();                                // refunds Stripe actually made (idempotent replays not counted)
+//   fake.nextRefund({ status: "pending", pending_reason: "processing" }); // how the next refund Stripe makes comes out (default: succeeded)
+//   fake.changeRefund(id, { status: "failed", failure_reason: "declined" }); // Stripe changes a refund later; returns it (for webhook events)
+//   fake.refundsOn(stripeAccount);                       // refunds Stripe has on that account, oldest first
+//   fake.addPaidIntent("pi_1", { stripeAccount, amount: 1450, fee: 0 }); // a paid PaymentIntent of a made-up Checkout Session
+//   fake.forgetIdempotencyKeys();                        // a day later: a repeated refund key is a new request
+//   fake.afterNext("refunds.create", async () => {});     // runs once Stripe did the next such call, before the reply arrives
+//   fake.loseReply("refunds.create");                     // Stripe does the next such call, but the reply never arrives
 //   fake.completeCheckoutSession(id);                     // the guest paid: expiring it now fails as Stripe does
 //   fake.completeCheckoutSession(id, { type: "paypal" }); // ... with these payment_method_details (default: a Visa card)
 //   fake.processCheckoutSession(id);                      // the guest finished Checkout with a delayed method (a bank debit): complete, still unpaid
+//   fake.failDelayedPayment(id);                         // ... and that delayed payment failed: the PaymentIntent says so, the Checkout Session looks the same
+//   fake.changeCheckoutIntent(id, { status: "requires_action" }); // the PaymentIntent of a finished Checkout Session, as Stripe has it now
 //   fake.pairingCode({ deviceType: "stripe_s700" });     // a code a real reader shows on screen; returns it
 //   fake.setReaderStatus(readerId, "offline");           // what the reader reports to Stripe now
 //   fake.readersOn(stripeAccount);                       // readers Stripe has registered on that account
@@ -108,6 +117,8 @@ export const createFakeStripe = () => {
   // Stripe replays the first response for a repeated idempotency key.
   const idempotent = new Map();
   const refunds = [];
+  const refundReplies = new Map();
+  let refundOutcome = null;
   // Checkout Sessions by id, as Stripe keeps them.
   const checkouts = new Map();
   // Stripe Terminal: Locations and readers by id, each kept with the account
@@ -167,6 +178,63 @@ export const createFakeStripe = () => {
     throw error;
   };
 
+  // What happens between Stripe doing a call and its reply arriving.
+  const beforeReply = new Map();
+  const reply = async (op, result) => {
+    const hook = beforeReply.get(op);
+    beforeReply.delete(op);
+    if (hook) await hook(result);
+    return result;
+  };
+
+  // The payment behind a PaymentIntent: what was taken, and the platform's fee.
+  const paymentOf = (id, stripeAccount) => {
+    const intent = intents.get(id);
+    if (intent?.stripeAccount === stripeAccount) return { amount: intent.amount_received, fee: intent.application_fee_amount };
+    const checkout = [...checkouts.values()].find((found) => found.payment_intent?.id === id && found.stripeAccount === stripeAccount);
+    return checkout ? { amount: checkout.amount_total, fee: checkout.payment_intent.application_fee_amount } : null;
+  };
+
+  const makeRefund = (params, options) => {
+    const payment = paymentOf(params.payment_intent, options.stripeAccount);
+    if (!payment) {
+      throw invalidRequest(`No such payment_intent: '${params.payment_intent}'`, {
+        code: "resource_missing",
+        param: "payment_intent",
+        statusCode: 404,
+      });
+    }
+    const sentBack = refunds
+      .filter((refund) => refund.payment_intent === params.payment_intent && !["failed", "canceled"].includes(refund.status))
+      .reduce((sum, refund) => sum + refund.amount, 0);
+    const left = payment.amount - sentBack;
+    if (left <= 0) {
+      throw invalidRequest(`Charge for ${params.payment_intent} has already been refunded.`, { code: "charge_already_refunded" });
+    }
+    if ((params.amount ?? left) > left) {
+      throw invalidRequest("Refund amount is greater than unrefunded amount on charge", { param: "amount" });
+    }
+    if (params.refund_application_fee && !payment.fee) {
+      throw invalidRequest(
+        `Attempting to refund_application_fee on ${params.payment_intent}, but it has no application fee`,
+        { param: "refund_application_fee" }
+      );
+    }
+    const refund = {
+      id: `re_${randomBytes(12).toString("hex")}`,
+      object: "refund",
+      amount: params.amount ?? left,
+      created: Math.floor(Date.now() / 1000),
+      metadata: { ...params.metadata },
+      payment_intent: params.payment_intent,
+      status: "succeeded",
+      ...refundOutcome,
+    };
+    refundOutcome = null;
+    refunds.push(Object.assign(refund, { stripeAccount: options.stripeAccount }));
+    return withoutAccount(structuredClone(refund));
+  };
+
   const account = (id) => {
     const found = store.get(id);
     if (!found) {
@@ -195,6 +263,40 @@ export const createFakeStripe = () => {
     accountsCreated: () => calls.filter(([op]) => op === "v2.core.accounts.create").length,
     checkoutSessionsCreated: () => calls.filter(([op]) => op === "checkout.sessions.create").length,
     refundsCreated: () => refunds.length,
+    refundsOn: (stripeAccount) =>
+      refunds.filter((refund) => refund.stripeAccount === stripeAccount).map((refund) => withoutAccount(structuredClone(refund))),
+    nextRefund(outcome) {
+      refundOutcome = outcome;
+    },
+    changeRefund(id, fields) {
+      const refund = refunds.find((found) => found.id === id);
+      return withoutAccount(structuredClone(Object.assign(refund, fields)));
+    },
+    addPaidIntent(id, { stripeAccount, amount, fee = null }) {
+      intents.set(id, {
+        id,
+        object: "payment_intent",
+        amount,
+        amount_received: amount,
+        application_fee_amount: fee,
+        status: "succeeded",
+        latest_charge: null,
+        stripeAccount,
+      });
+    },
+    forgetIdempotencyKeys() {
+      refundReplies.clear();
+    },
+    afterNext(op, hook) {
+      beforeReply.set(op, hook);
+    },
+    loseReply(op) {
+      beforeReply.set(op, () => {
+        const error = new Error("An error occurred with our connection to Stripe.");
+        error.type = "StripeConnectionError";
+        throw error;
+      });
+    },
     completeCheckoutSession(id, paymentMethodDetails = cardDetails()) {
       const suffix = randomBytes(8).toString("hex");
       Object.assign(checkouts.get(id), {
@@ -203,6 +305,8 @@ export const createFakeStripe = () => {
         payment_intent: {
           id: `pi_${suffix}`,
           object: "payment_intent",
+          status: "succeeded",
+          application_fee_amount: checkouts.get(id).application_fee_amount,
           latest_charge: {
             id: `ch_${suffix}`,
             object: "charge",
@@ -220,8 +324,17 @@ export const createFakeStripe = () => {
       Object.assign(checkouts.get(id), {
         status: "complete",
         payment_status: "unpaid",
-        payment_intent: { id: `pi_${randomBytes(8).toString("hex")}`, object: "payment_intent", latest_charge: null },
+        payment_intent: { id: `pi_${randomBytes(8).toString("hex")}`, object: "payment_intent", status: "processing", latest_charge: null },
       });
+    },
+    failDelayedPayment(id) {
+      this.changeCheckoutIntent(id, {
+        status: "requires_payment_method",
+        last_payment_error: { type: "card_error", code: "payment_intent_payment_attempt_failed", message: "The payment failed." },
+      });
+    },
+    changeCheckoutIntent(id, fields) {
+      Object.assign(checkouts.get(id).payment_intent, fields);
     },
     failNext(op) {
       failing.add(op);
@@ -307,6 +420,11 @@ export const createFakeStripe = () => {
           maybeFail("checkout.sessions.create");
           const key = options.idempotencyKey && `${options.stripeAccount}|${options.idempotencyKey}`;
           if (key && idempotent.has(key)) return { ...idempotent.get(key) };
+          if (params.expires_at < Math.floor(Date.now() / 1000) + 30 * 60) {
+            const error = new Error("The `expires_at` timestamp must be at least 30 minutes from Checkout Session creation.");
+            error.type = "StripeInvalidRequestError";
+            throw error;
+          }
           const id = `cs_test_${randomBytes(12).toString("hex")}`;
           const amountTotal = params.line_items.reduce(
             (sum, line) => sum + line.price_data.unit_amount * line.quantity,
@@ -323,18 +441,25 @@ export const createFakeStripe = () => {
             status: "open",
             url: `https://checkout.stripe.test/c/pay/${id}`,
           };
-          checkouts.set(id, { ...session, stripeAccount: options.stripeAccount });
+          checkouts.set(id, {
+            ...session,
+            stripeAccount: options.stripeAccount,
+            application_fee_amount: params.payment_intent_data?.application_fee_amount ?? null,
+          });
           if (key) idempotent.set(key, session);
           return { ...session };
         },
         async retrieve(id, params, options = {}) {
           calls.push(["checkout.sessions.retrieve", id, params, options]);
           maybeFail("checkout.sessions.retrieve");
-          const { stripeAccount, ...session } = checkoutSession(id, options.stripeAccount);
+          const { stripeAccount, application_fee_amount, ...session } = checkoutSession(id, options.stripeAccount);
           // Stripe returns the PaymentIntent's id unless it is expanded.
-          const expanded = params?.expand?.includes("payment_intent.latest_charge");
-          if (session.payment_intent && !expanded) {
+          const expand = params?.expand ?? [];
+          if (session.payment_intent && !expand.some((path) => path.startsWith("payment_intent"))) {
             return { ...session, payment_intent: session.payment_intent.id };
+          }
+          if (session.payment_intent && !expand.includes("payment_intent.latest_charge")) {
+            return { ...session, payment_intent: unexpanded(session.payment_intent) };
           }
           return structuredClone(session);
         },
@@ -352,7 +477,7 @@ export const createFakeStripe = () => {
             throw error;
           }
           Object.assign(session, { status: "expired", url: null });
-          const { stripeAccount, ...expired } = session;
+          const { stripeAccount, application_fee_amount, ...expired } = session;
           return expired;
         },
       },
@@ -593,6 +718,10 @@ export const createFakeStripe = () => {
       async retrieve(id, params, options = {}) {
         calls.push(["paymentIntents.retrieve", id, params, options]);
         maybeFail("paymentIntents.retrieve");
+        const checkout = [...checkouts.values()].find((found) => found.payment_intent?.id === id);
+        if (checkout?.stripeAccount === options.stripeAccount) {
+          return unexpanded({ ...checkout.payment_intent, amount: checkout.amount_total }, params);
+        }
         return unexpanded(terminalObject(intents, "payment_intent", id, options.stripeAccount), params);
       },
       // Stripe captures only an authorized PaymentIntent.
@@ -638,17 +767,44 @@ export const createFakeStripe = () => {
       async create(params, options = {}) {
         calls.push(["refunds.create", params, options]);
         maybeFail("refunds.create");
+        // Stripe replays the first answer for a key, also a refusal, and
+        // refuses the key with other parameters.
         const key = options.idempotencyKey && `${options.stripeAccount}|${options.idempotencyKey}`;
-        if (key && idempotent.has(key)) return { ...idempotent.get(key) };
-        const refund = {
-          id: `re_${randomBytes(12).toString("hex")}`,
-          object: "refund",
-          payment_intent: params.payment_intent,
-          status: "succeeded",
-        };
-        refunds.push(refund);
-        if (key) idempotent.set(key, refund);
-        return { ...refund };
+        const asked = JSON.stringify(params);
+        const earlier = key && refundReplies.get(key);
+        if (earlier && earlier.asked !== asked) {
+          const error = new Error("Keys for idempotent requests can only be used with the same parameters they were first used with.");
+          error.type = "StripeIdempotencyError";
+          error.statusCode = 400;
+          throw error;
+        }
+        const answer = earlier || { asked };
+        if (!earlier) {
+          try {
+            answer.refund = makeRefund(params, options);
+          } catch (error) {
+            answer.error = error;
+          }
+          if (key) refundReplies.set(key, answer);
+        }
+        if (answer.error) throw answer.error;
+        return reply("refunds.create", { ...answer.refund });
+      },
+      // Newest first.
+      async list(params = {}, options = {}) {
+        calls.push(["refunds.list", params, options]);
+        maybeFail("refunds.list");
+        const all = refunds
+          .filter((refund) => refund.stripeAccount === options.stripeAccount)
+          .filter((refund) => !params.payment_intent || refund.payment_intent === params.payment_intent)
+          .reverse();
+        const from = params.starting_after ? all.findIndex(({ id }) => id === params.starting_after) + 1 : 0;
+        const data = all.slice(from, from + (params.limit ?? 10));
+        return reply("refunds.list", {
+          object: "list",
+          data: data.map((refund) => withoutAccount(structuredClone(refund))),
+          has_more: from + data.length < all.length,
+        });
       },
     },
     // Thin event notifications, as the SDK parses them.

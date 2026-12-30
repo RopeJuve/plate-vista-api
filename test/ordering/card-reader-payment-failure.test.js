@@ -240,6 +240,9 @@ test("a declined test card unfreezes the bill and tells staff why, then the bill
   assert.deepEqual(data, {
     sessionId: p.sessionId,
     tableNumber: 4,
+    kind: "table",
+    pickupNumber: null,
+    guestName: null,
     readerName: "Bar",
     amountCents: 1450,
     reason: "INSUFFICIENT_FUNDS",
@@ -539,7 +542,7 @@ test("retry on a reader now taking another table's payment is refused with that 
   await assertRetryRefused(p, await retry(p), failedBefore, {
     code: "CARD_READER_BUSY",
     message: "The card reader is taking another table's payment.",
-    details: { tableNumber: 5 },
+    details: { tableNumber: 5, kind: "table", pickupNumber: null, guestName: null },
   });
 });
 

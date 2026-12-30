@@ -17,15 +17,19 @@ import {
   createOnlinePaymentCheckout,
   createTerminalLocation,
   expireOnlinePaymentCheckout,
+  findStripeRefunds,
+  hasOnlinePaymentFailed,
   isStripeTestMode,
   listCardReaders,
   presentTestCard,
   registerCardReader,
   removeCardReader,
+  refundOnlinePayment,
   retrieveCardReaderPaymentDetails,
   retrieveCardReaderPaymentIntent,
   retrieveOnlinePaymentCheckout,
   retrievePayoutAccount,
+  sendRefund,
   stopCollectingOnCardReader,
 } from "../../src/modules/payouts/stripe.js";
 
@@ -105,6 +109,58 @@ describe("Stripe contract (test mode)", { skip }, () => {
     await waitForStatus(paymentIntentId, ["succeeded"]);
   });
 
+  // A card reader payment of 14.50 €, captured.
+  const paid = async (applicationFeeCents) => {
+    const attemptId = randomUUID();
+    const { paymentIntentId } = await createCardReaderPaymentIntent({
+      stripeAccountId,
+      attemptId,
+      amountCents: 1450,
+      applicationFeeCents,
+      metadata: { contractTest: run },
+    });
+    await collectOnCardReader({ stripeAccountId, stripeReaderId, paymentIntentId, attemptId });
+    await presentTestCard({ stripeAccountId, stripeReaderId, card: "APPROVED" });
+    await waitForStatus(paymentIntentId, ["requires_capture"]);
+    await captureCardReaderPayment({ stripeAccountId, paymentIntentId });
+    await waitForStatus(paymentIntentId, ["succeeded"]);
+    return { stripeAccountId, paymentIntentId, restaurantId: `contract-${run}` };
+  };
+
+  test("a payment is refunded in parts with its platform fee, each part once, and never more than was paid", async () => {
+    const payment = await paid(20);
+    const first = { ...payment, refundId: `first-${run}`, attempt: 1, amountCents: 1000 };
+    assert.deepEqual(await findStripeRefunds(first), []);
+    const { refund } = await sendRefund(first);
+    assert.deepEqual([refund.status, refund.attempt], ["succeeded", 1]);
+    assert.equal((await sendRefund(first)).refund.id, refund.id);
+
+    const second = { ...payment, refundId: `second-${run}`, attempt: 1, amountCents: 1000 };
+    const { refused } = await sendRefund(second);
+    assert.ok(refused?.message, "more than is left is refused");
+    assert.deepEqual(await findStripeRefunds(second), []);
+    assert.equal((await sendRefund({ ...second, attempt: 2, amountCents: 450 })).refund.status, "succeeded");
+    assert.deepEqual((await findStripeRefunds(first)).map(({ id, status }) => [id, status]), [[refund.id, "succeeded"]]);
+
+    const { refused: usedUp } = await sendRefund({ ...payment, refundId: `third-${run}`, attempt: 1, amountCents: 1 });
+    assert.equal(usedUp?.code, "charge_already_refunded");
+  });
+
+  test("a payment without a platform fee is refunded", async () => {
+    const payment = await paid(0);
+    const { refund } = await sendRefund({ ...payment, refundId: `no-fee-${run}`, attempt: 1, amountCents: 1450 });
+    assert.equal(refund?.status, "succeeded");
+  });
+
+  test("a Late Payment is refunded in full once, with and without a platform fee", async () => {
+    for (const fee of [20, 0]) {
+      const late = { ...(await paid(fee)), checkoutSessionId: `late-${fee}-${run}` };
+      const { refundId } = await refundOnlinePayment(late);
+      assert.ok(refundId);
+      assert.equal((await refundOnlinePayment(late)).refundId, refundId);
+    }
+  });
+
   test("a declined card leaves the PaymentIntent with Stripe's reason, and it can be stopped and cancelled", async () => {
     const attemptId = randomUUID();
     const { paymentIntentId } = await createCardReaderPaymentIntent({
@@ -159,6 +215,7 @@ describe("Stripe contract (test mode)", { skip }, () => {
     assert.ok(url);
     const checkout = await retrieveOnlinePaymentCheckout({ stripeAccountId, checkoutSessionId });
     assert.equal(checkout.amount_total, 1450);
+    assert.equal(await hasOnlinePaymentFailed({ stripeAccountId, checkoutSessionId }), false);
     assert.equal(await expireOnlinePaymentCheckout({ stripeAccountId, checkoutSessionId }), "expired");
   });
 });

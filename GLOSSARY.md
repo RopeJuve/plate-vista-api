@@ -11,12 +11,16 @@ One business using Plate Vista, identified to guests and staff by its slug. Ever
 _Avoid_: Tenant (in product language), shop, venue
 
 **Restaurant Profile**:
-What guests see about a restaurant: its logo, its address, and its weekly opening hours. Separate from the legal details a receipt needs; a profile without an address of its own shows the legal address. Opening hours are shown to guests only and never stop them ordering.
+What guests see about a restaurant: its logo, its address, and its weekly opening hours. Separate from the legal details a receipt needs; a profile without an address of its own shows the legal address.
 _Avoid_: About page, branding, public details
 
 **Opening Hours**:
-The times in a restaurant's own timezone, per weekday, when it is open; a day has up to three ranges, and a range that closes before it opens runs past midnight.
+The times in a restaurant's own timezone, per weekday, when it is open; a day has up to three ranges, and a range that closes before it opens runs past midnight. Outside them a guest cannot start an online pickup; tables, the counter and pickups already started are not affected. A restaurant with none set is never closed.
 _Avoid_: Business hours, service times
+
+**Restaurant Type**:
+What kind of business a restaurant is: a Restaurant, or an Imbiss (a counter such as pizza by the slice). The owner chooses it at registration, where it decides which ways of ordering start switched on: tables for a Restaurant, pickup for an Imbiss. After that the two switches alone decide what is possible; changing the type later never changes them.
+_Avoid_: Business type, category, plan
 
 **Owner**:
 The person who registered the restaurant and manages it from the dashboard; signs in with their email.
@@ -61,8 +65,16 @@ What guests and staff see for a menu item that has no image of its own: a glass 
 ### Ordering
 
 **Order**:
-What a table sends in one go: one or more menu items with quantities, placed by a guest or by staff for them. It appears once on the bill, however many stations prepare it, and it is only as far along as its slowest ticket.
+What a guest asks for in one go, at a table or without one: one or more menu items with quantities, placed by the guest or by staff for them. It appears once on the bill, however many stations prepare it, and it is only as far along as its slowest ticket.
 _Avoid_: Ticket (a ticket is one station's part of an order), round
+
+**Pickup**:
+A bill with no table, for exactly one order that the guest collects at the counter; more food means a new pickup. Staff enter it at the counter, or the guest places it online, where a name is required. It is paid before anything is prepared: until then its order is held. Staff can change or discard a held counter order; a held online order is not shown to staff at all. An online pickup is abandoned, and closes unpaid, when the guest cancels, the time to pay runs out or the payment fails; staff never see it, and trying again is a new pickup. Paying releases the order to the stations, and once every ticket that is not cancelled is served (handed over), or everything is refunded, the pickup closes by itself. It exists only while the restaurant has pickup switched on; pickups already placed continue when it is switched off. Online pickups can also be paused, which stops guests from starting new ones and leaves the counter as it is. The guest of an online pickup follows it through a private link, which only shows that pickup; the one thing it can change is to cancel the pickup before it is paid. The guest's name is deleted 30 days after the pickup closes (one that never closes: 30 days after it was opened); its number stays.
+_Avoid_: Takeaway, collection, delivery, counter table
+
+**Pickup Number**:
+The short number a guest is called by when their pickup is ready. A pickup gets it when it is paid. Numbers start at 1 for each restaurant and business day, which begins at 04:00 in the restaurant's timezone; some may be skipped. Wherever a table's number says which bill something belongs to, a pickup shows this number; its receipt shows it next to the receipt number.
+_Avoid_: Order number, receipt number (the TSE's number for a payment), queue number
 
 **Ticket**:
 The part of an order that one station works, with its own progress. An order has one ticket for each station it has items for, so drinks can be served while the food is still cooking.
@@ -71,12 +83,16 @@ _Avoid_: Order, sub-order
 ### Paying
 
 **Bill**:
-Everything a table orders during one visit, from its first order until staff close the table; its total leaves out cancelled tickets. Guests pay for the whole bill, not for each order, and once paid it takes no more orders or cancellations. While a payment is in progress (a guest paying online, or a card reader waiting for the card) the bill is frozen: it takes no orders or cancellations until that payment completes, fails, or is cancelled or abandoned. A bill has at most one payment in progress.
+Everything a table orders during one visit, from its first order until staff close the table, or everything in one order collected at the counter, which has no table. Its total leaves out cancelled tickets. Guests pay for the whole bill, not for each order, and once paid it takes no more orders or cancellations; only a pickup's bill can still be refunded. While a payment is in progress (a guest paying online, or a card reader waiting for the card) the bill is frozen: it takes no orders or cancellations until that payment completes, fails, or is cancelled or abandoned. A bill has at most one payment in progress.
 _Avoid_: Check, tab, order (an order is one round on the bill)
 
 **Payment**:
-Settling a bill, in cash, by card on a card reader or at a card terminal, or online. Staff record cash and card terminal payments; the payment provider records card reader and online payments; the guest's device never does.
+Settling a bill, in cash, by card on a card reader or at a card terminal, or online. Staff record cash and card terminal payments; the payment provider records card reader and online payments; the guest's device never does. It never changes once recorded; money given back is a refund.
 _Avoid_: Checkout (in product language), transaction (a transaction is the till's record)
+
+**Refund**:
+Money given back on a payment, for all or some items of a paid pickup, recorded by the owner or an admin with a reason. It is a record of its own with its own TSE signature and receipt; the payment and its receipt stay as they were. Its amount comes from what was paid, never typed in. A payment can have several, until nothing is left to refund. Refunded items no longer count as sold, and those not handed over yet are not made. Cash and card terminal refunds are recorded after staff gave the money back; the payment provider sends card reader and online ones back to the card. A refund takes effect only once the money is on its way: until then it is pending, or it failed and can be retried. One that fails after it took effect stays in effect, since the guest is still owed the money. A table's bill has none.
+_Avoid_: Late payment (never became a payment, and goes back by itself), cancellation, storno (in English copy), chargeback
 
 **Card Reader**:
 A Stripe card reader registered to the restaurant, which staff send a bill's payment to from Plate Vista; the amount always comes from the bill, never typed on the reader. If the bill is settled some other way before the card goes through, the guest's card is released and never charged. The owner or an admin adds and removes card readers.
@@ -91,15 +107,15 @@ Any card machine at the restaurant that Plate Vista does not talk to; staff take
 _Avoid_: Card reader, EC-Gerät (in English copy)
 
 **Late Payment**:
-An online payment that completes after its bill was already paid, was no longer frozen, or its table was closed; it is refunded in full automatically and is never a Payment.
-_Avoid_: Double payment, overpayment
+An online payment that completes after its bill was already paid, was no longer frozen, or was closed; it is sent back in full automatically and is never a Payment, so sending it back is not a Refund.
+_Avoid_: Double payment, overpayment, refund
 
 **Payout Account**:
 The restaurant's own account at Stripe, which guests' online and card reader payments are paid into. The owner sets it up from the dashboard on a Stripe-hosted page, and only the owner may manage it.
 _Avoid_: Connect account, Stripe account (in product language)
 
 **Receipt**:
-The guest's record of a payment: what was bought, VAT per rate, total, payment method, and the TSE signature. Guests open it by link or QR code, without signing in.
+The guest's record of a payment: what was bought, VAT per rate, total, payment method, and the TSE signature. Guests open it by link or QR code, without signing in. A refund has a receipt of its own and leaves the payment's unchanged.
 _Avoid_: Invoice, Beleg (in English copy), bill
 
 **Receipt Number**:
