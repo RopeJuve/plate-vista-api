@@ -10,6 +10,7 @@ export const ErrorCodes = {
   SESSION_CLOSED: "SESSION_CLOSED",
   TABLES_DISABLED: "TABLES_DISABLED",
   TABLES_IN_USE: "TABLES_IN_USE",
+  PICKUP_DISABLED: "PICKUP_DISABLED",
   RATE_LIMITED: "RATE_LIMITED",
   RESTAURANT_DETAILS_MISSING: "RESTAURANT_DETAILS_MISSING",
   TSE_SETUP_FAILED: "TSE_SETUP_FAILED",
@@ -65,6 +66,7 @@ export const STATUS_BY_CODE = {
   SESSION_CLOSED: 409,
   TABLES_DISABLED: 409,
   TABLES_IN_USE: 409,
+  PICKUP_DISABLED: 409,
   RATE_LIMITED: 429,
   RESTAURANT_DETAILS_MISSING: 422,
   TSE_SETUP_FAILED: 502,
@@ -122,6 +124,7 @@ export const duplicateKeyOn = (error) => {
   const text = `${error.message || ""} ${error.cause?.message || ""}`;
   if (text.includes("clientOrderId")) return "clientOrderId";
   if (text.includes("clientPaymentId")) return "clientPaymentId";
+  if (text.includes("pickup.number")) return "pickupNumber";
   if (text.includes("tableId")) return "tableId";
   if (text.includes("title")) return "title";
   if (text.includes("tableNumber")) return "tableNumber";

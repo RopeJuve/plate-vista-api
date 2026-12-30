@@ -1,6 +1,6 @@
 import mongoose from "mongoose";
 import currency from "currency.js";
-import Order from "./order.model.js";
+import Order, { NOT_HELD } from "./order.model.js";
 import { AppError } from "../../shared/errors.js";
 import Restaurant from "../restaurants/restaurant.model.js";
 
@@ -22,6 +22,7 @@ export const parseDateRange = (startDate, endDate) => {
 const activeMatch = (restaurantId, extra = {}) => ({
   restaurantId: asId(restaurantId),
   status: { $ne: "cancelled" },
+  ...NOT_HELD,
   ...extra,
 });
 
@@ -215,7 +216,7 @@ export const getOrdersByDate = async (restaurantId, query) => {
 };
 
 export const getUserOrders = async (restaurantId, userId) => {
-  const orders = await Order.find({ restaurantId, userId, status: { $ne: "cancelled" } })
+  const orders = await Order.find({ restaurantId, userId, status: { $ne: "cancelled" }, ...NOT_HELD })
     .sort({ createdAt: -1 })
     .lean();
   if (orders.length === 0) throw new AppError("NOT_FOUND", "Not found", 404);

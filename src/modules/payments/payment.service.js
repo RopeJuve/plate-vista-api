@@ -11,7 +11,8 @@ import { isCardReaderAttempt, reopenFrozenBill } from "./billFreeze.js";
 import { isTseActive } from "../tse/tse.service.js";
 import { getSessionBill } from "../ordering/order.service.js";
 import { findSession, touchSession } from "../ordering/session.service.js";
-import { AppError, isDuplicateKey } from "../../shared/errors.js";
+import { announceRelease, isPickup, pickupNumberDraw, releaseHeldOrder } from "../ordering/pickup.service.js";
+import { AppError, duplicateKeyOn, isDuplicateKey } from "../../shared/errors.js";
 import { parseOrThrow } from "../../shared/validate.js";
 import { captureException, logger } from "../../shared/logger.js";
 import { captureCardReaderPayment } from "../payouts/stripe.js";
@@ -38,17 +39,32 @@ const assertTseActive = async (restaurantId, mongoSession) => {
   }
 };
 
+// The payment stands either way; the signing sweep picks up what is missed (ADR-0005).
+const askToSign = async (ctx, target) => {
+  try {
+    await requestSigning(target);
+  } catch (error) {
+    logger.error({ restaurantId: ctx.restaurantId, kind: target.kind, id: String(target.id), err: error }, "signing request failed");
+    captureException(error);
+  }
+};
+
+const PICKUP_NUMBER_ATTEMPTS = 3;
+
 // The one path every Payment takes, whoever records it: in a transaction it
 // checks the bill, lets `settle` check what this kind of payment needs and
-// name the amount, and writes the Payment; then it publishes `bill.paid` and
-// asks the TSE to sign it (ADR-0003, ADR-0005). Returns { payment, replayed };
+// name the amount, and writes the Payment. A Pickup's held order is released
+// in the same transaction, whatever the payment method. Then it publishes the
+// released order and `bill.paid`, and asks the TSE to sign both (ADR-0003,
+// ADR-0005). Returns { payment, replayed };
 // a replay is the payment an earlier call with the same clientPaymentId
 // recorded.
-const payBill = async (ctx, sessionId, { method, clientPaymentId, settle }) => {
+const payBill = async (ctx, sessionId, { method, clientPaymentId, settle }, attempt = 1) => {
   const earlier = await findReplay(ctx.restaurantId, sessionId, clientPaymentId);
   if (earlier) return { payment: earlier, replayed: true };
 
   let result;
+  const drawNumber = pickupNumberDraw(ctx.restaurantId);
   const mongoSession = await mongoose.startSession();
   try {
     result = await mongoSession.withTransaction(async () => {
@@ -77,10 +93,16 @@ const payBill = async (ctx, sessionId, { method, clientPaymentId, settle }) => {
         ],
         { session: mongoSession }
       );
-      return { payment, replayed: false };
+      const released = await releaseHeldOrder({ restaurantId: ctx.restaurantId, sessionId, drawNumber, mongoSession });
+      return { payment, released, replayed: false };
     });
   } catch (error) {
     if (!isDuplicateKey(error)) throw error;
+    // The number was given out before: nothing was recorded, so draw the next.
+    if (duplicateKeyOn(error) === "pickupNumber") {
+      if (attempt >= PICKUP_NUMBER_ATTEMPTS) throw error;
+      return payBill(ctx, sessionId, { method, clientPaymentId, settle }, attempt + 1);
+    }
     // Another request paid this bill first: the same payment, or a different one.
     const replay = await findReplay(ctx.restaurantId, sessionId, clientPaymentId);
     if (replay) return { payment: replay, replayed: true };
@@ -90,14 +112,10 @@ const payBill = async (ctx, sessionId, { method, clientPaymentId, settle }) => {
   }
 
   if (!result.replayed) {
+    if (result.released) announceRelease(ctx.restaurantId, result.released, result.payment);
     publishBillPaid(result.payment);
-    try {
-      await requestSigning({ kind: "PAYMENT", id: result.payment._id });
-    } catch (error) {
-      // The payment stands; the signing sweep picks it up (ADR-0005).
-      logger.error({ restaurantId: ctx.restaurantId, paymentId: String(result.payment._id), err: error }, "signing request failed");
-      captureException(error);
-    }
+    if (result.released) await askToSign(ctx, { kind: "ORDER", id: result.released.order._id });
+    await askToSign(ctx, { kind: "PAYMENT", id: result.payment._id });
   }
   return result;
 };
@@ -115,6 +133,9 @@ export const recordPayment = async (ctx, sessionId, input) => {
     method: payload.method,
     clientPaymentId: payload.clientPaymentId,
     settle: async (bill, mongoSession) => {
+      if (isPickup(bill.session) && bill.session.status === "closed") {
+        throw new AppError("SESSION_CLOSED", "This pickup was discarded");
+      }
       if (bill.totalCents === 0) {
         throw new AppError("BILL_EMPTY", "The bill is empty; close the table instead");
       }
@@ -127,7 +148,8 @@ export const recordPayment = async (ctx, sessionId, input) => {
       return bill.totalCents;
     },
   });
-  return { payment: serializePayment(payment), replayed };
+  const { pickup } = await findSession(ctx.restaurantId, sessionId);
+  return { payment: { ...serializePayment(payment), ...(pickup ? { pickupNumber: pickup.number } : {}) }, replayed };
 };
 
 // Why an online payment that completed cannot become the bill's Payment

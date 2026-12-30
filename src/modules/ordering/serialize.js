@@ -1,4 +1,5 @@
 import { SESSION_KIND } from "./session.model.js";
+import { serializePayment } from "../payments/serialize.js";
 import { ticketsOf } from "./tickets.js";
 import { toIso } from "../../shared/iso.js";
 
@@ -15,6 +16,7 @@ export const serializeOrder = (order) => {
     tableId: idOf(source.tableId),
     clientOrderId: source.clientOrderId,
     status: source.status,
+    held: Boolean(source.held),
     rev: source.rev ?? 1,
     tickets: ticketsOf(source),
     items: (source.items || []).map((item) => ({
@@ -41,8 +43,22 @@ export const serializeSession = (session, tableNumber = null) => {
     kind: source.kind ?? SESSION_KIND.TABLE,
     tableId: idOf(source.tableId),
     tableNumber: tableNumber ?? source.tableNumber ?? null,
+    pickupNumber: source.pickup?.number ?? null,
+    guestName: source.pickup?.guestName ?? null,
     status: source.status,
     openedAt: iso(source.openedAt),
     closedAt: iso(source.closedAt),
+  };
+};
+
+// A live session as staff screens show it, on the board and in its events.
+// Staff see a table's join code so a waiter can tell guests who scan late.
+export const serializeBoardSession = (session, { tableNumber = null, payment = null, heldOrder = null } = {}) => {
+  const shown = serializeSession(session, tableNumber);
+  return {
+    ...shown,
+    joinCode: shown.kind === SESSION_KIND.PICKUP ? null : session.code,
+    payment: serializePayment(payment),
+    heldOrder: heldOrder ? serializeOrder(heldOrder) : null,
   };
 };

@@ -4,13 +4,13 @@ import Table from "../tables/table.model.js";
 import Restaurant from "../restaurants/restaurant.model.js";
 import { tableNumberOf } from "../tables/tableNumbers.js";
 import Order from "./order.model.js";
-import TableSession from "./session.model.js";
+import TableSession, { SESSION_KIND } from "./session.model.js";
 import Payment from "../payments/payment.model.js";
 import { AppError, duplicateKeyOn } from "../../shared/errors.js";
 import { captureException, logger } from "../../shared/logger.js";
 import { publish } from "../../realtime/events.js";
-import { serializeOrder, serializeSession } from "./serialize.js";
-import { serializePayment } from "../payments/serialize.js";
+import { serializeBoardSession, serializeOrder, serializeSession } from "./serialize.js";
+import { cancelHeldOrder, isPickup } from "./pickup.service.js";
 import { endPaymentInProgress } from "../payments/unfreeze.js";
 import { reconcileBillPayment } from "../payments/reconcile.js";
 
@@ -67,14 +67,14 @@ export const openOrJoinSession = async (restaurantId, tableId, mongoSession) => 
 // Staff screens learn that a table is seated from this event. A guest's scan
 // opens the table before anything is ordered, so without it a screen loaded
 // earlier shows the table free until it reloads.
-export const announceSessionOpened = (restaurantId, session, tableNumber) => {
+export const announceSessionOpened = (restaurantId, session, { tableNumber = null, heldOrder = null } = {}) => {
   publish({
     restaurantId,
     audience: "staff",
     message: {
       type: "event",
       event: "session.opened",
-      data: { session: { ...serializeSession(session, tableNumber), joinCode: session.code } },
+      data: { session: serializeBoardSession(session, { tableNumber, heldOrder }) },
     },
   });
 };
@@ -147,6 +147,18 @@ export const touchSession = async (restaurantId, sessionId, mongoSession) => {
   ).session(mongoSession);
 };
 
+export const announceSessionClosed = (restaurantId, session) => {
+  publish({
+    restaurantId,
+    sessionId: session._id,
+    message: {
+      type: "event",
+      event: "session.closed",
+      data: { sessionId: String(session._id), tableId: tableIdOf(session) },
+    },
+  });
+};
+
 const canCloseUnpaid = (actor) =>
   actor?.type === "employee" && ["owner", "admin"].includes(actor.position);
 
@@ -209,6 +221,10 @@ export const closeSession = async (ctx, sessionId, { unpaidReason } = {}) => {
         }
         session.unpaidCloseReason = unpaidReason;
         session.unpaidClosedBy = ctx.actor.id;
+        // Closing an unpaid Pickup discards it.
+        if (isPickup(session)) {
+          await cancelHeldOrder({ restaurantId: ctx.restaurantId, sessionId: session._id, actor: ctx.actor, mongoSession });
+        }
       }
       session.status = "closed";
       session.closedAt = new Date();
@@ -222,17 +238,7 @@ export const closeSession = async (ctx, sessionId, { unpaidReason } = {}) => {
       closed = session;
       didClose = true;
     });
-    if (didClose) {
-      publish({
-        restaurantId: ctx.restaurantId,
-        sessionId: closed._id,
-        message: {
-          type: "event",
-          event: "session.closed",
-          data: { sessionId: String(closed._id), tableId: tableIdOf(closed) },
-        },
-      });
-    }
+    if (didClose) announceSessionClosed(ctx.restaurantId, closed);
     return closed;
   } finally {
     await mongoSession.endSession();
@@ -270,6 +276,8 @@ export const getBoard = async (restaurantId) => {
       restaurantId,
       status: "closed",
       closedAt: { $gte: new Date(Date.now() - RECENTLY_CLOSED_MS) },
+      // A Pickup without a number was never paid: it was discarded.
+      $nor: [{ kind: SESSION_KIND.PICKUP, "pickup.number": { $exists: false } }],
     })
       .sort({ closedAt: -1 })
       .limit(50)
@@ -294,20 +302,23 @@ export const getBoard = async (restaurantId) => {
   const tableById = new Map(tables.map((table) => [String(table._id), table]));
   const tableNumberOf = (session) => tableById.get(String(session.tableId))?.tableNumber ?? null;
   const openTableIds = new Set(sessions.map((session) => String(session.tableId)));
+  const heldBySession = new Map(orders.filter((order) => order.held).map((order) => [String(order.sessionId), order]));
   const paymentBySession = new Map(payments.map((payment) => [String(payment.sessionId), payment]));
   return {
-    // Staff see the join code so a waiter can tell guests who scan late.
-    sessions: sessions.map((session) => ({
-      ...serializeSession(session, tableNumberOf(session)),
-      joinCode: session.code,
-      payment: serializePayment(paymentBySession.get(String(session._id))),
-    })),
+    sessions: sessions.map((session) =>
+      serializeBoardSession(session, {
+        tableNumber: tableNumberOf(session),
+        payment: paymentBySession.get(String(session._id)),
+        heldOrder: heldBySession.get(String(session._id)),
+      })
+    ),
     // Closed sessions keep their orders; fetch them with GET /sessions/:id/bill.
     recentlyClosed: closed.map((session) => ({
       ...serializeSession(session, tableNumberOf(session)),
       totalCents: closedTotals.get(String(session._id)) || 0,
     })),
-    orders: orders.map((order) => serializeOrder(order)),
+    // A held order is no station's work yet; its Pickup shows it.
+    orders: orders.filter((order) => !order.held).map((order) => serializeOrder(order)),
     tables: tables.map((table) => ({
       _id: String(table._id),
       tableNumber: table.tableNumber,

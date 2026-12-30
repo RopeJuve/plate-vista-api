@@ -9,6 +9,9 @@ export const PAYMENT_IN_PROGRESS_KINDS = Object.values(PAYMENT_IN_PROGRESS_KIND)
 // table (docs/adr/0010-a-pickup-is-a-session-without-a-table.md).
 export const SESSION_KIND = Object.freeze({ TABLE: "table", PICKUP: "pickup" });
 
+// Where a Pickup was entered: by staff at the counter, or online by the guest.
+export const PICKUP_CHANNEL = Object.freeze({ COUNTER: "counter", ONLINE: "online" });
+
 // One attempt to take the bill's payment; see paymentInProgress below.
 const attemptFields = {
   kind: { type: String, enum: PAYMENT_IN_PROGRESS_KINDS, required: true },
@@ -52,6 +55,20 @@ const sessionSchema = new Schema(
         },
         message: "a session without a table takes no tableId",
       },
+    },
+    // Only for the kind `pickup`. The number and its business day come with the
+    // Payment, so a Pickup without a number was never paid.
+    pickup: {
+      type: new Schema(
+        {
+          channel: { type: String, enum: Object.values(PICKUP_CHANNEL), required: true },
+          guestName: { type: String },
+          number: { type: Number },
+          businessDay: { type: String },
+        },
+        { _id: false }
+      ),
+      default: undefined,
     },
     status: {
       type: String,
@@ -112,6 +129,12 @@ export const OPEN_SESSION_PER_TABLE_INDEX = Object.freeze({
   },
 });
 sessionSchema.index(OPEN_SESSION_PER_TABLE_INDEX.fields, { ...OPEN_SESSION_PER_TABLE_INDEX.options });
+
+// A safeguard: the counter gives each Pickup Number out once (pickup.service.js).
+sessionSchema.index(
+  { restaurantId: 1, "pickup.businessDay": 1, "pickup.number": 1 },
+  { unique: true, partialFilterExpression: { "pickup.number": { $type: "number" } } }
+);
 
 sessionSchema.plugin(tenantPlugin);
 

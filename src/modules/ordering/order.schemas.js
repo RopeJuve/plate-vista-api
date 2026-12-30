@@ -20,16 +20,27 @@ export const orderItemSchema = z.object({
   notes: z.string().max(MAX_NOTES, "must be at most 200 characters").optional(),
 });
 
+export const MAX_GUEST_NAME = 60;
+
+// Makes the order a Pickup, for a guest who may give a name; blank means none.
+const pickup = z
+  .object({
+    guestName: z.string().trim().max(MAX_GUEST_NAME, `must be at most ${MAX_GUEST_NAME} characters`).optional(),
+  })
+  .optional();
+
 export const createOrderSchema = z.object({
   clientOrderId: z.string().uuid("clientOrderId must be a UUID"),
   items: z.array(orderItemSchema).min(1, "must contain at least 1 item").max(MAX_ITEMS, "must contain at most 50 items"),
   sessionId: objectId.optional(),
   tableId: objectId.optional(),
+  pickup,
 });
 
 export const updateOrderSchema = z.object({
   orderId: objectId,
   items: z.array(orderItemSchema).min(1, "must contain at least 1 item").max(MAX_ITEMS, "must contain at most 50 items"),
+  pickup,
 });
 
 // Without a station the message is about the whole order, as it was before
