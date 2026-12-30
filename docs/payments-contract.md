@@ -83,13 +83,15 @@ RestaurantSettings = {
   type: RestaurantType,
   tablesEnabled: boolean,
   pickupEnabled: boolean,
+  onlinePickupPaused: boolean,   // (#160)
 }
 ```
 
 - `PATCH` changes only the fields it is sent. Changing `type` never changes the switches.
 - Switching both off is `400 VALIDATION`, with a message for each switch in the request under `details.fields`.
 - Switching tables off while a table session is live (`open` or `paying`) is `409 TABLES_IN_USE`.
-- A restaurant stored without these fields reads as `{ type: 'restaurant', tablesEnabled: true, pickupEnabled: false }`.
+- A restaurant stored without these fields reads as `{ type: 'restaurant', tablesEnabled: true, pickupEnabled: false, onlinePickupPaused: false }`.
+- `onlinePickupPaused` (#160) stops guests from starting online Pickups, and nothing else: counter orders, tables and online Pickups already started carry on. It stays until someone changes it back, also when pickup is switched off and on. Registration starts with it off.
 - `POST /auth/register` takes an optional `type`. `imbiss` starts with pickup on and tables off; `restaurant`, or no type, with tables on and pickup off. An unknown type is a 400.
 - While tables are off no table session opens: `POST /auth/table/:qrCode` answers `409 TABLES_DISABLED`, and so does the ack of a staff `order.create` with a `tableId`.
 
@@ -98,6 +100,8 @@ RestaurantSettings = {
 | `TABLES_IN_USE` | 409 | switching tables off while a table session is live |
 | `TABLES_DISABLED` | 409 | scanning a table's QR code, or staff ordering on a table, while tables are off |
 | `PICKUP_DISABLED` | 409 | staff entering a counter order (#155), or a guest starting an online Pickup (#157), while pickup is off; Pickups already placed continue |
+| `ONLINE_PICKUP_PAUSED` | 409 | a guest starting an online Pickup while `onlinePickupPaused` is on (#160) |
+| `RESTAURANT_CLOSED` | 409 | a guest starting an online Pickup outside Opening Hours (#160); `details.nextOpensAt` |
 
 ## TSE (owner, admin)
 
@@ -201,17 +205,22 @@ POST /r/:slug/pickups  { clientOrderId: uuid, guestName: string, items: [{ produ
                                           clientOrderId already used by another kind of order
   -> 404 NOT_FOUND                        unknown slug, or the restaurant is inactive
   -> 409 PICKUP_DISABLED                  the restaurant does not offer pickup
+  -> 409 ONLINE_PICKUP_PAUSED             the restaurant paused online Pickups (#160)
+  -> 409 RESTAURANT_CLOSED { nextOpensAt }   outside its Opening Hours (#160); nextOpensAt as in PickupAvailability
   -> 409 OUT_OF_STOCK { productIds }      every item that is sold out or no longer on the menu
   -> 409 ONLINE_PAYMENT_UNAVAILABLE       it cannot take online payments now (Payout Account, the owner's switch, TSE, Stripe not configured)
   -> 409 SESSION_CLOSED                   this clientOrderId's Pickup ended unpaid (expired or abandoned): send a new clientOrderId
   -> 422 BILL_EMPTY                       the total is 0
+  -> 429 RATE_LIMITED { retryAfterMs }    too many new checkouts from this client at this restaurant (#160)
   -> 502 PAYMENT_PROVIDER_ERROR           Stripe failed; send the same clientOrderId again
 ```
 
 ```ts
 PickupAvailability = {
   available: bool,
-  reason: 'PICKUP_DISABLED' | 'ONLINE_PAYMENT_UNAVAILABLE' | null,   // the first that applies; null when available. More reasons may follow.
+  reason: 'PICKUP_DISABLED' | 'ONLINE_PAYMENT_UNAVAILABLE' | 'ONLINE_PICKUP_PAUSED' | 'RESTAURANT_CLOSED' | null,
+                                // the first that applies, in this order; null when available. More reasons may follow.
+  nextOpensAt: string | null,   // (#160) when the restaurant next opens; only with RESTAURANT_CLOSED, null otherwise
 }
 
 PickupCheckout = {
@@ -228,7 +237,9 @@ PickupCheckout = {
 - **Back from Stripe.** Both addresses are the Pickup's status page: `${GUEST_APP_URL}/r/:slug/pickup/:pickupToken?payment=return` after paying, `...?payment=cancelled` after going back.
 - **Paid** means Stripe's webhook recorded the Payment, on the restaurant's own Payout Account, with a Receipt, in the same way as at a table. That releases the order, once, however often or concurrently Stripe reports it (Paying a Pickup, above).
 - **Until then it is invisible to staff:** not on the board, in events, order history, statistics or items-sold counts, not signed, without a Pickup Number; every `/sessions/:id/…` route answers staff `404` for it.
-- A checkout already started is honoured when pickup is switched off or an item sells out meanwhile.
+- A checkout already started is honoured when pickup is switched off or paused, the restaurant closes, or an item sells out meanwhile.
+- **Opening Hours (#160)** are the Restaurant Profile's, in the restaurant's timezone. A range is open from its `open` up to, not including, its `close`; one that closes before it opens runs past midnight. A restaurant with no Opening Hours at all is never closed. On a day the clocks change, a range starts and ends the first time the clock shows that time or, when it is skipped, a later one. `nextOpensAt` is an instant: show it in the restaurant's timezone (`timezone` in `GET /r/:slug/profile`).
+- **Rate limit (#160).** 30 new checkouts in 15 minutes for each client address and restaurant, enough for several guests on one Wi-Fi. Repeats of a `clientOrderId` that started a Pickup never count and are never limited; refused requests don't count. After a `429` the same `clientOrderId` can be sent again once `details.retryAfterMs` has passed.
 
 ## Following a Pickup (public, no auth, rate-limited, #159)
 

@@ -10,7 +10,10 @@ onlinePickupRouter.get("/:slug/pickup", asyncRoute(async (req, res) => {
 }));
 
 onlinePickupRouter.post("/:slug/pickups", asyncRoute(async (req, res) => {
-  const { checkout, replayed } = await startOnlinePickup(req.params.slug, req.body, { requestId: req.id });
+  const { checkout, replayed } = await startOnlinePickup(req.params.slug, req.body, {
+    requestId: req.id,
+    clientIp: req.ip,
+  });
   res.status(replayed ? 200 : 201).json(checkout);
 }));
 
