@@ -6,6 +6,10 @@ This release is **2.6**. Clients connect with `/ws?v=2`. A missing `v` defaults 
 
 ## Changelog
 
+### 2.8 (being built, #152)
+
+- A session has a `kind`: `table` or `pickup` ([ADR-0010](../../docs/adr/0010-a-pickup-is-a-session-without-a-table.md)). It is in every `Session`: on the board, on the bill and in `session.opened`. A `pickup` session has no table: its `tableId` and `tableNumber` are `null`, and so is `tableId` on its orders and in its `session.closed`, and `tableNumber` in every event about it. Nothing opens a `pickup` session yet; for tables only the new field changes.
+
 ### 2.7 (being built, #92–#96)
 
 - Card reader payments (see [`docs/payments-contract.md`](../../docs/payments-contract.md) → Card reader payments). Each ticket adds its part here; the release line moves to 2.7 when the last one lands.
@@ -101,7 +105,7 @@ Dates are ISO-8601 strings. Money is integer cents. No Mongoose internals (`__v`
   "_id": "string",
   "restaurantId": "string",
   "sessionId": "string",
-  "tableId": "string",
+  "tableId": "string|null",
   "clientOrderId": "string",
   "status": "pending|accepted|preparing|ready|served|cancelled",
   "rev": 1,
@@ -139,13 +143,16 @@ Dates are ISO-8601 strings. Money is integer cents. No Mongoose internals (`__v`
 ```jsonc
 {
   "_id": "string",
-  "tableId": "string",
+  "kind": "table|pickup",
+  "tableId": "string|null",
   "tableNumber": 1,
   "status": "open|paying|closed",
   "openedAt": "ISO-8601",
   "closedAt": "ISO-8601|null"
 }
 ```
+
+`kind` (2.8) is `table` for a table's visit; `pickup` has no table, so `tableId` and `tableNumber` are `null`.
 
 ### GET /api/v1/staff/board
 
