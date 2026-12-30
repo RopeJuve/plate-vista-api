@@ -12,7 +12,7 @@ Background:
 - [ADR-0012: A Refund is its own signed record](adr/0012-a-refund-is-its-own-signed-record.md)
 - [`GLOSSARY.md` → Paying](../GLOSSARY.md#paying): Bill, Payment, Refund, Receipt, TSE, VAT Rate
 
-The realtime part is in [`src/realtime/PROTOCOL.md`](../src/realtime/PROTOCOL.md) as v2.3, v2.5 for online payments, and v2.7 for card reader payments.
+The realtime part is in [`src/realtime/PROTOCOL.md`](../src/realtime/PROTOCOL.md) as v2.3, v2.5 for online payments, v2.7 for card reader payments, and v2.8 for Pickups and Refunds.
 
 **Change rule:** this document is the contract between the API and `RopeJuve/plate-vista-react`. Any change to it (a path, a field, an error code, an event) is made here first, in its own commit, before the code that implements it, and the change is announced with a comment on every affected React issue.
 

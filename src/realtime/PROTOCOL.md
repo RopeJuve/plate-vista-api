@@ -1,6 +1,6 @@
 # WebSocket protocol v2.6
 
-Orders change only through this socket. REST reads the current board; it does not create or edit orders. The one exception (2.8) is an online Pickup: its guest has no token yet, so the order is placed with the public `POST /r/:slug/pickups` ([`docs/payments-contract.md`](../../docs/payments-contract.md) → Online Pickups).
+Orders change only through this socket. REST reads the current board; it does not create or edit orders. The exceptions (2.8) are all about Pickups ([`docs/payments-contract.md`](../../docs/payments-contract.md)): an online Pickup's guest has no token yet, so its order is placed with the public `POST /r/:slug/pickups` and discarded with `POST /pickups/:pickupToken/cancel`; and a Refund (`POST /sessions/:id/refunds`) takes items off a paid one.
 
 This release is **2.6**. Clients connect with `/ws?v=2`. A missing `v` defaults to `2`. An unknown version is closed with code `4000` and reason `unsupported protocol version`.
 

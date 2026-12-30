@@ -11,7 +11,7 @@ When a paid Pickup is refunded we write a new record, the **Refund**: which item
 ## Consequences
 
 - The Payment of a Pickup keeps the lines it paid for, because a Refund takes items off the order and the Receipt must not follow.
-- A Refund reserves its items when it is saved, writing the session, so two at the same moment never give the same item back twice. Only a `failed` one gives them free again.
+- A Refund reserves its items when it is saved, writing the session, so two at the same moment never give the same item back twice. Only one that `failed` without ever taking effect gives them free again.
 - A Refund takes effect (tickets, sales, signatures) only when it becomes `done`. Cash and Card Terminal Refunds are `done` at once, because staff gave the money back by hand; one that Stripe has to carry out (ADR-0006) waits as `pending` until Stripe has accepted it.
 - Both signatures use the same lock, retries, sweep and failed-signature list as every other one. The Refund stands when signing fails.
 - A Refund's `Kassenbeleg` waits until its Payment's is signed, so the TSE never holds a negative receipt without its positive one. Staff see on the Refund what it waits for, and it is signed as soon as the Payment is. A Payment without a `tse` part, from before the TSE, holds nothing up.
