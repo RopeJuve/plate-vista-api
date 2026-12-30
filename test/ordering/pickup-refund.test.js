@@ -6,6 +6,7 @@ process.env.ENCRYPTION_KEY = Buffer.alloc(32, 5).toString("base64");
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import mongoose from "mongoose";
 import { WebSocket } from "ws";
 import { MongoMemoryReplSet } from "mongodb-memory-server";
 import { connectToDatabase, disconnectDatabase } from "../../src/db/db.js";
@@ -22,6 +23,7 @@ import Employee from "../../src/modules/staff/employee.model.js";
 import Restaurant from "../../src/modules/restaurants/restaurant.model.js";
 import Category from "../../src/modules/categories/category.model.js";
 import { createFiskalyClient } from "../../src/modules/tse/fiskaly.client.js";
+import { sign } from "../../src/modules/tse/signing.service.js";
 import { setFiskalyClient, setupTse } from "../../src/modules/tse/tse.service.js";
 import { createFakeFiskaly } from "../support/fakeFiskaly.js";
 
@@ -280,7 +282,8 @@ for (const method of ["CASH", "CARD_TERMINAL"]) {
       method,
       amountCents: 1450,
       reason: "Oven broke",
-      signature: { status: "PENDING" },
+      // Its payment is not signed yet.
+      signature: { status: "PENDING", waitsFor: "PAYMENT" },
       pendingReason: null,
       failure: null,
     });
@@ -494,6 +497,86 @@ test("refund signatures that fail are listed and can be retried; the refund stan
   }
   assert.deepEqual(await p.failed(), []);
   assert.deepEqual(sortedRecord(), sorted([lines("1"), kassenbeleg(""), lines("-1"), kassenbeleg("-")]));
+});
+
+const signatureOf = async (p, { sessionId }) => (await p.bill(sessionId)).refunds[0].signature;
+const WAITING = { status: "PENDING", waitsFor: "PAYMENT" };
+
+// A refund whose payment the TSE could not sign; the order's own signature is
+// out of the way.
+const refundOfUnsignedPayment = async (p) => {
+  const pickup = await p.paidPickup();
+  fiskaly.failNext("startTx", { status: 500, code: "E_DOWN", message: "down" });
+  await sweep();
+  const [{ kind, id }] = await p.failed();
+  assert.deepEqual([kind, id], ["PAYMENT", pickup.payment.id]);
+  const { body: refund } = await p.refund(pickup.sessionId);
+  await sign({ kind: "ORDER", id: pickup.order._id });
+  return { ...pickup, refund };
+};
+
+test("a refund is not signed before its payment, says why, and follows as soon as a retry signs the payment", async () => {
+  const p = await place();
+  const pickup = await refundOfUnsignedPayment(p);
+  assert.deepEqual(pickup.refund.signature, WAITING);
+  // However often it is asked for, it is neither tried nor counted as failed.
+  for (let turn = 0; turn < 3; turn += 1) await sign({ kind: "REFUND", id: pickup.refund.id });
+  assert.equal((await sweep()).attempted, 0);
+  assert.deepEqual(sortedRecord(), sorted([lines("1"), lines("-1")]));
+  assert.deepEqual(await signatureOf(p, pickup), WAITING);
+  assert.deepEqual((await p.failed()).map(({ kind }) => kind), ["PAYMENT"]);
+  assert.equal((await p.api("post", `/tse/failed/REFUND/${pickup.refund.id}/retry`)).status, 404);
+
+  const retried = await p.api("post", `/tse/failed/PAYMENT/${pickup.payment.id}/retry`);
+  assert.deepEqual([retried.status, retried.body], [200, { status: "SIGNED" }]);
+  assert.deepEqual(recorded().slice(-2), [kassenbeleg(""), kassenbeleg("-")]);
+  assert.deepEqual(await signatureOf(p, pickup), { status: "SIGNED" });
+  await p.bar.event("refund.updated", ({ refund }) => refund.signature.status === "SIGNED");
+  assert.deepEqual(await p.failed(), []);
+  assert.equal((await sweep()).attempted, 0);
+});
+
+test("a refund whose payment was signed while nobody looked is signed by the sweep", async () => {
+  const p = await place();
+  const pickup = await refundOfUnsignedPayment(p);
+  // The signer stopped right after it signed the payment.
+  await Payment.updateOne({ _id: pickup.payment.id, restaurantId: p.restaurantId }, { $set: { "tse.status": "SIGNED" } });
+  assert.equal((await sweep()).attempted, 1);
+  assert.deepEqual(await signatureOf(p, pickup), { status: "SIGNED" });
+});
+
+test("when the TSE fails right after the payment, the refund is retried on its own", async () => {
+  const p = await place();
+  const pickup = await refundOfUnsignedPayment(p);
+  fiskaly.afterNext(({ op }) => op === "finishTx", async () =>
+    fiskaly.failNext("startTx", { status: 500, code: "E_DOWN", message: "down" }));
+  const retried = await p.api("post", `/tse/failed/PAYMENT/${pickup.payment.id}/retry`);
+  assert.deepEqual(retried.body, { status: "SIGNED" });
+  assert.deepEqual(await signatureOf(p, pickup), { status: "FAILED" });
+  assert.deepEqual((await p.failed()).map(({ kind }) => kind), ["REFUND"]);
+  assert.equal((await p.api("post", `/tse/failed/REFUND/${pickup.refund.id}/retry`)).body.status, "SIGNED");
+});
+
+test("a refund of a payment from before the TSE waits for nothing", async () => {
+  const p = await place();
+  const pickup = await p.paidPickup();
+  await sign({ kind: "ORDER", id: pickup.order._id });
+  await Payment.collection.updateOne({ sessionId: new mongoose.Types.ObjectId(pickup.sessionId) }, { $unset: { tse: 1 } });
+  const { body: refund } = await p.refund(pickup.sessionId);
+  assert.deepEqual(refund.signature, { status: "PENDING" });
+  await sweep();
+  assert.deepEqual(await signatureOf(p, pickup), { status: "SIGNED" });
+  assert.deepEqual(recorded().filter(({ receipt_type }) => receipt_type), [kassenbeleg("-")]);
+});
+
+test("waiting refunds never keep the sweep from what it can sign", async () => {
+  const p = await place();
+  const waiting = [await refundOfUnsignedPayment(p), await refundOfUnsignedPayment(p)];
+  const other = await p.paidPickup();
+  await sign({ kind: "PAYMENT", id: other.payment.id });
+  assert.equal((await createTseSweep({ batchSize: 1 }).runOnce()).attempted, 1);
+  assert.equal(recorded().length, 6);
+  for (const pickup of waiting) assert.deepEqual(await signatureOf(p, pickup), WAITING);
 });
 
 test("two signers at the same moment sign a refund once", async () => {

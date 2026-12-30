@@ -40,6 +40,9 @@ const stripeSchema = new Schema(
   { _id: false }
 );
 
+// Like a Payment's, and whether it waits until that one is signed (refundSignature.js).
+const refundTseSchema = kassenbelegTseSchema.clone().add({ waitsForPayment: { type: Boolean } });
+
 // Money given back on a Payment (GLOSSARY.md, Refund; ADR-0012): never a
 // change to the Payment, and not a Late Payment (OnlinePaymentRefund). A
 // `pending` one reserves its lines and has no other effect yet. It takes
@@ -60,7 +63,7 @@ const refundSchema = new Schema(
     refundedBy: { type: Schema.Types.ObjectId, ref: "Employee" },
     refundedAt: { type: Date },
     receiptToken: { type: String, required: true, default: newReceiptToken },
-    tse: { type: kassenbelegTseSchema },
+    tse: { type: refundTseSchema },
     // Only when Stripe has to send the money back.
     stripe: { type: stripeSchema },
     pendingReason: { type: String, enum: PENDING_REASONS },

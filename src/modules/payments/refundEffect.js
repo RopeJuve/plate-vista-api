@@ -1,5 +1,6 @@
 import Refund, { REFUND_STATUS } from "./refund.model.js";
 import { publishBillRefunded, publishRefundUpdated } from "./events.js";
+import { isPaymentUnsigned } from "./refundSignature.js";
 import { requestSigning } from "./signing.js";
 import { announceRefundedPickup, refundPaidPickup } from "../ordering/refundedOrder.js";
 import { captureException, logger } from "../../shared/logger.js";
@@ -20,15 +21,18 @@ export const completeRefund = async (ctx, refundId, mongoSession, { attempt, str
     status: REFUND_STATUS.PENDING,
     ...(attempt === undefined ? {} : { "stripe.attempt": attempt }),
   };
-  const before = await Refund.findOne(pending).select("tse.status").session(mongoSession).lean();
+  const before = await Refund.findOne(pending).select("restaurantId paymentId tse.status").session(mongoSession).lean();
   if (!before) return null;
   const first = !before.tse;
+  const waitsForPayment = first && (await isPaymentUnsigned(before, mongoSession));
   const refund = await Refund.findOneAndUpdate(
     pending,
     {
       $set: {
         status: REFUND_STATUS.DONE,
-        ...(first ? { refundedAt: new Date(), tse: { status: "PENDING", retryCount: 0 } } : {}),
+        ...(first
+          ? { refundedAt: new Date(), tse: { status: "PENDING", retryCount: 0, ...(waitsForPayment ? { waitsForPayment } : {}) } }
+          : {}),
         ...(stripeRefundId ? { "stripe.refundId": stripeRefundId } : {}),
       },
       $unset: { pendingReason: 1, failure: 1, "stripe.lockedUntil": 1, "stripe.nextCheckAt": 1 },
