@@ -290,8 +290,9 @@ test("failed signatures say which Pickup they are for", async () => {
 
 test("a refunded Late Payment says which Pickup it was for, live and in the list, paid or not", async () => {
   const p = await place();
-  const payLate = (sessionId, id) =>
-    deliver(p, "checkout.session.completed", {
+  const payLate = (sessionId, id) => {
+    stripe.addPaidIntent(`pi_${id}`, { stripeAccount: p.restaurant.payoutAccount.stripeAccountId, amount: 1450 });
+    return deliver(p, "checkout.session.completed", {
       id,
       object: "checkout.session",
       mode: "payment",
@@ -302,6 +303,7 @@ test("a refunded Late Payment says which Pickup it was for, live and in the list
       currency: "eur",
       metadata: { restaurantId: String(p.restaurant._id), sessionId, amountCents: "1450" },
     });
+  };
   const { sessionId } = await p.order(p.pickup);
   assert.equal((await payLate(sessionId, "cs_test_unpaid")).status, 200);
   assert.equal((await p.pay(sessionId)).status, 201);

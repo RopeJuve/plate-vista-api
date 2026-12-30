@@ -127,8 +127,10 @@ const deliver = (event) => {
     .send(body);
 };
 
-const completed = (place, checkoutSessionId, overrides) =>
-  deliver(checkoutEvent(place, "checkout.session.completed", checkoutSessionId, overrides));
+const completed = (place, checkoutSessionId, overrides) => {
+  stripe.addPaidIntent(`pi_${checkoutSessionId}`, { stripeAccount: place.restaurant.payoutAccount.stripeAccountId, amount: 1450 });
+  return deliver(checkoutEvent(place, "checkout.session.completed", checkoutSessionId, overrides));
+};
 const expired = (place, checkoutSessionId) =>
   deliver(checkoutEvent(place, "checkout.session.expired", checkoutSessionId));
 

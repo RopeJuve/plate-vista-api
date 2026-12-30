@@ -300,32 +300,36 @@ LatePaymentRefund = { amountCents: int, refundedAt: string }
 ```
 
 - **Status.** `awaiting_payment`: the payment is not confirmed yet; nothing was ordered so far. `abandoned`: it ended unpaid, nothing was ordered; with a `latePaymentRefund`, tell the guest their money came too late and was given back. `pending` and `accepted` are "received", `served` is "handed over". A drink can be `ready` before the food: `tickets` tells them apart, while `status` is the slowest of them.
-- **Refunds** (#162). `refunds` has only those that are `done` (see [Refunds](#refunds-161-162)), never the reason or who made them. While Stripe has not accepted one, nothing here changes. `quantity`, `lineTotalCents` and the Receipt stay as paid; `totalCents` is the Order's own, so show what was paid from the items and what went back from `refundedCents`. A Pickup refunded in full before it was handed over has the status `cancelled`. If Stripe later reports that the money came back, the refund leaves `refunds` and `refundedCents` until a retry works, while `refundedQuantity` stays: an item with a `refundedQuantity` and no refund to show means that the guest should ask the restaurant.
+- **Refunds** (#162). `refunds` has only those that are `done` (see [Refunds](#refunds-161-162-163)), never the reason or who made them. While Stripe has not accepted one, nothing here changes. `quantity`, `lineTotalCents` and the Receipt stay as paid; `totalCents` is the Order's own, so show what was paid from the items and what went back from `refundedCents`. A Pickup refunded in full before it was handed over has the status `cancelled`. If Stripe later reports that the money came back, the refund leaves `refunds` and `refundedCents` until a retry works, while `refundedQuantity` stays: an item with a `refundedQuantity` and no refund to show means that the guest should ask the restaurant.
 - While it is `awaiting_payment`, each read also asks Stripe, so a paid Pickup shows as paid even when the webhook is late. If Stripe cannot be asked it stays `awaiting_payment`; read again.
 - **Live.** Exchange the token, get a ticket with `POST /ws-ticket` and connect; see [`PROTOCOL.md` → A Pickup's guest](../src/realtime/PROTOCOL.md#a-pickups-guest). The guest token opens the socket and nothing else: every other route answers it `403`, so it can't read or pay a bill.
 - Abandoning sends no event to the guest's socket either: while it is `awaiting_payment`, read the status from time to time.
 - They share one limit of 120 requests a minute per IP, so several guests on the same Wi-Fi fit.
 - **Names are deleted.** A Pickup's guest name, online or from the counter, is deleted 30 days after the Pickup closed; for one that never closed, 30 days after it was opened. `guestName` is then `null` everywhere. The Pickup Number, the order, the Payment, the Receipt and everything signed stay as they are.
 
-## Refunds (#161, #162)
+## Refunds (#161, #162, #163)
 
 An owner or admin gives the money of a paid **Pickup** back. A **Refund** (see `GLOSSARY.md`) is a record of its own; the Payment and its Receipt never change ([ADR-0012](adr/0012-a-refund-is-its-own-signed-record.md)). It is not a [Late Payment](#late-payments-owner-admin).
 
 ```
-POST /sessions/:id/refunds  { reason: string, clientRefundId: string }      owner, admin; bar, kitchen, guest → 403
+POST /sessions/:id/refunds  { reason: string, clientRefundId: string, lines?: RefundRequestLine[] }
+                                                                            owner, admin; bar, kitchen, guest → 403
   -> 201 Refund                          for ONLINE and CARD_READER look at its status: it can also be 'pending' or 'failed'
   -> 200 Refund                          same clientRefundId again (replay), as it is now: nothing happens twice
-  -> 400 VALIDATION                      reason missing, blank or over 500 characters; clientRefundId missing, over 100 characters, or used for another bill
+  -> 400 VALIDATION                      reason missing, blank or over 500 characters; clientRefundId missing, over 100 characters, or used for another bill;
+                                         lines empty, a quantity that is not a whole number of at least 1, or an item that is named twice or is not on this bill (#163)
   -> 409 REFUND_UNAVAILABLE { reason }   'TABLE_BILL': only Pickups are refunded
                                          'PAYMENT_METHOD': paid ONLINE or by CARD_READER, but the restaurant has no Payout Account to refund it from
   -> 409 BILL_UNPAID                     the Pickup is not paid; discard it instead
-  -> 409 NOTHING_TO_REFUND               everything is refunded already, or being refunded
+  -> 409 NOTHING_TO_REFUND               everything is refunded already, or being refunded; or all that is left was free
+  -> 409 NOTHING_TO_REFUND { lines: [{ productId, quantityLeft }] }
+                                         (#163) less is left of these items than was asked for; nothing was refunded. Read the bill again
   -> 503 STRIPE_NOT_CONFIGURED           ONLINE and CARD_READER only; nothing was saved
   -> 404
 
 POST /sessions/:id/refunds/:refundId/retry   (no body, #162)                owner, admin; bar, kitchen, guest → 403
   -> 200 Refund                          as it is afterwards: 'done', 'pending' or again 'failed'
-  -> 409 NOTHING_TO_REFUND               a newer Refund has its items
+  -> 409 NOTHING_TO_REFUND               a newer Refund has its items, or some of them
   -> 503 STRIPE_NOT_CONFIGURED
   -> 404
 
@@ -336,6 +340,8 @@ GET /sessions/:id/bill (existing)  + refunds: Refund[] | GuestRefund[]      olde
 ```
 
 ```ts
+RefundRequestLine = { productId, quantity: int }   // (#163) of the order's items; quantity from 1 to what is left
+
 Refund = {
   id,
   sessionId,
@@ -362,13 +368,16 @@ RefundNeedingAttention = Refund + { tableNumber: null, kind, pickupNumber, guest
 GuestRefund = Refund without reason, refundedBy, signature, pendingReason and failure; only those that took effect
 ```
 
-- The request refunds the whole Bill: every item that is not refunded yet. The server works the amount out from the prices and VAT Rates that were paid.
+- Without `lines` the request refunds the whole Bill: every item that is not refunded yet. With `lines` (#163) it refunds just those items and quantities, all of them or, when one cannot be, none. The server works the amount out from the prices and VAT Rates that were paid; an amount is never sent.
+- **What is left** of an item (#163) is its `quantity` minus the quantities in the `lines` of the bill's `refunds`, not counting a Refund that is `failed` with `refundedAt: null`. An order's `refundedQuantity` is not enough: it leaves out `pending` Refunds, which have their items reserved. The amount to show before confirming is the sum of `unitPriceCents` × quantity.
+- **Several partial Refunds** (#163) are allowed until nothing is left, each with its own amount, signatures and receipt. Together they never exceed what was paid, for an item or in total. Refunding the last items has the same result as one full Refund.
+- A Refund gives money back, so items that were free can be refunded together with others, but not alone.
 - `CASH` and `CARD_TERMINAL`: ask staff to confirm that the money was given back, then send the request. The Refund is `done` at once.
 - `ONLINE` and `CARD_READER` (#162): see [Money that Stripe sends back](#money-that-stripe-sends-back-162).
-- Two requests at the same moment never refund the same item twice: with the same `clientRefundId` both get the one Refund, with different ones the later gets `NOTHING_TO_REFUND`. Make the id once per dialog, so a double click or a retry is a replay.
-- Tickets that are not handed over (`served`) are cancelled, also while they are being prepared, with the `cancelReason` "Refunded". Served tickets stay `served`. A Pickup refunded in full closes; one that is closed already can still be refunded.
+- Two requests at the same moment never refund the same item twice: with the same `clientRefundId` both get the one Refund, with different ones the later gets `NOTHING_TO_REFUND` when too little is left for it. Make the id once per dialog, so a double click or a retry is a replay. A replay answers with the Refund that was made first, also when the request now names other `lines`: show what the answer says.
+- Refunded quantities come off the tickets. A ticket with nothing left on it that is not handed over (`served`) is cancelled, also while it is being prepared, with the `cancelReason` "Refunded"; one with something left goes on as it was. Served tickets stay `served`. The Pickup closes when nothing is left to hand over: when it is refunded in full, when the rest is handed over, or at once when the rest was handed over before. One that is closed already can still be refunded.
 - An order's `items` have `refundedQuantity`, its `totalCents` leaves refunded items out, and a `Session` has `refundedCents` (see [`PROTOCOL.md`](../src/realtime/PROTOCOL.md#order)). The owner's `reason` is shown to staff only, never to the guest.
-- The TSE signs a correcting `Bestellung` and a negative `Kassenbeleg`. The Refund stands whether or not that works; a failure is in `GET /tse/failed`, the `Kassenbeleg` as kind `REFUND` and the correction as kind `ORDER`, and is retried there.
+- The TSE signs a correcting `Bestellung` and a negative `Kassenbeleg` for each Refund, with only what that Refund gave back; Refunds that come before the order's own `Bestellung` was signed share one correction. The Refund stands whether or not that works; a failure is in `GET /tse/failed`, the `Kassenbeleg` as kind `REFUND` and the correction as kind `ORDER`, and is retried there.
 - **Statistics:** a Refund comes off the sale it belongs to, so off the day of the order (or of the Payment, for sales by payment method), not off the day the money was given back. Refunded items do not count as sold; an order or Payment refunded in full is no longer counted at all.
 
 ### Money that Stripe sends back (#162)
@@ -377,7 +386,7 @@ A Refund of an `ONLINE` or `CARD_READER` Payment goes back to the guest's card, 
 
 - **`done`**: Stripe accepted it. Only now does it take effect: tickets, sales, signatures, `bill.refunded`, receipt.
 - **`pending`**: nothing has changed on the order yet, and nothing is signed. `pendingReason` is `UNCONFIRMED` when Stripe's answer never came (a timeout, an outage, a crash), so nobody knows yet whether the money left; `PROCESSING` when Stripe is still working on it; `INSUFFICIENT_BALANCE` when it waits for money on the Payout Account. The server keeps asking Stripe and also listens to its webhook, so it becomes `done` or `failed` by itself, with a `refund.updated`. Don't offer to refund again; retrying only asks Stripe now instead of later.
-- **`failed`**: no money went back. `failure.message` is an English sentence for staff. If it never took effect (`refundedAt` is `null`), nothing was cancelled or signed, and its items are free again: retry it, or make a new Refund. A failed Refund whose items a newer one took is over and is not listed any more.
+- **`failed`**: no money went back. `failure.message` is an English sentence for staff. If it never took effect (`refundedAt` is `null`), nothing was cancelled or signed, and its items are free again: retry it, or make a new Refund. A failed Refund with an item that a newer one took is over and is not listed any more.
 
 **Failed after it was done.** Stripe can accept a refund and report days later that the card's bank sent the money back. The Refund is then `failed` with `refundedAt` still set. It stays in effect: the items stay off the order and the sales, both signatures and the receipt stay as they are, and nothing more is signed, because the restaurant still owes the guest that money ([ADR-0012](adr/0012-a-refund-is-its-own-signed-record.md)). Its items are not free for another Refund. Only a retry sends the money again; when that works it is `done` again, and `bill.refunded` is not repeated. The guest sees it with `status: 'failed'` too, so say that the money did not arrive, not that it was refunded.
 
@@ -410,7 +419,7 @@ The page must say that it is a refund: the TSE signed the same amounts as negati
 | Code | HTTP | When |
 |---|---|---|
 | `REFUND_UNAVAILABLE` | 409 | this bill cannot be refunded; `details.reason` is `TABLE_BILL` or `PAYMENT_METHOD` |
-| `NOTHING_TO_REFUND` | 409 | every item of the bill is refunded already, or being refunded |
+| `NOTHING_TO_REFUND` | 409 | every item of the bill, or too many of an item that was asked for, is refunded already or being refunded; `details.lines` says what is left when items were named |
 
 ### Realtime (PROTOCOL v2.8)
 

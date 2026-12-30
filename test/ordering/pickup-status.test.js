@@ -402,6 +402,63 @@ test("the guest sees a refund only once it is done: what, how much and its recei
   assert.deepEqual(await read(pickupToken), { ...refunded, refundedCents: 0, refunds: [] });
 });
 
+test("the guest sees which items were refunded and which they still get, until the rest is handed over", async () => {
+  const p = await place();
+  const { pickupToken, url } = await placed(p, {
+    items: [{ productId: String(p.pizza._id), quantity: 2 }, { productId: String(p.beer._id), quantity: 1 }],
+  });
+  await pay(p, url);
+  const guest = await follow(p, pickupToken);
+  const order = await Order.findOne({ restaurantId: p.restaurantId }).lean();
+  const refund = async (product) => {
+    const lines = [{ productId: String(product._id), quantity: 1 }];
+    const res = await p.api("post", `/sessions/${order.sessionId}/refunds`, { reason: "Sold out", clientRefundId: randomUUID(), lines });
+    assert.deepEqual([res.status, res.body.status], [201, "done"]);
+    await settle();
+    return res.body;
+  };
+  const shown = ({ status, items, tickets, totalCents, refundedCents, refunds, closedAt }) => ({
+    status,
+    items: items.map(({ title, quantity, refundedQuantity }) => [title, quantity, refundedQuantity]),
+    tickets: tickets.map((ticket) => ticket.status),
+    totalCents,
+    refundedCents,
+    refunds: refunds.map(({ amountCents, receiptToken }) => [amountCents, receiptToken]),
+    isOver: closedAt !== null,
+  });
+
+  const pizza = await refund(p.pizza);
+  assert.deepEqual(guest.events().slice(-2), ["order.updated", "bill.refunded"]);
+  const afterPizza = {
+    status: "pending",
+    items: [["Pizza", 2, 1], ["Beer", 1, 0]],
+    tickets: ["pending", "pending"],
+    totalCents: 1450,
+    refundedCents: 1000,
+    refunds: [[1000, pizza.receiptToken]],
+    isOver: false,
+  };
+  assert.deepEqual(shown(await read(pickupToken)), afterPizza);
+
+  await move(p, String(order._id), "accepted", "kitchen");
+  const beer = await refund(p.beer);
+  const afterBeer = {
+    ...afterPizza,
+    // The kitchen's: nothing else is left.
+    status: "accepted",
+    items: [["Pizza", 2, 1], ["Beer", 1, 1]],
+    tickets: ["accepted", "cancelled"],
+    totalCents: 1000,
+    refundedCents: 1450,
+    refunds: [[1000, pizza.receiptToken], [450, beer.receiptToken]],
+  };
+  assert.deepEqual(shown(await read(pickupToken)), afterBeer);
+
+  for (const status of ["preparing", "ready", "served"]) await move(p, String(order._id), status, "kitchen");
+  assert.equal(await guest.closed, 4004);
+  assert.deepEqual(shown(await read(pickupToken)), { ...afterBeer, status: "served", tickets: ["served", "cancelled"], isOver: true });
+});
+
 test("a Pickup's guest cannot send anything, before or after paying", async () => {
   const p = await place();
   const { pickupToken, url } = await placed(p);

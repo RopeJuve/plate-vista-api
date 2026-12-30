@@ -118,13 +118,21 @@ const place = async (settings = {}) => {
       ...body,
     });
   // A paid Pickup with a pizza and a beer (14.50 €): its order, and its Payment.
-  const paidPickup = async (body) => {
-    const ack = await enter();
+  const paidPickup = async (body, payload) => {
+    const ack = await enter(payload);
     assert.equal(ack.ok, true, JSON.stringify(ack));
     const paid = await pay(ack.data.order.sessionId, body);
     assert.equal(paid.status, 201, JSON.stringify(paid.body));
     return { order: ack.data.order, sessionId: ack.data.order.sessionId, payment: paid.body };
   };
+  // 3 pizzas and 2 beers (39.00 €), so that some can be refunded and others not.
+  const line = { pizza: String(pizza._id), beer: String(beer._id) };
+  const bigPickup = (body) =>
+    paidPickup(
+      { expectedTotalCents: 3900, ...body },
+      { items: [{ productId: line.pizza, quantity: 3 }, { productId: line.beer, quantity: 2 }] }
+    );
+  const some = (quantities) => Object.entries(quantities).map(([name, quantity]) => ({ productId: line[name], quantity }));
   const refund = (sessionId, body = {}, token = tokens.owner) =>
     as(token)("post", `/sessions/${sessionId}/refunds`, { reason: "Oven broke", clientRefundId: randomUUID(), ...body });
   const move = async (order, station, statuses) => {
@@ -147,6 +155,8 @@ const place = async (settings = {}) => {
     enter,
     pay,
     paidPickup,
+    bigPickup,
+    some,
     refund,
     move,
     board: async () => (await api("get", "/staff/board")).body,
@@ -612,4 +622,320 @@ test("a guest of the Pickup sees the refund but never the reason", async () => {
   const { reason, refundedBy, signature, pendingReason, failure, ...shown } = refund;
   assert.ok(reason && refundedBy && signature);
   assert.deepEqual(bill.body.refunds, [shown]);
+});
+
+// Single items (#163).
+
+test("several partial refunds: tickets, sales, receipts and signatures are right after each, and the rest is handed over", async () => {
+  const p = await place();
+  const pickup = await p.bigPickup();
+  await p.move(pickup.order, "kitchen", STARTED);
+  await sweep();
+  const paidReceipt = (await receipt("receipts", pickup.payment.receiptToken)).body;
+  assert.equal(recorded().length, 2);
+  const steps = [
+    {
+      lines: { pizza: 1 },
+      amountCents: 1000,
+      signed: "-10.00",
+      refundedCents: 1000,
+      tickets: ["preparing", "pending"],
+      items: [[3, 1], [2, 0]],
+      sales: { total: 2900, summary: [1, 2900, 4], byItem: 2, byDate: 1, byCategory: 2, itemsSold: 4 },
+      vat: [{ vatRate: "REDUCED_1", netCents: 935, vatCents: 65, grossCents: 1000 }],
+      correction: [{ quantity: "-1", text: "Pizza", price_per_unit: "10.00" }],
+      signedVat: [{ vat_rate: "REDUCED_1", amount: "-10.00" }],
+    },
+    {
+      lines: { pizza: 1, beer: 1 },
+      amountCents: 1450,
+      signed: "-14.50",
+      refundedCents: 2450,
+      tickets: ["preparing", "pending"],
+      items: [[3, 2], [2, 1]],
+      sales: { total: 1450, summary: [1, 1450, 2], byItem: 2, byDate: 1, byCategory: 2, itemsSold: 2 },
+      vat: [
+        { vatRate: "NORMAL", netCents: 378, vatCents: 72, grossCents: 450 },
+        { vatRate: "REDUCED_1", netCents: 935, vatCents: 65, grossCents: 1000 },
+      ],
+      correction: [
+        { quantity: "-1", text: "Pizza", price_per_unit: "10.00" },
+        { quantity: "-1", text: "Beer", price_per_unit: "4.50" },
+      ],
+      signedVat: [{ vat_rate: "NORMAL", amount: "-4.50" }, { vat_rate: "REDUCED_1", amount: "-10.00" }],
+    },
+    {
+      // The last pizza: nothing is left for the kitchen.
+      lines: { pizza: 1 },
+      amountCents: 1000,
+      signed: "-10.00",
+      refundedCents: 3450,
+      tickets: ["cancelled", "pending"],
+      items: [[3, 3], [2, 1]],
+      sales: { total: 450, summary: [1, 450, 1], byItem: 1, byDate: 1, byCategory: 1, itemsSold: 1 },
+      vat: [{ vatRate: "REDUCED_1", netCents: 935, vatCents: 65, grossCents: 1000 }],
+      correction: [{ quantity: "-1", text: "Pizza", price_per_unit: "10.00" }],
+      signedVat: [{ vat_rate: "REDUCED_1", amount: "-10.00" }],
+    },
+  ];
+  for (const step of steps) {
+    const res = await p.refund(pickup.sessionId, { lines: p.some(step.lines) });
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+    assert.equal(res.body.amountCents, step.amountCents);
+    assert.deepEqual(
+      res.body.lines.map(({ productId, quantity }) => ({ productId, quantity })),
+      p.some(step.lines)
+    );
+    // The stations see it live.
+    const isThis = ({ order }) => JSON.stringify(order.items.map((item) => [item.quantity, item.refundedQuantity])) === JSON.stringify(step.items);
+    for (const screen of [p.bar, p.kitchen]) {
+      const { order } = await screen.event("order.updated", isThis);
+      assert.deepEqual(order.tickets.map(({ status }) => status), step.tickets);
+      assert.equal(order.totalCents, 3900 - step.refundedCents);
+      const told = await screen.event("bill.refunded", ({ refundId }) => refundId === res.body.id);
+      assert.deepEqual([told.amountCents, told.refundedCents], [step.amountCents, step.refundedCents]);
+    }
+    const bill = await p.bill(pickup.sessionId);
+    assert.deepEqual(
+      [bill.session.status, bill.totalCents, bill.session.refundedCents, bill.payment.amountCents],
+      ["open", 3900 - step.refundedCents, step.refundedCents, 3900]
+    );
+    assert.deepEqual(await p.sales(), {
+      ...step.sales,
+      byMethod: [{ method: "CASH", count: 1, totalCents: 3900 - step.refundedCents }],
+    });
+
+    const before = recorded().length;
+    await sweep();
+    const [first, second, ...more] = recorded().slice(before);
+    const [correction, money] = Array.isArray(first) ? [first, second] : [second, first];
+    assert.deepEqual(more, []);
+    assert.deepEqual(correction, step.correction);
+    assert.deepEqual(money, {
+      receipt_type: "RECEIPT",
+      amounts_per_vat_rate: step.signedVat,
+      amounts_per_payment_type: [{ payment_type: "CASH", amount: step.signed }],
+    });
+    const own = (await receipt("refund-receipts", res.body.receiptToken)).body;
+    assert.deepEqual([own.totalsByVat, own.totalCents, own.signature.status], [step.vat, step.amountCents, "SIGNED"]);
+    assert.equal(own.originalReceiptNumber, paidReceipt.receiptNumber);
+    assert.deepEqual((await receipt("receipts", pickup.payment.receiptToken)).body, paidReceipt);
+  }
+  assert.equal(p.bar.messages.some(({ event }) => event === "session.closed"), false);
+
+  // One beer is left; handing it over closes the Pickup.
+  await p.move(pickup.order, "bar", HANDED_OVER);
+  await p.bar.event("session.closed");
+  assert.deepEqual((await p.board()).sessions, []);
+  // Afterwards the last item can still be refunded: the same as a full refund.
+  const last = await p.refund(pickup.sessionId);
+  assert.deepEqual([last.status, last.body.amountCents, last.body.lines.length], [201, 450, 1]);
+  assert.deepEqual(await p.sales(), NO_SALES);
+  await sweep();
+  assert.equal(recorded().length, 10);
+  assert.equal((await p.refund(pickup.sessionId)).body.code, "NOTHING_TO_REFUND");
+  assert.deepEqual(await p.failed(), []);
+});
+
+test("a refund of single items is refused whole when an item, a quantity or what is left does not fit", async () => {
+  const p = await place();
+  const pickup = await p.bigPickup();
+  const [pizza] = p.some({ pizza: 1 });
+  const elsewhere = await place();
+  for (const lines of [
+    [],
+    null,
+    "all",
+    [{ productId: pizza.productId }],
+    [{ quantity: 1 }],
+    [{ ...pizza, quantity: 0 }],
+    [{ ...pizza, quantity: -1 }],
+    [{ ...pizza, quantity: 0.5 }],
+    [{ ...pizza, quantity: "1" }],
+    [pizza, pizza],
+    [pizza, ...elsewhere.some({ beer: 1 })],
+  ]) {
+    const res = await p.refund(pickup.sessionId, { lines });
+    assert.deepEqual([res.status, res.body.code], [400, "VALIDATION"], JSON.stringify([lines, res.body]));
+  }
+  assert.equal((await p.refund(pickup.sessionId, { lines: p.some({ pizza: 2 }) })).status, 201);
+  for (const [asked, left] of [
+    [{ pizza: 2 }, { pizza: 1 }],
+    [{ beer: 3, pizza: 1 }, { beer: 2 }],
+    [{ pizza: 99, beer: 99 }, { pizza: 1, beer: 2 }],
+  ]) {
+    const res = await p.refund(pickup.sessionId, { lines: p.some(asked) });
+    assert.deepEqual([res.status, res.body.code], [409, "NOTHING_TO_REFUND"]);
+    assert.deepEqual(res.body.details, { lines: p.some(left).map(({ productId, quantity }) => ({ productId, quantityLeft: quantity })) });
+  }
+  const bill = await p.bill(pickup.sessionId);
+  assert.deepEqual([bill.refunds.length, bill.totalCents, bill.session.refundedCents], [1, 1900, 2000]);
+  // Without lines: all that is left.
+  const rest = await p.refund(pickup.sessionId);
+  assert.deepEqual(rest.body.lines.map(({ title, quantity }) => [title, quantity]), [["Pizza", 1], ["Beer", 2]]);
+  assert.equal(rest.body.amountCents, 1900);
+});
+
+test("an amount in the request changes nothing: the server works it out from what was paid", async () => {
+  const p = await place();
+  const pickup = await p.bigPickup();
+  await MenuItem.updateMany({ restaurantId: p.restaurantId }, { $set: { priceCents: 9900 } });
+  const lines = p.some({ beer: 1 }).map((entry) => ({ ...entry, unitPriceCents: 5000, lineTotalCents: 5000 }));
+  const res = await p.refund(pickup.sessionId, { lines, amountCents: 5000 });
+  assert.deepEqual([res.status, res.body.amountCents, res.body.lines[0].unitPriceCents], [201, 450, 450]);
+});
+
+test("a repeated partial refund is a replay, also when it names other items", async () => {
+  const p = await place();
+  const pickup = await p.bigPickup();
+  const clientRefundId = randomUUID();
+  const ask = (quantities) => p.refund(pickup.sessionId, { clientRefundId, lines: p.some(quantities) });
+  const answers = await Promise.all([ask({ pizza: 1 }), ask({ pizza: 1 }), ask({ pizza: 1 })]);
+  assert.deepEqual(answers.map((res) => res.status).sort(), [200, 200, 201]);
+  const other = await ask({ beer: 2 });
+  assert.deepEqual([other.status, other.body.id, other.body.amountCents], [200, answers[0].body.id, 1000]);
+  assert.equal((await p.bill(pickup.sessionId)).session.refundedCents, 1000);
+});
+
+test("refunding the last item one by one is the same as a full refund", async () => {
+  const p = await place();
+  const pickup = await p.bigPickup();
+  for (const quantities of [{ beer: 2 }, { pizza: 2 }, { pizza: 1 }]) {
+    assert.equal((await p.refund(pickup.sessionId, { lines: p.some(quantities) })).status, 201);
+  }
+  await p.bar.event("session.closed");
+  const { order } = await p.bar.event("order.updated", (data) => data.order.status === "cancelled");
+  assert.deepEqual(order.tickets.map(({ status, cancelReason }) => [status, cancelReason]), [["cancelled", "Refunded"], ["cancelled", "Refunded"]]);
+  const bill = await p.bill(pickup.sessionId);
+  assert.deepEqual([bill.session.status, bill.totalCents, bill.session.refundedCents], ["closed", 0, 3900]);
+  assert.deepEqual(await p.sales(), NO_SALES);
+});
+
+test("refunding all that was still being made closes a Pickup whose rest was handed over", async () => {
+  const p = await place();
+  const pickup = await p.bigPickup();
+  await p.move(pickup.order, "bar", HANDED_OVER);
+  // A beer that was handed over: its ticket stays served and the kitchen goes on.
+  await p.refund(pickup.sessionId, { lines: p.some({ beer: 1 }) });
+  await p.refund(pickup.sessionId, { lines: p.some({ pizza: 2 }) });
+  let bill = await p.bill(pickup.sessionId);
+  assert.deepEqual([bill.session.status, bill.orders[0].tickets.map(({ status }) => status)], ["open", ["pending", "served"]]);
+  await p.refund(pickup.sessionId, { lines: p.some({ pizza: 1 }) });
+  await settle();
+  assert.deepEqual(eventsOf(p.bar, pickup).slice(-4), ["order.updated", "bill.refunded", "refund.updated", "session.closed"]);
+  bill = await p.bill(pickup.sessionId);
+  assert.deepEqual([bill.session.status, bill.totalCents], ["closed", 450]);
+  assert.deepEqual(bill.orders[0].tickets.map(({ status }) => status), ["cancelled", "served"]);
+  assert.equal((await p.sales()).total, 450);
+});
+
+test("partial refunds before and during signing: the TSE has the order as paid, then only the refunded quantities", async () => {
+  const p = await place();
+  const pickup = await p.bigPickup();
+  await p.refund(pickup.sessionId, { lines: p.some({ pizza: 1 }) });
+  await p.refund(pickup.sessionId, { lines: p.some({ beer: 1 }) });
+  let during;
+  fiskaly.afterNext(({ op, body }) => op === "finishTx" && Boolean(body.schema.standard_v1.order), async () => {
+    during = await p.refund(pickup.sessionId, { lines: p.some({ pizza: 1 }) });
+  });
+  await sweep();
+  assert.equal(during.status, 201, JSON.stringify(during.body));
+  await sweep();
+  const orders = recorded().filter(Array.isArray);
+  assert.deepEqual(orders[0], [
+    { quantity: "3", text: "Pizza", price_per_unit: "10.00" },
+    { quantity: "2", text: "Beer", price_per_unit: "4.50" },
+  ]);
+  const net = {};
+  for (const { quantity, text } of orders.flat()) net[text] = (net[text] || 0) + Number(quantity);
+  assert.deepEqual(net, { Pizza: 1, Beer: 1 });
+  const money = recorded().filter((entry) => !Array.isArray(entry)).map((entry) => entry.amounts_per_payment_type[0].amount);
+  assert.deepEqual(money.sort(), ["-10.00", "-10.00", "-4.50", "39.00"]);
+});
+
+test("free items are refunded with others, never alone", async () => {
+  const p = await place();
+  const sauce = await MenuItem.create({
+    restaurantId: p.restaurantId, title: "Sauce", priceCents: 0, inStock: true,
+    categoryId: (await Category.findOne({ restaurantId: p.restaurantId, name: "food" }).lean())._id,
+  });
+  const free = { productId: String(sauce._id), quantity: 1 };
+  const enter = () => p.paidPickup({ expectedTotalCents: 1000 }, { items: [...p.some({ pizza: 1 }), free] });
+  const pickup = await enter();
+  assert.equal((await p.refund(pickup.sessionId, { lines: [free] })).body.code, "NOTHING_TO_REFUND");
+  assert.equal((await p.refund(pickup.sessionId, { lines: p.some({ pizza: 1 }) })).status, 201);
+  assert.equal((await p.refund(pickup.sessionId)).body.code, "NOTHING_TO_REFUND");
+  // The sauce can still be handed over, which closes it.
+  await p.move(pickup.order, "kitchen", HANDED_OVER);
+  await p.bar.event("session.closed");
+  const both = await p.refund((await enter()).sessionId);
+  assert.deepEqual([both.status, both.body.amountCents, both.body.lines.length], [201, 1000, 2]);
+});
+
+// Numbers that look random but are the same on every run.
+const dice = (seed) => () => {
+  seed = (seed * 1103515245 + 12345) % 2147483648;
+  return seed / 2147483648;
+};
+
+test("simultaneous partial and full refunds and hand-overs, by hand: never more than was ordered or paid", async () => {
+  const p = await place();
+  for (let seed = 1; seed <= 12; seed += 1) {
+    const roll = dice(seed);
+    const upTo = (max) => 1 + Math.floor(roll() * max);
+    const screen = await p.screen();
+    const ack = await p.enter({ items: p.some({ pizza: 3, beer: 2 }) }, screen);
+    const { order } = ack.data;
+    await p.pay(order.sessionId, { method: seed % 2 ? "CASH" : "CARD_TERMINAL", expectedTotalCents: 3900 });
+    const given = { pizza: 0, beer: 0 };
+    const names = Object.fromEntries(p.some({ pizza: 1, beer: 1 }).map(({ productId }, i) => [productId, ["pizza", "beer"][i]]));
+    let amount = 0;
+    for (let round = 0; round < 4; round += 1) {
+      const wishes = Array.from({ length: 4 }, () => {
+        const kind = roll();
+        if (kind < 0.1) return undefined;
+        if (kind < 0.5) return p.some({ pizza: upTo(3) });
+        return p.some(kind < 0.75 ? { beer: upTo(2) } : { pizza: 1, beer: upTo(2) });
+      });
+      const [answers] = await Promise.all([
+        Promise.all(wishes.map((lines) => p.refund(order.sessionId, lines ? { lines } : {}))),
+        round === 1 ? screen.ask("order.status", { orderId: order._id, status: "accepted", station: "kitchen" }) : null,
+        round === 2 ? screen.ask("order.status", { orderId: order._id, status: "accepted", station: "bar" }) : null,
+        sweep(),
+      ]);
+      for (const [i, res] of answers.entries()) {
+        if (res.status === 409) {
+          assert.equal(res.body.code, "NOTHING_TO_REFUND");
+          continue;
+        }
+        assert.equal(res.status, 201, JSON.stringify(res.body));
+        if (wishes[i]) assert.deepEqual(res.body.lines.map(({ productId, quantity }) => ({ productId, quantity })), wishes[i]);
+        amount += res.body.amountCents;
+        for (const { productId, quantity } of res.body.lines) given[names[productId]] += quantity;
+      }
+      const why = `seed ${seed}, round ${round}: ${JSON.stringify(given)}`;
+      assert.ok(given.pizza <= 3 && given.beer <= 2, why);
+      assert.equal(amount, given.pizza * 1000 + given.beer * 450, why);
+      const bill = await p.bill(order.sessionId);
+      const isAllBack = amount === 3900;
+      assert.deepEqual([bill.session.refundedCents, bill.totalCents, bill.session.status], [amount, 3900 - amount, isAllBack ? "closed" : "open"], why);
+      // A cancelled order is not on the bill any more.
+      if (isAllBack) {
+        assert.deepEqual(bill.orders, [], why);
+        continue;
+      }
+      const [{ items, tickets }] = bill.orders;
+      assert.deepEqual(items.map(({ refundedQuantity }) => refundedQuantity), [given.pizza, given.beer], why);
+      assert.deepEqual(tickets.map(({ status }) => status === "cancelled"), [given.pizza === 3, given.beer === 2], why);
+    }
+    // What the TSE has is what was not refunded, in the orders and in the money.
+    for (let i = 0; i < 3; i += 1) await sweep();
+    const orders = recorded().filter(Array.isArray).flat();
+    const receipts = recorded().filter((entry) => !Array.isArray(entry));
+    const orderCents = orders.reduce((sum, line) => sum + Number(line.quantity) * Math.round(Number(line.price_per_unit) * 100), 0);
+    const paidCents = receipts.reduce((sum, { amounts_per_payment_type: [{ amount: value }] }) => sum + Math.round(Number(value) * 100), 0);
+    const sold = (await p.sales()).total;
+    assert.deepEqual([orderCents, paidCents], [sold, sold], `seed ${seed}`);
+    assert.deepEqual(await p.failed(), []);
+  }
 });

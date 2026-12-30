@@ -23,6 +23,7 @@ import {
   presentTestCard,
   registerCardReader,
   removeCardReader,
+  refundOnlinePayment,
   retrieveCardReaderPaymentDetails,
   retrieveCardReaderPaymentIntent,
   retrieveOnlinePaymentCheckout,
@@ -148,6 +149,15 @@ describe("Stripe contract (test mode)", { skip }, () => {
     const payment = await paid(0);
     const { refund } = await sendRefund({ ...payment, refundId: `no-fee-${run}`, attempt: 1, amountCents: 1450 });
     assert.equal(refund?.status, "succeeded");
+  });
+
+  test("a Late Payment is refunded in full once, with and without a platform fee", async () => {
+    for (const fee of [20, 0]) {
+      const late = { ...(await paid(fee)), checkoutSessionId: `late-${fee}-${run}` };
+      const { refundId } = await refundOnlinePayment(late);
+      assert.ok(refundId);
+      assert.equal((await refundOnlinePayment(late)).refundId, refundId);
+    }
   });
 
   test("a declined card leaves the PaymentIntent with Stripe's reason, and it can be stopped and cancelled", async () => {
