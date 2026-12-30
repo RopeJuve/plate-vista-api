@@ -360,7 +360,8 @@ Refund = {
   createdAt,
   refundedAt: string | null,            // when it first became 'done', and so took effect; stays when it fails afterwards
   receiptToken,                         // its own; opens GET /refund-receipts/:receiptToken once 'done'
-  signature: { status: SignatureStatus } | null,   // null until it took effect: only then is it signed
+  signature: { status: SignatureStatus, waitsFor?: 'PAYMENT' } | null,   // null until it took effect: only then is it signed
+                                        // waitsFor (#152): only there while the signature waits for the Payment's own
   pendingReason: 'PROCESSING' | 'INSUFFICIENT_BALANCE' | 'UNCONFIRMED' | null,   // (#162) null unless 'pending'
   failure: { reason: RefundFailureReason, message, failedAt } | null,            // (#162) null unless 'failed'
 }
@@ -375,6 +376,7 @@ GuestRefund = Refund without reason, refundedBy, signature, pendingReason and fa
 
 - Without `lines` the request refunds the whole Bill: every item that is not refunded yet. With `lines` (#163) it refunds just those items and quantities, all of them or, when one cannot be, none. The server works the amount out from the prices and VAT Rates that were paid; an amount is never sent.
 - **What is left** of an item (#163) is its `quantity` minus the quantities in the `lines` of the bill's `refunds`, not counting a Refund that is `failed` with `refundedAt: null`. An order's `refundedQuantity` is not enough: it leaves out `pending` Refunds, which have their items reserved. The amount to show before confirming is the sum of `unitPriceCents` × quantity.
+- **Signed after its Payment** (#152): the TSE never gets a Refund's negative receipt before the positive one of its Payment. While the Payment is unsigned, `PENDING` or `FAILED`, the Refund's signature carries `waitsFor: 'PAYMENT'`; it is not tried, does not fail and is not in `GET /tse/failed` (the Payment is, if it failed). Once the Payment is signed, also by a retry from that list, the Refund is signed by itself and `refund.updated` tells it. A Payment recorded without any signature (before the TSE) holds nothing up. The Refund itself, its receipt and the tickets do not wait.
 - **Several partial Refunds** (#163) are allowed until nothing is left, each with its own amount, signatures and receipt. Together they never exceed what was paid, for an item or in total. Refunding the last items has the same result as one full Refund.
 - A Refund gives money back, so items that were free can be refunded together with others, but not alone.
 - `CASH` and `CARD_TERMINAL`: ask staff to confirm that the money was given back, then send the request. The Refund is `done` at once.
