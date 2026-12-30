@@ -18,6 +18,7 @@ import {
 import { defaultVatRate } from "../categories/vatRates.js";
 import {
   cancelOrderSchema,
+  clientOrderIdTaken,
   createOrderSchema,
   statusOrderSchema,
   updateOrderSchema,
@@ -38,6 +39,7 @@ import {
   isSessionHidden,
   openPickup,
   publishPickupUpdated,
+  saveHeldOrder,
 } from "./pickup.service.js";
 import { forgetPickupReadiness, pickupUnavailable } from "./pickupReadiness.js";
 import { serializeOrder, serializeSession } from "./serialize.js";
@@ -247,8 +249,7 @@ const findExisting = async (restaurantId, clientOrderId) =>
 // online Pickup's is not told, only that the id is taken.
 const replayOf = async (ctx, existing) => {
   if (existing.held && (await isSessionHidden(ctx.restaurantId, existing.sessionId))) {
-    const message = "clientOrderId was used for another order";
-    throw new AppError("VALIDATION", message, 400, { fields: { clientOrderId: message } });
+    throw clientOrderIdTaken();
   }
   return { order: serializeOrder(existing), replayed: true };
 };
@@ -278,10 +279,20 @@ export const createOrder = async (ctx, input) => {
             openedMeta = { session, tableNumber: resolved.tableNumber };
           }
           const priced = await priceItems(ctx.restaurantId, payload.items, mongoSession);
-          // A Pickup's order counts and is signed once it is paid (releaseHeldOrder).
-          const held = isPickup(session);
-          if (held) assertCostsSomething(priced);
           const byEmployeeId = ctx.actor?.type === "employee" ? ctx.actor.id : null;
+          if (isPickup(session)) {
+            assertCostsSomething(priced);
+            const held = await saveHeldOrder({
+              restaurantId: ctx.restaurantId,
+              sessionId: session._id,
+              clientOrderId: payload.clientOrderId,
+              priced,
+              byEmployeeId,
+              mongoSession,
+            });
+            await touchOpenSession(ctx.restaurantId, session._id, mongoSession);
+            return held;
+          }
           const [order] = await Order.create(
             [
               {
@@ -299,18 +310,16 @@ export const createOrder = async (ctx, input) => {
                 status: "pending",
                 rev: 1,
                 statusHistory: [{ status: "pending", at: new Date(), byEmployeeId }],
-                ...(held ? { held } : await signatureFor(ctx.restaurantId, mongoSession)),
+                ...(await signatureFor(ctx.restaurantId, mongoSession)),
               },
             ],
             { session: mongoSession }
           );
-          if (!held) {
-            await stock.adjust(
-              priced.items.map((item) => ({ productId: item.productId, delta: item.quantity })),
-              ctx.restaurantId,
-              mongoSession
-            );
-          }
+          await stock.adjust(
+            priced.items.map((item) => ({ productId: item.productId, delta: item.quantity })),
+            ctx.restaurantId,
+            mongoSession
+          );
           if (stock.afterSave) await stock.afterSave();
           await touchOpenSession(ctx.restaurantId, session._id, mongoSession);
           return order;

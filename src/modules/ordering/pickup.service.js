@@ -71,7 +71,8 @@ export const openPickup = async ({ restaurantId, channel, guestName, token, atte
 
 // Saves a Pickup's Order as held, in the transaction that opened its session.
 // It counts as sold and is signed once it is paid (releaseHeldOrder).
-export const saveHeldOrder = async ({ restaurantId, sessionId, clientOrderId, priced, mongoSession }) => {
+// `byEmployeeId` is who entered it, for a counter order.
+export const saveHeldOrder = async ({ restaurantId, sessionId, clientOrderId, priced, byEmployeeId, mongoSession }) => {
   const [order] = await Order.create(
     [
       {
@@ -82,7 +83,7 @@ export const saveHeldOrder = async ({ restaurantId, sessionId, clientOrderId, pr
         tickets: buildTickets(priced.items),
         totalCents: priced.totalCents,
         held: true,
-        statusHistory: [{ status: "pending", at: new Date() }],
+        statusHistory: [{ status: "pending", at: new Date(), byEmployeeId }],
       },
     ],
     { session: mongoSession }

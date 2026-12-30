@@ -11,7 +11,7 @@ import { openPickup, saveHeldOrder } from "./pickup.service.js";
 import { canTakePickups, pickupUnavailable } from "./pickupReadiness.js";
 import { findByToken } from "./pickupStatus.service.js";
 import { priceItems } from "./pricing.js";
-import { startOnlinePickupSchema } from "./order.schemas.js";
+import { clientOrderIdTaken, startOnlinePickupSchema } from "./order.schemas.js";
 import { canTakeOnlinePayments } from "../payouts/payout.service.js";
 import Payment from "../payments/payment.model.js";
 import {
@@ -100,8 +100,7 @@ const findStarted = async ({ restaurantId }, clientOrderId) => {
   if (!order) return null;
   const session = await TableSession.findOne({ _id: order.sessionId, restaurantId }).lean();
   if (session?.pickup?.channel !== PICKUP_CHANNEL.ONLINE) {
-    const message = "clientOrderId was used for another order";
-    throw new AppError("VALIDATION", message, 400, { fields: { clientOrderId: message } });
+    throw clientOrderIdTaken();
   }
   return session;
 };
