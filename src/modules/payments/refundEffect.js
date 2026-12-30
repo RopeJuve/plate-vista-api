@@ -1,7 +1,7 @@
 import Refund, { REFUND_STATUS } from "./refund.model.js";
 import { publishBillRefunded, publishRefundUpdated } from "./events.js";
 import { isPaymentUnsigned } from "./refundSignature.js";
-import { requestSigning } from "./signing.js";
+import { askToSign } from "./signing.js";
 import { announceRefundedPickup, refundPaidPickup } from "../ordering/refundedOrder.js";
 import { captureException, logger } from "../../shared/logger.js";
 
@@ -52,29 +52,22 @@ export const completeRefund = async (ctx, refundId, mongoSession, { attempt, str
   return { refund, pickup };
 };
 
-// The Refund stands from here on: what fails is logged, and the sweep signs
-// what was not asked for (ADR-0005).
-const logged = async (ctx, refund, work) => {
-  try {
-    await work();
-  } catch (error) {
-    logger.error({ restaurantId: String(ctx.restaurantId), refundId: String(refund._id), err: error }, "following up a refund failed");
-    captureException(error);
-  }
-};
-
 // After completeRefund committed: tells the screens and asks for both signatures.
 export const announceRefund = async (ctx, { refund, pickup }) => {
   if (!pickup) {
     publishRefundUpdated(refund);
     return;
   }
-  await logged(ctx, refund, () =>
-    announceRefundedPickup(ctx.restaurantId, pickup, () => {
+  // The Refund stands: a failure here is only logged.
+  try {
+    await announceRefundedPickup(ctx.restaurantId, pickup, () => {
       publishBillRefunded(refund, { refundedCents: pickup.session.pickup.refundedCents });
       publishRefundUpdated(refund);
-    })
-  );
-  await logged(ctx, refund, () => requestSigning({ kind: "ORDER", id: String(pickup.order._id) }));
-  await logged(ctx, refund, () => requestSigning({ kind: "REFUND", id: String(refund._id) }));
+    });
+  } catch (error) {
+    logger.error({ restaurantId: String(ctx.restaurantId), refundId: String(refund._id), err: error }, "telling the screens about a refund failed");
+    captureException(error);
+  }
+  await askToSign(ctx, { kind: "ORDER", id: String(pickup.order._id) });
+  await askToSign(ctx, { kind: "REFUND", id: String(refund._id) });
 };

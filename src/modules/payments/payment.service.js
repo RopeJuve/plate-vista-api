@@ -4,7 +4,7 @@ import TableSession, { PAYMENT_IN_PROGRESS_KIND } from "../ordering/session.mode
 import Restaurant from "../restaurants/restaurant.model.js";
 import { serializePayment } from "./serialize.js";
 import { recordPaymentSchema } from "./payment.schemas.js";
-import { requestSigning } from "./signing.js";
+import { askToSign } from "./signing.js";
 import { publishBillPaid } from "./events.js";
 import { endPaymentInProgress } from "./unfreeze.js";
 import { isCardReaderAttempt, reopenFrozenBill } from "./billFreeze.js";
@@ -37,16 +37,6 @@ const assertTseActive = async (restaurantId, mongoSession) => {
     .lean();
   if (!isTseActive(restaurant)) {
     throw new AppError("TSE_NOT_ACTIVE", "Activate the TSE before taking payments");
-  }
-};
-
-// The payment stands either way; the signing sweep picks up what is missed (ADR-0005).
-const askToSign = async (ctx, target) => {
-  try {
-    await requestSigning(target);
-  } catch (error) {
-    logger.error({ restaurantId: ctx.restaurantId, kind: target.kind, id: String(target.id), err: error }, "signing request failed");
-    captureException(error);
   }
 };
 
@@ -143,7 +133,7 @@ const payBill = async (ctx, sessionId, { method, clientPaymentId, settle }, atte
 // replay is the payment an earlier request with the same clientPaymentId
 // recorded.
 export const recordPayment = async (ctx, sessionId, input) => {
-  await findSession(ctx.restaurantId, sessionId);
+  const session = await findSession(ctx.restaurantId, sessionId);
   const payload = parseOrThrow(recordPaymentSchema, input);
   await endPaymentInProgress(ctx, sessionId);
   const { payment, released, replayed } = await payBill(ctx, sessionId, {
@@ -165,9 +155,10 @@ export const recordPayment = async (ctx, sessionId, input) => {
       return bill.totalCents;
     },
   });
-  // Only a Pickup's payment has no table.
-  const { pickup } = payment.tableId ? {} : (released?.session ?? (await findSession(ctx.restaurantId, sessionId)));
-  return { payment: { ...serializePayment(payment), ...(pickup ? { pickupNumber: pickup.number } : {}) }, replayed };
+  if (!isPickup(session)) return { payment: serializePayment(payment), replayed };
+  // Its number is as new as its payment.
+  const { pickup } = released?.session ?? (await findSession(ctx.restaurantId, sessionId));
+  return { payment: { ...serializePayment(payment), pickupNumber: pickup.number }, replayed };
 };
 
 // Why an online payment that completed cannot become the bill's Payment

@@ -44,7 +44,7 @@ import { serializeOrder, serializeSession } from "./serialize.js";
 import { billLabelOf, findLabelSessions } from "./billLabel.js";
 import Payment from "../payments/payment.model.js";
 import { serializePayment } from "../payments/serialize.js";
-import { requestSigning } from "../payments/signing.js";
+import { askToSign } from "../payments/signing.js";
 import Restaurant from "../restaurants/restaurant.model.js";
 import { isTseActive } from "../tse/tse.service.js";
 import { correctionFor, dropsSignature } from "./order.signing.js";
@@ -235,17 +235,6 @@ const signatureChange = (before, after, { station } = {}) => {
   return { update: correction ? { $push: { tseCorrections: correction } } : {}, correction };
 };
 
-// Asks for the order's signature after the commit. The order stands either
-// way; the sweep picks it up (ADR-0005).
-const askToSign = async (ctx, orderId) => {
-  try {
-    await requestSigning({ kind: "ORDER", id: String(orderId) });
-  } catch (error) {
-    logger.error({ restaurantId: ctx.restaurantId, orderId: String(orderId), err: error }, "signing request failed");
-    captureException(error);
-  }
-};
-
 // Paying is what sends a Pickup to the kitchen, and nobody can pay 0 €.
 const assertCostsSomething = ({ totalCents }) => {
   if (totalCents === 0) throw new AppError("BILL_EMPTY", "This pickup costs nothing, so it can't be paid; add an item with a price");
@@ -351,7 +340,7 @@ export const createOrder = async (ctx, input) => {
       });
     }
     if (!saved.held) publishOrder(ctx.restaurantId, order.sessionId, "order.created", { order });
-    if (saved.tse) await askToSign(ctx, saved._id);
+    if (saved.tse) await askToSign(ctx, { kind: "ORDER", id: String(saved._id) });
     return { order, replayed: false };
   } catch (error) {
     logFailure(ctx, sessionId, error);
@@ -448,7 +437,7 @@ export const updateOrder = async (ctx, input) => {
     const dto = serializeOrder(order);
     if (pickup) publishPickupUpdated(ctx.restaurantId, pickup, { heldOrder: order });
     else publishOrder(ctx.restaurantId, dto.sessionId, "order.updated", { order: dto });
-    if (corrected) await askToSign(ctx, order._id);
+    if (corrected) await askToSign(ctx, { kind: "ORDER", id: String(order._id) });
     return { order: dto };
   } catch (error) {
     logFailure(ctx, sessionId, error);
@@ -659,7 +648,7 @@ export const cancelOrder = async (ctx, input) => {
       ...statusChange(dto, payload.station),
       reason: payload.reason || "",
     });
-    if (corrected) await askToSign(ctx, order._id);
+    if (corrected) await askToSign(ctx, { kind: "ORDER", id: String(order._id) });
     return { order: dto };
   } catch (error) {
     logFailure(ctx, sessionId, error);
