@@ -86,6 +86,7 @@ RestaurantSettings = {
 |---|---|---|
 | `TABLES_IN_USE` | 409 | switching tables off while a table session is live |
 | `TABLES_DISABLED` | 409 | scanning a table's QR code, or staff ordering on a table, while tables are off |
+| `PICKUP_DISABLED` | 409 | staff entering a counter order while pickup is off (#155); Pickups already placed continue |
 
 ## TSE (owner, admin)
 
@@ -122,6 +123,7 @@ POST /sessions/:id/payments
   -> 400 VALIDATION                      clientPaymentId starts with `cs_` or `pi_` (Stripe's ids, kept for ONLINE and CARD_READER)
   -> 409 BILL_PAID
   -> 409 BILL_CHANGED { totalCents }     a new order or cancel changed the total
+  -> 409 SESSION_CLOSED                  a Pickup that was discarded (#155)
   -> 412 TSE_NOT_ACTIVE
   -> 422 BILL_EMPTY                      total is 0: close the table instead
   -> 404
@@ -147,6 +149,19 @@ Payment = {
 ```
 
 **Bill lock:** `order.create`, `order.update` and ticket cancel on a paid bill fail with `BILL_PAID`.
+
+## Paying a Pickup (#155)
+
+A Pickup's order is **held** until it is paid (see [`PROTOCOL.md` → Pickups](../src/realtime/PROTOCOL.md#pickups)). Its bill is read and paid through the same paths as a table's:
+
+- `GET /sessions/:id/bill` shows the held order and its total, with `held: true` on the order.
+- Recording the Payment, whatever its method, **releases** the order in the same transaction: the Pickup Number is assigned, the items sold are counted, and the order and the Payment wait for their signatures. If any of it fails, nothing is recorded.
+- For a Pickup, the `201` and `200` of `POST /sessions/:id/payments` have `pickupNumber: number` next to the `Payment` fields: the number to tell the guest. A table's have no such field. A replay answers with the same number and releases nothing again.
+- A payment and a discard at the same moment never both succeed: the later one gets `SESSION_CLOSED` or `BILL_PAID`. A payment racing an edit gets `BILL_CHANGED` when the total changed.
+- The Pickup closes by itself once every ticket that is not cancelled is `served`; nobody has to call `/close`.
+- An unpaid Pickup is ended by discarding its order (`order.cancel`). `/close` on it is `BILL_UNPAID`; an owner or admin giving an `unpaidReason` discards it.
+
+A held order, and one that was discarded, is not in `GET /orders`, `GET /orders/:id`, `/statistics`, a menu item's items-sold count, the board's `recentlyClosed`, or anything the TSE signs.
 
 ## Closing a table
 

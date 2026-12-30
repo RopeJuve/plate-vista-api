@@ -68,6 +68,14 @@ What guests and staff see for a menu item that has no image of its own: a glass 
 What a guest asks for in one go, at a table or without one: one or more menu items with quantities, placed by the guest or by staff for them. It appears once on the bill, however many stations prepare it, and it is only as far along as its slowest ticket.
 _Avoid_: Ticket (a ticket is one station's part of an order), round
 
+**Pickup**:
+A bill with no table, for exactly one order that the guest collects at the counter; more food means a new pickup. It is paid before anything is prepared: until then its order is held, and staff can change or discard it. Paying releases the order to the stations, and once every ticket that is not cancelled is served (handed over) the pickup closes by itself. It exists only while the restaurant has pickup switched on; pickups already placed continue when it is switched off.
+_Avoid_: Takeaway, collection, delivery, counter table
+
+**Pickup Number**:
+The short number a guest is called by when their pickup is ready. A pickup gets it when it is paid. Numbers start at 1 for each restaurant and business day, which begins at 04:00 in the restaurant's timezone; some may be skipped.
+_Avoid_: Order number, receipt number (the TSE's number for a payment), queue number
+
 **Ticket**:
 The part of an order that one station works, with its own progress. An order has one ticket for each station it has items for, so drinks can be served while the food is still cooking.
 _Avoid_: Order, sub-order

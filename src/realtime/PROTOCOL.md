@@ -9,7 +9,8 @@ This release is **2.6**. Clients connect with `/ws?v=2`. A missing `v` defaults 
 ### 2.8 (being built, #152)
 
 - A restaurant can switch tables off (#153, see [`docs/payments-contract.md`](../../docs/payments-contract.md) → Restaurant type and switches). `order.create` with a `tableId` then fails with the new error `TABLES_DISABLED` and opens no session.
-- A session has a `kind`: `table` or `pickup` ([ADR-0010](../../docs/adr/0010-a-pickup-is-a-session-without-a-table.md)). It is in every `Session`: on the board, on the bill and in `session.opened`. A `pickup` session has no table: its `tableId` and `tableNumber` are `null`, and so is `tableId` on its orders and in its `session.closed`, and `tableNumber` in every event about it. Nothing opens a `pickup` session yet; for tables only the new field changes.
+- A session has a `kind`: `table` or `pickup` ([ADR-0010](../../docs/adr/0010-a-pickup-is-a-session-without-a-table.md)). It is in every `Session`: on the board, on the bill and in `session.opened`. A `pickup` session has no table: its `tableId` and `tableNumber` are `null`, and so is `tableId` on its orders and in its `session.closed`, and `tableNumber` in every event about it. For tables only the new fields change.
+- Counter Pickups (#155, see [Pickups](#pickups)). Staff `order.create` takes `pickup` in place of a table. `Order` gains `held`; `Session` gains `pickupNumber` and `guestName`; `sessions` on the board and `session.opened` gain `heldOrder`. New event to the staff room: `pickup.updated`. New error `PICKUP_DISABLED`; `BILL_UNPAID` is now also an ack error. **Do not switch pickup on for a restaurant before its web app understands `kind`.**
 
 ### 2.7 (being built, #92–#96)
 
@@ -109,6 +110,7 @@ Dates are ISO-8601 strings. Money is integer cents. No Mongoose internals (`__v`
   "tableId": "string|null",
   "clientOrderId": "string",
   "status": "pending|accepted|preparing|ready|served|cancelled",
+  "held": false,
   "rev": 1,
   "tickets": [{
     "station": "kitchen|bar",
@@ -137,6 +139,8 @@ Dates are ISO-8601 strings. Money is integer cents. No Mongoose internals (`__v`
 
 `totalCents` leaves out the lines of a cancelled ticket. A fully cancelled order keeps the total of what was cancelled.
 
+`held` (2.8) is `true` while the order belongs to a Pickup that is not paid. A held order is not a ticket for any station: it appears only as a session's `heldOrder`, on its bill, and in the acks to whoever changes it.
+
 `rev` is an integer that starts at 1 and increments by exactly 1 on every change, in the same write. It is present on every order payload and on `order.statusChanged`. clients must ignore events with rev <= the stored rev.
 
 ### Session
@@ -147,6 +151,8 @@ Dates are ISO-8601 strings. Money is integer cents. No Mongoose internals (`__v`
   "kind": "table|pickup",
   "tableId": "string|null",
   "tableNumber": 1,
+  "pickupNumber": 47,
+  "guestName": "string|null",
   "status": "open|paying|closed",
   "openedAt": "ISO-8601",
   "closedAt": "ISO-8601|null"
@@ -155,15 +161,17 @@ Dates are ISO-8601 strings. Money is integer cents. No Mongoose internals (`__v`
 
 `kind` (2.8) is `table` for a table's visit; `pickup` has no table, so `tableId` and `tableNumber` are `null`.
 
+`pickupNumber` (2.8) is a Pickup's number, `null` until it is paid and always `null` for a table. `guestName` (2.8) is the name a Pickup is for, `null` when none was given.
+
 ### GET /api/v1/staff/board
 
 Staff snapshot of open sessions and their non-cancelled orders. Order objects are byte-identical to ack and event orders.
 
 ```jsonc
 {
-  "sessions": [/* Session + "joinCode": "K7QM" + "payment": {/* Payment */} | null */],
+  "sessions": [/* Session + "joinCode": "K7QM" + "payment": {/* Payment */} | null + "heldOrder": {/* Order */} | null */],
   "recentlyClosed": [/* Session + "totalCents": 1800 — closed in the last 12 hours, newest first, max 50 */],
-  "orders": [/* Order — open sessions only */],
+  "orders": [/* Order — open sessions only, never a held one */],
   "tables": [{
     "_id": "string",
     "tableNumber": 1,
@@ -175,6 +183,8 @@ Staff snapshot of open sessions and their non-cancelled orders. Order objects ar
 ```
 
 `payment` (2.4) on an open session is `null` until its bill is paid, then the same `Payment` as `GET /sessions/:id/bill`, including `signature.status` (`PENDING` until the TSE signs it, then `SIGNED`). Use it to show a table as paid when the board loads; `bill.paid` and `payment.signed` keep it current afterwards. `recentlyClosed` has no `payment`.
+
+`heldOrder` (2.8) is the order of a Pickup waiting for its payment, and `null` once it is paid and for every table. `joinCode` is `null` for a Pickup. A discarded Pickup is not in `recentlyClosed`.
 
 ### GET /api/v1/sessions/:id/bill
 
@@ -207,6 +217,13 @@ Polled by the guest's app after paying, until the payment exists; then open the 
 { "type": "order.cancel", "requestId": "uuid", "payload": { "orderId": "...", "reason": "guest left", "station": "kitchen" } }
 ```
 
+```json
+{ "type": "order.create", "requestId": "uuid", "payload": { "clientOrderId": "uuid", "items": [], "pickup": { "guestName": "Ada" } } }
+{ "type": "order.update", "requestId": "uuid", "payload": { "orderId": "...", "items": [], "pickup": { "guestName": "Ada" } } }
+```
+
+`pickup` (2.8) makes the order a Pickup; see [Pickups](#pickups).
+
 `station` is optional on both:
 
 - `order.status` with a `station` moves that ticket. Without one it moves the ticket (or tickets) holding the order back, the ones at the order's own `status`; when all tickets are level that is every ticket.
@@ -226,7 +243,7 @@ Polled by the guest's app after paying, until the payment exists; then open the 
 
 | Message | Guest | Staff |
 |---|---|---|
-| `order.create` | own session only | yes (needs `tableId` or `sessionId`) |
+| `order.create` | own session only | yes (needs `tableId`, `sessionId` or `pickup`) |
 | `order.update` | own session, every ticket `pending` | every ticket `pending` |
 | `order.status` | `FORBIDDEN` | yes, any ticket |
 | `order.cancel` | own session, whole order, no ticket started | a ticket that is `pending` / `accepted` |
@@ -241,6 +258,20 @@ Staff `order.create` with only `tableId` joins that table's open session. If the
 
 Resending `order.create` with a `clientOrderId` that already exists in this restaurant returns `ok: true` with the existing order and emits no new event.
 
+### Pickups
+
+A Pickup (2.8) is a session without a table and with exactly one order, paid before the kitchen and bar see it.
+
+1. **Enter.** Staff of any position send `order.create` with `pickup: {}` or `pickup: { "guestName": "Ada" }` (at most 60 characters; blank means none), and no `tableId` or `sessionId`. It opens the session and saves the order as **held**. The ack has the order with `held: true` and its `sessionId`. Staff screens get `session.opened` with `heldOrder`; there is no `order.created`. A guest sending `pickup` is `FORBIDDEN`. With pickup switched off it is `PICKUP_DISABLED`. Resending the same `clientOrderId` returns the same order.
+2. **Change.** Until it is paid, any staff member can send `order.update`, also with `pickup: { "guestName" }` to change the name (left out: the name stays; blank: removed). Staff screens get `pickup.updated`, not `order.updated`. `pickup` on any other order is `VALIDATION`.
+3. **Discard.** Until it is paid, any staff member can send `order.cancel` without a `station`; no reason is needed. The session closes: staff screens get `session.closed` only. A `station` is `BILL_UNPAID`, and so is every `order.status` on a held order except `cancelled`, which discards it.
+4. **Pay.** Any payment of the bill **releases** the order, once. After the commit, in this order: `pickup.updated` with the `pickupNumber` and `heldOrder: null` (staff room), `order.created` with the order, now `held: false` and with its `rev` one higher, and `bill.paid`. From here the bill is paid: no edits, no cancels.
+5. **Work and hand over.** Tickets move with `order.status` as at a table, also when pickup has been switched off meanwhile. When the last ticket that is not cancelled becomes `served`, `order.statusChanged` is followed by `session.closed`.
+
+`pickup.updated` carries the whole session as the board shows it. Clients replace the session they have, or add it when they don't have it.
+
+Another `order.create` with a Pickup's `sessionId` is `VALIDATION` (`BILL_PAID` once it is paid): more food is a new Pickup.
+
 ## Server → requester
 
 Exactly one ack per message, carrying the same `requestId`:
@@ -250,13 +281,17 @@ Exactly one ack per message, carrying the same `requestId`:
 { "type": "ack", "requestId": "uuid", "ok": false, "error": { "code": "OUT_OF_STOCK", "message": "..." } }
 ```
 
-Error codes: `VALIDATION`, `NOT_FOUND`, `OUT_OF_STOCK`, `FORBIDDEN`, `INVALID_TRANSITION`, `SESSION_CLOSED`, `BILL_PAID`, `BILL_FROZEN`, `TABLES_DISABLED`, `RATE_LIMITED`, `INTERNAL`.
+Error codes: `VALIDATION`, `NOT_FOUND`, `OUT_OF_STOCK`, `FORBIDDEN`, `INVALID_TRANSITION`, `SESSION_CLOSED`, `BILL_PAID`, `BILL_FROZEN`, `BILL_UNPAID`, `TABLES_DISABLED`, `PICKUP_DISABLED`, `RATE_LIMITED`, `INTERNAL`.
 
 `BILL_PAID` (2.3): the session's bill is paid, so it takes no more orders or cancellations. `order.create`, `order.update`, and `order.cancel` of a ticket on that bill fail with it.
 
 `BILL_FROZEN` (2.5): a guest is paying the bill online, so it takes no orders or cancellations until the payment completes or is abandoned. `order.create`, `order.update`, and `order.cancel` fail with it; `order.status` moving a ticket forward still works. A guest's socket stays connected while the bill is frozen.
 
 `TABLES_DISABLED` (2.8): the restaurant has switched tables off, so a staff `order.create` with a `tableId` opens no session.
+
+`PICKUP_DISABLED` (2.8): the restaurant does not have pickup switched on, so `order.create` with `pickup` opens no session.
+
+`BILL_UNPAID` (2.8 on this socket): the order is held until its Pickup is paid, so none of its tickets can be moved or cancelled on its own.
 
 `details` is optional:
 
@@ -273,6 +308,7 @@ An unknown `type` is `VALIDATION`. The 11th message within 10 seconds is `RATE_L
 
 ```json
 { "type": "event", "event": "session.opened", "data": { "session": { "joinCode": "K7QM" } } }
+{ "type": "event", "event": "pickup.updated", "data": { "session": { "kind": "pickup", "pickupNumber": 47, "guestName": "Ada", "joinCode": null, "payment": {}, "heldOrder": null } } }
 { "type": "event", "event": "order.created", "data": { "order": {} } }
 { "type": "event", "event": "order.updated", "data": { "order": {} } }
 { "type": "event", "event": "order.statusChanged", "data": { "orderId": "...", "status": "pending", "rev": 2, "tickets": [], "totalCents": 1800, "station": "bar" } }
@@ -295,7 +331,7 @@ From 2.7 staff also freeze the bill for a card reader payment: `bill.frozen` has
 
 `bill.paid` (2.3) is sent when staff record a payment; the bill takes no more orders or cancellations after it. `payment.signed` (2.3) is sent when the TSE has signed that payment, so the receipt at `GET /api/v1/receipts/:receiptToken` now shows the signature. Both go to the staff room and the session's room. `payment.signFailed` (2.3) goes to the staff room only, when signing the payment failed; owners and admins can retry it through `/api/v1/tse/failed`. Payloads and the REST side are in [`docs/payments-contract.md`](../../docs/payments-contract.md).
 
-`order.statusChanged` carries the order's `status`, all its `tickets`, and its `totalCents` after the change; `station` is present when the message named one. Cancel emits it too, with `reason`; `status` is `"cancelled"` only when that was the order's last ticket. `session.opened` goes to the staff room only, when a session opens: the first guest's scan (`POST /auth/table/:qrCode` answering `opened: true`), or a staff order on a vacant table. A guest's first order joins the session their scan opened, so it sends none. Other order events go to that session's room and the staff room.
+`order.statusChanged` carries the order's `status`, all its `tickets`, and its `totalCents` after the change; `station` is present when the message named one. Cancel emits it too, with `reason`; `status` is `"cancelled"` only when that was the order's last ticket. `session.opened` goes to the staff room only, when a session opens: the first guest's scan (`POST /auth/table/:qrCode` answering `opened: true`), or a staff order on a vacant table. A guest's first order joins the session their scan opened, so it sends none. `session.opened` and `pickup.updated` (2.8, staff room only) carry `heldOrder` for a Pickup. Other order events go to that session's room and the staff room.
 
 `menu.updated` is sent on any menu change (create, price, name, stock, archive) and carries the full item. Clients should replace the item in their menu cache.
 
