@@ -511,6 +511,8 @@ const endedOnce = async (p, what) => {
   assert.equal(stripe.refundsCreated(), refunds, what);
   const sales = await p.sales();
   assert.deepEqual([sales.history, sales.online, sales.itemsSold], released ? [1, 1450, 2] : [0, 0, 0], what);
+  // A released Pickup is still open to be worked.
+  assert.deepEqual((await p.board()).sessions.map(({ status }) => status), released ? ["open"] : [], what);
   return released ? "released" : "refunded";
 };
 
@@ -555,7 +557,7 @@ test("money that arrives in the moment the Pickup closes is either the order's o
       if (!webhook) {
         await payOnStripe(p, pickup.url);
         webhook = tell(p, pickup.checkoutId, "completed");
-        await new Promise((resolve) => setTimeout(resolve, round));
+        await new Promise((resolve) => setTimeout(resolve, round * 5));
       }
       return expired;
     };
