@@ -13,8 +13,6 @@ import { cancelHeldOrder, hasUnfinishedTickets, isPickup, NOT_HIDDEN_FROM_STAFF 
 import { endPaymentInProgress } from "../payments/unfreeze.js";
 import { reconcileBillPayment } from "../payments/reconcile.js";
 
-// Short code guests read to each other at the table. No 0/O or 1/I.
-
 // A session being paid online is still the table's visit: guests coming back
 // from Stripe, or scanning meanwhile, join it rather than open a second one.
 export const LIVE_STATUSES = ["open", "paying"];

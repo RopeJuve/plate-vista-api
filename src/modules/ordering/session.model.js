@@ -2,7 +2,7 @@ import { Schema, model } from "mongoose";
 import { customAlphabet } from "nanoid";
 import { tenantPlugin } from "../../shared/tenantPlugin.js";
 
-// What a guest types to join a table's session.
+// What guests read to each other to join a table's session. No 0/O or 1/I.
 export const newSessionCode = customAlphabet("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", 4);
 
 // The kinds of payment a bill can be frozen for.
