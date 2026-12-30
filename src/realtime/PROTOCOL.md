@@ -303,6 +303,7 @@ The guest of an online Pickup (#159) exchanges the pickup token for a guest toke
 - The socket is in the Pickup's own session room, so it gets the events of that Pickup and `menu.updated`, and none of any other session.
 - Paid: `order.created`, then `bill.paid`. Neither has the Pickup Number: read `GET /pickups/:pickupToken` again on them.
 - Then `order.statusChanged` for every ticket moved, whose `status`, `tickets` and `rev` are those of `PickupStatus`. The last one, `served`, is followed by `session.closed` and close code `4004`, always in this order.
+- Refunded (#162): `order.updated`, `bill.refunded`, and `session.closed` with close code `4004` when that closed the Pickup. A refund is made over HTTP, so here the close can overtake the other two: read the status again after `bill.refunded` and once after `4004`, which has it all.
 - After connecting or reconnecting, read the status again: events sent meanwhile are not repeated. After `4004` don't reconnect; the status stays readable.
 
 ## Server → requester

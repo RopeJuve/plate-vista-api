@@ -264,16 +264,20 @@ PickupStatus = {
         | 'pending' | 'accepted' | 'preparing' | 'ready' | 'served' | 'cancelled',        // paid: the Order's own status
   pickupNumber: number | null,          // null until it is paid
   guestName: string | null,             // null once deleted
-  items: [{ title, quantity, unitPriceCents, lineTotalCents, notes, station: 'kitchen' | 'bar' }],
+  items: [{ title, quantity, refundedQuantity, unitPriceCents, lineTotalCents, notes, station: 'kitchen' | 'bar' }],
+                                        // refundedQuantity (#162): how many of `quantity` the guest will not be handed
   tickets: [{ station: 'kitchen' | 'bar', status }],   // the Order's tickets; each item belongs to its station's
   rev: int,                             // the Order's, to compare with events
   totalCents: int,
   receiptToken: string | null,          // GET /receipts/:receiptToken; null until it is paid
+  refundedCents: int,                   // (#162) what went back to the guest: the sum of `refunds`, 0 when none
+  refunds: [{ amountCents, refundedAt, receiptToken }],   // (#162) oldest first, [] when none; GET /refund-receipts/:receiptToken
   closedAt: string | null,              // set once the Pickup is over
 }
 ```
 
 - **Status.** `awaiting_payment`: the payment is not confirmed yet; nothing was ordered so far. `abandoned`: it ended unpaid, nothing was ordered. `pending` and `accepted` are "received", `served` is "handed over". A drink can be `ready` before the food: `tickets` tells them apart, while `status` is the slowest of them.
+- **Refunds** (#162). `refunds` has only those that are `done` (see [Refunds](#refunds-161-162)), never the reason or who made them. While Stripe has not accepted one, nothing here changes. `quantity`, `lineTotalCents` and the Receipt stay as paid; `totalCents` is the Order's own, so show what was paid from the items and what went back from `refundedCents`. A Pickup refunded in full before it was handed over has the status `cancelled`. If Stripe later reports that the money came back, the refund leaves `refunds` and `refundedCents` until a retry works, while `refundedQuantity` stays: an item with a `refundedQuantity` and no refund to show means that the guest should ask the restaurant.
 - While it is `awaiting_payment`, each read also asks Stripe, so a paid Pickup shows as paid even when the webhook is late. If Stripe cannot be asked it stays `awaiting_payment`; read again.
 - **Live.** Exchange the token, get a ticket with `POST /ws-ticket` and connect; see [`PROTOCOL.md` → A Pickup's guest](../src/realtime/PROTOCOL.md#a-pickups-guest). The guest token opens the socket and nothing else: every other route answers it `403`, so it can't read or pay a bill.
 - Both share one limit of 120 requests a minute per IP, so several guests on the same Wi-Fi fit.
