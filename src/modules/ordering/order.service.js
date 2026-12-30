@@ -246,6 +246,11 @@ const askToSign = async (ctx, orderId) => {
   }
 };
 
+// Paying is what sends a Pickup to the kitchen, and nobody can pay 0 €.
+const assertCostsSomething = ({ totalCents }) => {
+  if (totalCents === 0) throw new AppError("BILL_EMPTY", "This pickup costs nothing, so it can't be paid; add an item with a price");
+};
+
 const findExisting = async (restaurantId, clientOrderId) =>
   Order.findOne({ restaurantId, clientOrderId });
 
@@ -286,6 +291,7 @@ export const createOrder = async (ctx, input) => {
           const priced = await priceItems(ctx.restaurantId, payload.items, mongoSession);
           // A Pickup's order counts and is signed once it is paid (releaseHeldOrder).
           const held = isPickup(session);
+          if (held) assertCostsSomething(priced);
           const byEmployeeId = ctx.actor?.type === "employee" ? ctx.actor.id : null;
           const [order] = await Order.create(
             [
@@ -404,6 +410,7 @@ export const updateOrder = async (ctx, input) => {
         );
       }
       const priced = await priceItems(ctx.restaurantId, payload.items, mongoSession);
+      if (current.held) assertCostsSomething(priced);
       const previous = quantityMap(current.items, "productId");
       const next = quantityMap(priced.items, "productId");
       const productIds = new Set([...previous.keys(), ...next.keys()]);

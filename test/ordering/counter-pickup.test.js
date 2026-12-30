@@ -616,3 +616,26 @@ test("recently closed tables and Pickups do not push each other off the board", 
   const times = recentlyClosed.map(({ closedAt }) => closedAt);
   assert.deepEqual(times, [...times].sort().reverse());
 });
+
+test("a counter order that costs nothing is refused, entered or edited; a table's is not", async () => {
+  const p = await place();
+  const water = await MenuItem.create({ restaurantId: p.restaurantId, title: "Tap water", priceCents: 0, categoryId: p.beer.categoryId, inStock: true });
+  const free = [{ productId: String(water._id), quantity: 2 }];
+  const clientOrderId = randomUUID();
+  const refused = await p.enter({ clientOrderId, items: free });
+  failsWith(refused, "BILL_EMPTY");
+  assert.match(refused.error.message, /costs nothing/);
+  assert.deepEqual((await p.board()).sessions, []);
+  assert.equal(p.bar.messages.some(({ event }) => event === "session.opened"), false);
+  // The same try with something to pay for.
+  const held = await p.enter({ clientOrderId, items: [...free, { productId: String(p.beer._id), quantity: 1 }] });
+  assert.equal(held.ok, true, JSON.stringify(held));
+
+  failsWith(await p.bar.ask("order.update", { orderId: held.data.order._id, items: free, pickup: { guestName: "Ada" } }), "BILL_EMPTY");
+  const [session] = (await p.board()).sessions;
+  assert.deepEqual([session.guestName, session.heldOrder], [null, held.data.order]);
+
+  const seated = await p.enter({ items: free, pickup: undefined, tableId: String(p.table._id) });
+  assert.equal(seated.ok, true, JSON.stringify(seated));
+  assert.equal(seated.data.order.totalCents, 0);
+});
