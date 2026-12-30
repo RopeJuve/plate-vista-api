@@ -9,6 +9,7 @@ import { serializePublicProfile } from "../restaurants/profile.js";
 import Order from "./order.model.js";
 import TableSession, { PICKUP_CHANNEL } from "./session.model.js";
 import { openPickup, saveHeldOrder } from "./pickup.service.js";
+import { canTakePickups, pickupUnavailable } from "./pickupReadiness.js";
 import { findByToken } from "./pickupStatus.service.js";
 import { priceItems } from "./pricing.js";
 import { startOnlinePickupSchema } from "./order.schemas.js";
@@ -68,6 +69,7 @@ const hold = async (ctx, { clientOrderId, guestName, items }) => {
 
 const REFUSALS = {
   PICKUP_DISABLED: "This restaurant does not take pickup orders",
+  PICKUP_UNAVAILABLE: pickupUnavailable().message,
   ONLINE_PAYMENT_UNAVAILABLE: "This restaurant cannot take online payments right now",
   ONLINE_PICKUP_PAUSED: "This restaurant has paused online orders for now",
   RESTAURANT_CLOSED: "This restaurant is closed right now",
@@ -163,6 +165,7 @@ const resume = async (ctx, session) => {
   const attempt = session.paymentInProgress;
   if (session.status !== "paying" || !attempt) throw over();
   if (!attempt.url) {
+    if (!(await canTakePickups())) throw pickupUnavailable();
     if (!(await canTakeOnlinePayments(ctx.restaurantId))) throw unavailable();
     return openCheckout(ctx, session);
   }
@@ -187,6 +190,7 @@ const resumeStarted = async (ctx, clientOrderId) => {
 // error code that starting one answers and its details; null when they can.
 const whyUnavailable = async (restaurant) => {
   if (!restaurant.pickupEnabled) return { reason: "PICKUP_DISABLED" };
+  if (!(await canTakePickups())) return { reason: "PICKUP_UNAVAILABLE" };
   if (!process.env.GUEST_APP_URL || !(await canTakeOnlinePayments(restaurant._id))) {
     return { reason: "ONLINE_PAYMENT_UNAVAILABLE" };
   }

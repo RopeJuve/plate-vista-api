@@ -132,6 +132,56 @@ test.afterEach(async () => {
 
 test.after(() => live?.stop());
 
+test("while the old index exists nobody can start a Pickup, so nobody pays for one; after the migration they can, without a restart", async (t) => {
+  const p = await place();
+  // Servers that took Pickups a minute ago notice it too.
+  assert.deepEqual(await p.availability(), { available: true, reason: null, nextOpensAt: null });
+  await oldVersionStarts();
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 61_000 });
+
+  for (let turn = 0; turn < 2; turn += 1) {
+    const { ok, error } = await p.enter();
+    assert.deepEqual([ok, error.code], [false, "PICKUP_UNAVAILABLE"]);
+    const online = await p.start();
+    assert.deepEqual([online.status, online.body.code], [409, "PICKUP_UNAVAILABLE"]);
+    assert.deepEqual(await p.availability(), { available: false, reason: "PICKUP_UNAVAILABLE", nextOpensAt: null });
+  }
+  assert.equal(stripe.checkoutSessionsCreated(), 0);
+  assert.equal(await TableSession.countDocuments({ restaurantId: p.restaurantId }), 0);
+  // The table's index is still what it was made for.
+  assert.equal((await p.orderAtTable()).ok, true);
+
+  await migrateSessionTableIndex();
+  for (let turn = 0; turn < 2; turn += 1) {
+    assert.equal((await p.enter()).ok, true);
+    await begin(p);
+  }
+  assert.equal((await p.availability()).available, true);
+});
+
+test("a second counter Pickup entered before the server noticed the old index is refused as clearly", async () => {
+  const p = await place();
+  assert.equal((await p.enter()).ok, true);
+  await oldVersionStarts();
+  const { error } = await p.enter();
+  assert.equal(error.code, "PICKUP_UNAVAILABLE");
+  // Now it knows.
+  assert.equal((await p.availability()).reason, "PICKUP_UNAVAILABLE");
+});
+
+test("a checkout that Stripe failed to make is not made while the old index exists", async (t) => {
+  const p = await place();
+  const clientOrderId = randomUUID();
+  stripe.failNext("checkout.sessions.create");
+  assert.equal((await p.start(clientOrderId)).status, 502);
+  await oldVersionStarts();
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 61_000 });
+  const refused = await p.start(clientOrderId);
+  assert.deepEqual([refused.status, refused.body.code], [409, "PICKUP_UNAVAILABLE"]);
+  await migrateSessionTableIndex();
+  assert.equal((await p.start(clientOrderId)).status, 200);
+});
+
 test("an online Pickup that cannot be released is not given back: Stripe tells again, and after the migration the order is placed", async () => {
   const p = await place();
   const first = await begin(p);

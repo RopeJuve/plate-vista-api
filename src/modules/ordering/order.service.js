@@ -39,6 +39,7 @@ import {
   openPickup,
   publishPickupUpdated,
 } from "./pickup.service.js";
+import { forgetPickupReadiness, pickupUnavailable } from "./pickupReadiness.js";
 import { serializeOrder, serializeSession } from "./serialize.js";
 import { billLabelOf, findLabelSessions } from "./billLabel.js";
 import Payment from "../payments/payment.model.js";
@@ -325,6 +326,11 @@ export const createOrder = async (ctx, input) => {
         if (dup === "clientOrderId" || dup === "unknown") {
           const again = await findExisting(ctx.restaurantId, payload.clientOrderId);
           if (again) return await replayOf(ctx, again);
+        }
+        if (dup === "tableId" && payload.pickup) {
+          // A Pickup has no table: only the old index can have refused it.
+          forgetPickupReadiness();
+          throw pickupUnavailable();
         }
         if (dup === "tableId" && attempt < 2) continue;
         throw error;

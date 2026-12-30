@@ -8,6 +8,7 @@ import PickupCounter from "./pickupCounter.model.js";
 import TableSession, { PICKUP_CHANNEL, SESSION_KIND } from "./session.model.js";
 import { serializeBoardSession, serializeOrder } from "./serialize.js";
 import { buildTickets, ticketFields, ticketsOf } from "./tickets.js";
+import { canTakePickups, pickupUnavailable } from "./pickupReadiness.js";
 import { stock } from "./stock.js";
 import Payment from "../payments/payment.model.js";
 import Restaurant from "../restaurants/restaurant.model.js";
@@ -51,6 +52,7 @@ export const openPickup = async ({ restaurantId, channel, guestName, token, atte
   if (!restaurant?.pickupEnabled) {
     throw new AppError("PICKUP_DISABLED", "This restaurant does not take pickup orders");
   }
+  if (!(await canTakePickups())) throw pickupUnavailable();
   const [session] = await TableSession.create(
     [
       {
