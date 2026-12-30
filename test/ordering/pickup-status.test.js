@@ -14,6 +14,7 @@ import TableSession from "../../src/modules/ordering/session.model.js";
 import { createTseSweep } from "../../src/jobs/tseSweep.js";
 import { createGuestNameSweep } from "../../src/jobs/guestNameSweep.js";
 import Payment from "../../src/modules/payments/payment.model.js";
+import Refund from "../../src/modules/payments/refund.model.js";
 import { signing } from "../../src/modules/payments/signing.js";
 import Order from "../../src/modules/ordering/order.model.js";
 import MenuItem from "../../src/modules/menu/menuItem.model.js";
@@ -186,7 +187,7 @@ test.before(async () => {
   await connectToDatabase();
   ({ default: request } = await import("supertest"));
   ({ default: app } = await import("../../src/app.js"));
-  await Promise.all([Payment.init(), TableSession.init(), Order.init()]);
+  await Promise.all([Payment.init(), Refund.init(), TableSession.init(), Order.init()]);
   server = app.listen(0);
   await new Promise((resolve) => server.once("listening", resolve));
   port = server.address().port;
@@ -196,7 +197,7 @@ test.before(async () => {
 
 test.beforeEach(async () => {
   // The sweep looks across restaurants: leave it only this test's.
-  for (const model of [Order, Payment]) await model.deleteMany({}).setOptions({ skipTenant: true });
+  for (const model of [Order, Payment, Refund]) await model.deleteMany({}).setOptions({ skipTenant: true });
   Object.assign(process.env, STRIPE_ENV);
   stripe = createFakeStripe();
   setStripeClient(stripe);
@@ -241,8 +242,8 @@ const move = async (p, orderId, status, station) => {
   assert.equal(ack.ok, true, JSON.stringify(ack));
 };
 
-const PIZZA = { title: "Pizza", quantity: 1, unitPriceCents: 1000, lineTotalCents: 1000, notes: "no basil", station: "kitchen" };
-const BEER = { title: "Beer", quantity: 1, unitPriceCents: 450, lineTotalCents: 450, notes: "", station: "bar" };
+const PIZZA = { title: "Pizza", quantity: 1, refundedQuantity: 0, unitPriceCents: 1000, lineTotalCents: 1000, notes: "no basil", station: "kitchen" };
+const BEER = { title: "Beer", quantity: 1, refundedQuantity: 0, unitPriceCents: 450, lineTotalCents: 450, notes: "", station: "bar" };
 
 test("the pickup token alone shows the Pickup: waiting for its payment, then paid with its number and receipt", async () => {
   const p = await place();
@@ -259,6 +260,8 @@ test("the pickup token alone shows the Pickup: waiting for its payment, then pai
     rev: 1,
     totalCents: 1450,
     receiptToken: null,
+    refundedCents: 0,
+    refunds: [],
     closedAt: null,
   });
 
@@ -359,6 +362,43 @@ test("a guest who connects before paying sees it paid, prepared, ready and hande
   const late = await exchange(pickupToken);
   assert.deepEqual([late.status, late.body.code], [409, "SESSION_CLOSED"]);
   assert.equal(await (await connect(page.token)).closed, 4004);
+});
+
+test("the guest sees a refund only once it is done: what, how much and its receipt, never why or by whom", async () => {
+  const p = await place();
+  const { pickupToken, url } = await placed(p);
+  await pay(p, url);
+  const paid = await read(pickupToken);
+  const guest = await follow(p, pickupToken);
+  const { sessionId } = await Order.findOne({ restaurantId: p.restaurantId }).lean();
+  stripe.nextRefund({ status: "pending", pending_reason: "processing" });
+  const asked = await p.api("post", `/sessions/${sessionId}/refunds`, { reason: "Guest was rude", clientRefundId: randomUUID() });
+  assert.deepEqual([asked.status, asked.body.status], [201, "pending"]);
+  await settle();
+  assert.deepEqual(await read(pickupToken), paid);
+  assert.equal(guest.events().includes("bill.refunded"), false);
+
+  const [made] = stripe.refundsOn(p.stripeAccountId);
+  assert.equal((await deliver(p.stripeAccountId, "refund.updated", stripe.changeRefund(made.id, { status: "succeeded" }))).status, 200);
+  assert.equal(await guest.closed, 4004);
+  assert.deepEqual(guest.events().slice(-3), ["order.updated", "bill.refunded", "session.closed"]);
+  const refunded = await read(pickupToken);
+  const [{ refundedAt, receiptToken }] = refunded.refunds;
+  assert.deepEqual(refunded.refunds, [{ amountCents: 1450, refundedAt, receiptToken }]);
+  assert.ok(refundedAt && refunded.closedAt);
+  assert.deepEqual([refunded.status, refunded.refundedCents, refunded.receiptToken], ["cancelled", 1450, paid.receiptToken]);
+  assert.deepEqual(
+    refunded.items.map(({ quantity, refundedQuantity, lineTotalCents }) => [quantity, refundedQuantity, lineTotalCents]),
+    [[1, 1, 1000], [1, 1, 450]]
+  );
+  const receipt = await request(app).get(`/api/v1/refund-receipts/${receiptToken}`);
+  assert.deepEqual([receipt.status, receipt.body.totalCents], [200, 1450]);
+  for (const seen of [refunded, receipt.body, guest.messages]) assert.equal(/rude|refundedBy/.test(JSON.stringify(seen)), false);
+
+  // The guest's bank sent the money back: it is not shown as refunded any more.
+  const bounced = stripe.changeRefund(made.id, { status: "failed", failure_reason: "declined" });
+  assert.equal((await deliver(p.stripeAccountId, "refund.failed", bounced)).status, 200);
+  assert.deepEqual(await read(pickupToken), { ...refunded, refundedCents: 0, refunds: [] });
 });
 
 test("a Pickup's guest cannot send anything, before or after paying", async () => {
