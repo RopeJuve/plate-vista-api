@@ -7,6 +7,7 @@ import Restaurant from "../restaurants/restaurant.model.js";
 import Order from "./order.model.js";
 import TableSession, { PICKUP_CHANNEL } from "./session.model.js";
 import { openPickup, saveHeldOrder } from "./pickup.service.js";
+import { findByToken } from "./pickupStatus.service.js";
 import { priceItems } from "./pricing.js";
 import { startOnlinePickupSchema } from "./order.schemas.js";
 import { canTakeOnlinePayments } from "../payouts/payout.service.js";
@@ -25,7 +26,6 @@ import { parseOrThrow } from "../../shared/validate.js";
 
 // 128 random bits, as for a receipt token.
 const newPickupToken = () => randomBytes(16).toString("hex");
-const PICKUP_TOKEN = /^[0-9a-f]{32}$/;
 
 const findActive = async (slug) => {
   const restaurant = await Restaurant.findOne({ slug: String(slug).toLowerCase(), status: "active" }).select("pickupEnabled").lean();
@@ -211,15 +211,10 @@ export const startOnlinePickup = async (slug, input, { requestId } = {}) => {
 };
 
 // The guest gives up an online Pickup, proving it is theirs with its token.
-// Also when the restaurant is no longer active, so a checkout never stays open
-// that the guest wants gone. Returns the contract's PickupCancellation.
-export const cancelOnlinePickup = async (slug, pickupToken, { requestId } = {}) => {
-  const restaurant = await Restaurant.findOne({ slug: String(slug).toLowerCase() }).select("_id").lean();
-  const session =
-    restaurant && PICKUP_TOKEN.test(pickupToken)
-      ? await TableSession.findOne({ restaurantId: restaurant._id, "pickup.token": pickupToken }).select("_id").lean()
-      : null;
-  if (!session) throw new AppError("NOT_FOUND", "Not found", 404);
-  const paid = await endWait({ restaurantId: restaurant._id, requestId }, session);
-  return { paid, latePaymentRefund: await latePaymentRefundOf(restaurant._id, session._id) };
+// Returns the contract's PickupCancellation.
+export const cancelOnlinePickup = async (pickupToken, { requestId } = {}) => {
+  const session = await findByToken(pickupToken);
+  const { restaurantId } = session;
+  const paid = await endWait({ restaurantId, requestId }, session);
+  return { paid, latePaymentRefund: await latePaymentRefundOf(restaurantId, session._id) };
 };

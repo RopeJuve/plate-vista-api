@@ -134,7 +134,8 @@ const place = async (settings = {}) => {
     // A guest without any token presses "Pay".
     start: (body = {}) =>
       guest("post", "/pickups", { clientOrderId: randomUUID(), guestName: "Ada", items: pizzaAndBeer, ...body }),
-    cancel: (pickupToken) => guest("post", `/pickups/${pickupToken}/cancel`),
+    cancel: (pickupToken) => request(app).post(`/api/v1/pickups/${pickupToken}/cancel`),
+    status: async (pickupToken) => (await request(app).get(`/api/v1/pickups/${pickupToken}`)).body,
     refunds: async () => (await api("get", "/restaurant/online-payment-refunds")).body.items,
     board: async () => (await api("get", "/staff/board")).body,
     // What this restaurant sold, wherever staff and owners can see it.
@@ -308,15 +309,14 @@ test("a guest who cancels ends the Pickup: Stripe takes no money for it any more
   await isReleased(p);
 });
 
-test("a Pickup is cancelled only with its own token, at its own restaurant", async () => {
+test("a Pickup is cancelled only with its own token", async () => {
   const p = await place();
-  const other = await place();
   const pickup = await begin(p);
+  const another = await begin(await place());
+  assert.deepEqual((await p.cancel(another.pickupToken)).body, NOTHING_ORDERED);
   for (const res of [
     await p.cancel("0".repeat(32)),
     await p.cancel("not-a-token"),
-    await other.cancel(pickup.pickupToken),
-    await request(app).post(`/api/v1/r/nobody/pickups/${pickup.pickupToken}/cancel`),
   ]) {
     assert.deepEqual([res.status, res.body.code], [404, "NOT_FOUND"]);
   }
@@ -495,6 +495,10 @@ test("money that arrives after the Pickup closed is given back once, listed for 
     paid: false,
     latePaymentRefund: { amountCents: 1450, refundedAt: refund.refundedAt },
   });
+  // The guest's status page says so too.
+  const { status, latePaymentRefund, closedAt } = await p.status(pickup.pickupToken);
+  assert.deepEqual([status, latePaymentRefund], ["abandoned", { amountCents: 1450, refundedAt: refund.refundedAt }]);
+  assert.ok(closedAt);
   await isOver(pickup);
   await settle();
   assert.deepEqual(p.staff.events(), ["online_payment.refunded"]);
@@ -532,6 +536,7 @@ test("a guest who paid gets the order, however webhooks, cancel, the sweep and a
       ["cancel", () => p.cancel(pickup.pickupToken)],
       ["sweep", () => sweepIn(32)],
       ["repeat", () => pickup.repeat()],
+      ["status page", () => request(app).get(`/api/v1/pickups/${pickup.pickupToken}`)],
     ]);
     const what = racers.map(([name]) => name).join(", ");
     const answers = await Promise.all(racers.map(([, race]) => race()));
