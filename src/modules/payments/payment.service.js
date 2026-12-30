@@ -56,7 +56,7 @@ const PICKUP_NUMBER_ATTEMPTS = 3;
 // name the amount, and writes the Payment. A Pickup's held order is released
 // in the same transaction, whatever the payment method. Then it publishes the
 // released order and `bill.paid`, and asks the TSE to sign both (ADR-0003,
-// ADR-0005). Returns { payment, replayed };
+// ADR-0005). Returns { payment, released, replayed };
 // a replay is the payment an earlier call with the same clientPaymentId
 // recorded.
 const payBill = async (ctx, sessionId, { method, clientPaymentId, settle }, attempt = 1) => {
@@ -129,7 +129,7 @@ export const recordPayment = async (ctx, sessionId, input) => {
   await findSession(ctx.restaurantId, sessionId);
   const payload = parseOrThrow(recordPaymentSchema, input);
   await endPaymentInProgress(ctx, sessionId);
-  const { payment, replayed } = await payBill(ctx, sessionId, {
+  const { payment, released, replayed } = await payBill(ctx, sessionId, {
     method: payload.method,
     clientPaymentId: payload.clientPaymentId,
     settle: async (bill, mongoSession) => {
@@ -148,7 +148,8 @@ export const recordPayment = async (ctx, sessionId, input) => {
       return bill.totalCents;
     },
   });
-  const { pickup } = await findSession(ctx.restaurantId, sessionId);
+  // Only a Pickup's payment has no table.
+  const { pickup } = payment.tableId ? {} : (released?.session ?? (await findSession(ctx.restaurantId, sessionId)));
   return { payment: { ...serializePayment(payment), ...(pickup ? { pickupNumber: pickup.number } : {}) }, replayed };
 };
 
