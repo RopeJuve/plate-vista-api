@@ -8,6 +8,7 @@ Background:
 - [ADR-0004: The VAT rate belongs to the category](adr/0004-vat-rate-belongs-to-category.md)
 - [ADR-0005: TSE signing runs on the Render server](adr/0005-tse-signing-runs-on-render.md)
 - [ADR-0008: Card readers are server-driven Stripe smart readers; no Tap to Pay](adr/0008-card-readers-are-server-driven-smart-readers-no-tap-to-pay.md)
+- [ADR-0010: A Pickup is a session without a table](adr/0010-a-pickup-is-a-session-without-a-table.md)
 - [`GLOSSARY.md` → Paying](../GLOSSARY.md#paying): Bill, Payment, Receipt, TSE, VAT Rate
 
 The realtime part is in [`src/realtime/PROTOCOL.md`](../src/realtime/PROTOCOL.md) as v2.3, v2.5 for online payments, and v2.7 for card reader payments.
@@ -17,6 +18,8 @@ The realtime part is in [`src/realtime/PROTOCOL.md`](../src/realtime/PROTOCOL.md
 ## Conventions
 
 All paths are under `/api/v1`. The tenant comes from the auth token, like existing routes. Errors use the existing `AppError` shape. Money is integer cents; dates are ISO-8601 strings.
+
+A bill can have no table (ADR-0010; the session's `kind` is `pickup`, see [`PROTOCOL.md` → Session](../src/realtime/PROTOCOL.md#session)). Every `tableNumber` below is then `null`, and a Receipt leaves it out.
 
 ## Enums
 
@@ -101,7 +104,7 @@ TseStatus = { active: bool, tssSerial?, clientId?, setupAt?, failedSignatures: i
 FailedSignature = {
   kind: 'PAYMENT' | 'ORDER',
   id,
-  tableNumber,
+  tableNumber: number | null,
   at,
   amountCents,
   error,
@@ -162,7 +165,7 @@ GET /receipts/:receiptToken -> 200 Receipt | 404
 Receipt = {
   restaurant: { name, legalName, address, taxNumber?, vatId? },
   receiptNumber: number | null,        // the TSE transaction number (ADR-0007); null until the payment is signed
-  tableNumber?,
+  tableNumber?,                        // absent when the bill has no table
   servicePeriod: { start, end },       // first order not wholly cancelled → paidAt
   lines: [{ title, quantity, unitPriceCents, lineTotalCents, vatRate }],  // merged by item + unit price + VAT rate across the bill (a rate change mid-visit gives two lines, each taxed right)
   totalsByVat: [{ vatRate, netCents, vatCents, grossCents }],
@@ -230,7 +233,7 @@ Until `chargesEnabled`, every `GET` reads the account from Stripe, so the status
 GET /sessions/:id/bill (existing)  + canPayOnline: bool
 ```
 
-`canPayOnline` is true only when the Payout Account has `chargesEnabled`, `onlinePaymentsEnabled` is on, the TSE is active, the session is `open`, the bill is unpaid with `totalCents > 0`, and Stripe is configured. Guests see nothing else about the Payout Account.
+`canPayOnline` is true only when the Payout Account has `chargesEnabled`, `onlinePaymentsEnabled` is on, the TSE is active, the session is `open` and has a table (Stripe sends the guest back to the table's page), the bill is unpaid with `totalCents > 0`, and Stripe is configured. Guests see nothing else about the Payout Account.
 
 **Frozen bill:** while a guest is paying online, or staff take a card reader payment, the session's `status` is `paying` (see **Bill** in `GLOSSARY.md`). New orders and ticket cancels fail with 409 `BILL_FROZEN`; staff can still move tickets forward.
 
@@ -277,7 +280,7 @@ GET /restaurant/online-payment-refunds?limit=50&before=<refundedAt>
 OnlinePaymentRefund = {
   id,
   sessionId,
-  tableNumber,
+  tableNumber: number | null,
   amountCents,
   reason: 'BILL_ALREADY_PAID' | 'BILL_NOT_FROZEN' | 'SESSION_CLOSED',
   refundedAt,
@@ -329,7 +332,7 @@ CardReader = {
   serialNumber,
   status: 'online' | 'offline',         // as Stripe last reported it, at most 30 s old
   simulated: bool,                      // a Simulated Reader (test mode only)
-  busyWith: { sessionId, tableNumber } | null,   // the bill whose card reader payment it is taking now
+  busyWith: { sessionId, tableNumber: number | null } | null,   // the bill whose card reader payment it is taking now
   addedAt,
 }
 
@@ -385,7 +388,7 @@ POST   /restaurant/card-readers/simulated  { name }
   -> 502 PAYMENT_PROVIDER_ERROR
 DELETE /restaurant/card-readers/:id
   -> 204                                 removed here and at Stripe; the device can be registered again with a new code
-  -> 409 CARD_READER_BUSY { tableNumber }   it is taking a payment; cancel that first
+  -> 409 CARD_READER_BUSY { tableNumber: number | null }   it is taking a payment; cancel that first
   -> 404
   -> 502 PAYMENT_PROVIDER_ERROR          the reader stays
 ```
@@ -666,7 +669,7 @@ PaymentMethodSales = {
 | `BILL_CHANGED` | 409 | `expectedTotalCents` is not the bill's total; `details.totalCents` is |
 | `BILL_EMPTY` | 422 | starting or retrying when the total is 0 |
 | `PAYMENT_IN_PROGRESS` | 409 | starting while the bill is frozen for an online payment, or for a card reader payment on another reader; `details.kind`, `details.readerName` |
-| `CARD_READER_BUSY` | 409 | the reader is taking another bill's payment (`details.tableNumber`; `null` when it is busy with something outside Plate Vista), or removing a reader while it takes one |
+| `CARD_READER_BUSY` | 409 | the reader is taking another bill's payment (`details.tableNumber`; `null` when that bill has no table, or the reader is busy with something outside Plate Vista), or removing a reader while it takes one |
 | `CARD_READER_OFFLINE` | 409 | starting or retrying on a reader Stripe reports offline |
 | `CARD_READER_PAYMENT_UNAVAILABLE` | 409 | starting or retrying while the Payout Account cannot take charges or the TSE is not active; `details.reason` |
 | `PAYMENT_PROVIDER_ERROR` | 502 | Stripe failed when adding or removing a reader, starting or retrying (the bill stays open), or presenting a test card |
@@ -678,7 +681,7 @@ PaymentMethodSales = {
 bill.frozen         { sessionId, expiresAt, kind: 'ONLINE' | 'CARD_READER', readerName: string | null, totalCents }   // staff room + session room
 bill.unfrozen       { sessionId, reason: 'CANCELLED' | 'EXPIRED' | 'STAFF_PAYMENT' | 'FAILED' }                    // staff room + session room
 bill.paid           { sessionId, paymentId, receiptToken, method: 'CARD_READER', totalCents }                    // staff room + session room (existing event)
-bill.paymentFailed  { sessionId, tableNumber, readerName, amountCents, reason: PaymentFailureReason, message, failedAt }  // staff room only
+bill.paymentFailed  { sessionId, tableNumber: number | null, readerName, amountCents, reason: PaymentFailureReason, message, failedAt }  // staff room only
 ```
 
 - `bill.frozen` and `bill.unfrozen` gain fields for online payments too: `kind: 'ONLINE'` with `readerName: null`; the guest going back or staff cancelling is `CANCELLED`, the Checkout Session expiring is `EXPIRED`, staff recording a payment or closing the table is `STAFF_PAYMENT`, a delayed online payment failing is `FAILED`. Clients on v2.5/2.6 ignore the new fields.

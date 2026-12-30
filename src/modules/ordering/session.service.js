@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import { customAlphabet } from "nanoid";
 import Table from "../tables/table.model.js";
 import Restaurant from "../restaurants/restaurant.model.js";
+import { tableNumberOf } from "../tables/tableNumbers.js";
 import Order from "./order.model.js";
 import TableSession from "./session.model.js";
 import Payment from "../payments/payment.model.js";
@@ -127,11 +128,13 @@ export const assertLiveSession = async (restaurantId, sessionId) => {
   return session;
 };
 
+const tableIdOf = (session) => (session.tableId ? String(session.tableId) : null);
+
 // For a guest calling the waiter: a live session and the number staff see on its table.
 export const findCallingTable = async (restaurantId, sessionId) => {
   const session = await assertLiveSession(restaurantId, sessionId);
-  const table = await Table.findOne({ _id: session.tableId, restaurantId }).select("tableNumber").lean();
-  return { sessionId: String(session._id), tableId: String(session.tableId), tableNumber: table?.tableNumber ?? null };
+  const tableNumber = await tableNumberOf(restaurantId, session.tableId);
+  return { sessionId: String(session._id), tableId: tableIdOf(session), tableNumber };
 };
 
 // Writes the session document so that transactions changing one bill (a
@@ -210,10 +213,12 @@ export const closeSession = async (ctx, sessionId, { unpaidReason } = {}) => {
       session.status = "closed";
       session.closedAt = new Date();
       await session.save({ session: mongoSession });
-      await Table.updateOne(
-        { _id: session.tableId, restaurantId: ctx.restaurantId },
-        { $set: { status: "vacant" } }
-      ).session(mongoSession);
+      if (session.tableId) {
+        await Table.updateOne(
+          { _id: session.tableId, restaurantId: ctx.restaurantId },
+          { $set: { status: "vacant" } }
+        ).session(mongoSession);
+      }
       closed = session;
       didClose = true;
     });
@@ -224,7 +229,7 @@ export const closeSession = async (ctx, sessionId, { unpaidReason } = {}) => {
         message: {
           type: "event",
           event: "session.closed",
-          data: { sessionId: String(closed._id), tableId: String(closed.tableId) },
+          data: { sessionId: String(closed._id), tableId: tableIdOf(closed) },
         },
       });
     }

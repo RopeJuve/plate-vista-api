@@ -1,5 +1,5 @@
 import Payment from "../payments/payment.model.js";
-import Table from "../tables/table.model.js";
+import { tableNumbersOf } from "../tables/tableNumbers.js";
 import { countFailedOrderSignatures, listFailedOrderSignatures } from "../ordering/order.signing.js";
 
 // The signatures of a restaurant that failed, for the owner to see and push
@@ -44,10 +44,7 @@ export const listFailedSignatures = async (restaurantId) => {
     .sort((a, b) => new Date(b.at) - new Date(a.at))
     .slice(0, FAILED_LIST_LIMIT);
 
-  const tables = await Table.find({ restaurantId, _id: { $in: [...new Set(failed.map((item) => String(item.tableId)))] } })
-    .select("tableNumber")
-    .lean();
-  const tableNumbers = new Map(tables.map((table) => [String(table._id), table.tableNumber]));
+  const tableNumbers = await tableNumbersOf(restaurantId, failed.map((item) => item.tableId));
   return failed.map((item) => ({
     kind: item.kind,
     id: String(item.id),

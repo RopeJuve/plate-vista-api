@@ -372,3 +372,32 @@ test("card payment migration marks frozen bills as paying online and renames onl
   const second = await migrateCardPayments();
   assert.deepEqual(second, { dryRun: false, frozenBills: 0, payments: 0 });
 });
+
+test("session table index migration lets a restaurant have many open sessions without a table, twice safely", async () => {
+  const { migrateSessionTableIndex } = await import("../../src/db/migrateSessionTableIndex.js");
+  const sessions = mongoose.connection.db.collection("tablesessions");
+  await sessions.deleteMany({});
+  await sessions.dropIndexes();
+  // The index as it was before sessions had a kind.
+  await sessions.createIndex({ tableId: 1 }, { unique: true, partialFilterExpression: { status: "open" } });
+  const restaurantId = new mongoose.Types.ObjectId();
+  const tableId = new mongoose.Types.ObjectId();
+  await sessions.insertMany([
+    { restaurantId, tableId, status: "closed", code: "OLD" },
+    { restaurantId, tableId, status: "open", code: "NOW" },
+  ]);
+  const openPickup = () => sessions.insertOne({ restaurantId, kind: "pickup", status: "open", code: "PICK" });
+  await openPickup();
+  await assert.rejects(openPickup(), { code: 11000 });
+  const before = await sessions.find({}).sort({ _id: 1 }).toArray();
+
+  assert.deepEqual(await migrateSessionTableIndex(), { replacedIndexes: ["tableId_1"] });
+  const indexes = await sessions.indexes();
+  assert.deepEqual(await migrateSessionTableIndex(), { replacedIndexes: [] });
+  assert.deepEqual(await sessions.indexes(), indexes);
+  assert.deepEqual(await sessions.find({}).sort({ _id: 1 }).toArray(), before);
+
+  await openPickup();
+  await openPickup();
+  await assert.rejects(sessions.insertOne({ restaurantId, tableId, status: "open", code: "TWO" }), { code: 11000 });
+});

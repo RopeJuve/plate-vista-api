@@ -65,7 +65,7 @@ What guests and staff see for a menu item that has no image of its own: a glass 
 ### Ordering
 
 **Order**:
-What a table sends in one go: one or more menu items with quantities, placed by a guest or by staff for them. It appears once on the bill, however many stations prepare it, and it is only as far along as its slowest ticket.
+What a guest asks for in one go, at a table or without one: one or more menu items with quantities, placed by the guest or by staff for them. It appears once on the bill, however many stations prepare it, and it is only as far along as its slowest ticket.
 _Avoid_: Ticket (a ticket is one station's part of an order), round
 
 **Ticket**:
@@ -75,7 +75,7 @@ _Avoid_: Order, sub-order
 ### Paying
 
 **Bill**:
-Everything a table orders during one visit, from its first order until staff close the table; its total leaves out cancelled tickets. Guests pay for the whole bill, not for each order, and once paid it takes no more orders or cancellations. While a payment is in progress (a guest paying online, or a card reader waiting for the card) the bill is frozen: it takes no orders or cancellations until that payment completes, fails, or is cancelled or abandoned. A bill has at most one payment in progress.
+Everything a table orders during one visit, from its first order until staff close the table, or everything in one order collected at the counter, which has no table. Its total leaves out cancelled tickets. Guests pay for the whole bill, not for each order, and once paid it takes no more orders or cancellations. While a payment is in progress (a guest paying online, or a card reader waiting for the card) the bill is frozen: it takes no orders or cancellations until that payment completes, fails, or is cancelled or abandoned. A bill has at most one payment in progress.
 _Avoid_: Check, tab, order (an order is one round on the bill)
 
 **Payment**:
@@ -95,7 +95,7 @@ Any card machine at the restaurant that Plate Vista does not talk to; staff take
 _Avoid_: Card reader, EC-Gerät (in English copy)
 
 **Late Payment**:
-An online payment that completes after its bill was already paid, was no longer frozen, or its table was closed; it is refunded in full automatically and is never a Payment.
+An online payment that completes after its bill was already paid, was no longer frozen, or was closed; it is refunded in full automatically and is never a Payment.
 _Avoid_: Double payment, overpayment
 
 **Payout Account**:
