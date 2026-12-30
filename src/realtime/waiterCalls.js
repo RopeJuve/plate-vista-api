@@ -69,7 +69,7 @@ export const forgetWaiterCall = (restaurantId, sessionId) => {
 // What a socket that just joined should know: staff hear every open call of
 // their restaurant, a guest only their own table's.
 export const openWaiterCalls = (auth) => {
-  if (auth.role === "guest") {
+  if (auth.role !== "employee") {
     const call = calls.get(keyOf(auth.restaurantId, auth.sessionId));
     return call ? [calledEvent(call)] : [];
   }

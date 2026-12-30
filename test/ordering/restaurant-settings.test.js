@@ -17,8 +17,8 @@ import MenuItem from "../../src/modules/menu/menuItem.model.js";
 import Category from "../../src/modules/categories/category.model.js";
 import TableSession from "../../src/modules/ordering/session.model.js";
 
-const RESTAURANT_DEFAULTS = { type: "restaurant", tablesEnabled: true, pickupEnabled: false };
-const IMBISS_DEFAULTS = { type: "imbiss", tablesEnabled: false, pickupEnabled: true };
+const RESTAURANT_DEFAULTS = { type: "restaurant", tablesEnabled: true, pickupEnabled: false, onlinePickupPaused: false };
+const IMBISS_DEFAULTS = { type: "imbiss", tablesEnabled: false, pickupEnabled: true, onlinePickupPaused: false };
 
 let replset;
 let app;
@@ -179,7 +179,7 @@ test("a restaurant stored before the fields existed reads as a Restaurant and se
   const { restaurant, owner, scan } = await place();
   await Restaurant.collection.updateOne(
     { _id: restaurant._id },
-    { $unset: { type: 1, tablesEnabled: 1, pickupEnabled: 1 } }
+    { $unset: { type: 1, tablesEnabled: 1, pickupEnabled: 1, onlinePickupPaused: 1 } }
   );
   assert.deepEqual(await settingsOf(owner), RESTAURANT_DEFAULTS);
   const scanned = await scan();
@@ -201,7 +201,7 @@ test("owner and admin change the settings, only for their own restaurant", async
 
   const byOwner = await change(here.owner, { pickupEnabled: true });
   assert.equal(byOwner.status, 200, JSON.stringify(byOwner.body));
-  assert.deepEqual(byOwner.body, { type: "restaurant", tablesEnabled: true, pickupEnabled: true });
+  assert.deepEqual(byOwner.body, { type: "restaurant", tablesEnabled: true, pickupEnabled: true, onlinePickupPaused: false });
 
   const byAdmin = await change(here.admin, { tablesEnabled: false });
   assert.equal(byAdmin.status, 200, JSON.stringify(byAdmin.body));
@@ -209,6 +209,7 @@ test("owner and admin change the settings, only for their own restaurant", async
     type: "restaurant",
     tablesEnabled: false,
     pickupEnabled: true,
+    onlinePickupPaused: false,
   });
   assert.deepEqual(await settingsOf(there.owner), RESTAURANT_DEFAULTS);
 });
@@ -222,16 +223,28 @@ test("bar, kitchen and guests cannot change the settings", async () => {
   assert.deepEqual(await settingsOf(owner), RESTAURANT_DEFAULTS);
 });
 
+test("owner and admin pause online Pickups, bar and kitchen cannot, and the pause outlasts other changes", async () => {
+  const { owner, admin, bar, kitchen } = await place({ pickupEnabled: true });
+  for (const token of [bar, kitchen]) {
+    assert.equal((await change(token, { onlinePickupPaused: true })).status, 403);
+  }
+  assert.equal((await change(owner, { onlinePickupPaused: true })).body.onlinePickupPaused, true);
+  await change(owner, { pickupEnabled: false });
+  await change(owner, { pickupEnabled: true });
+  assert.equal((await settingsOf(kitchen)).onlinePickupPaused, true);
+  assert.equal((await change(admin, { onlinePickupPaused: false })).body.onlinePickupPaused, false);
+});
+
 test("changing the type leaves the switches as they are", async () => {
   const { owner } = await place();
   const res = await change(owner, { type: "imbiss" });
   assert.equal(res.status, 200, JSON.stringify(res.body));
-  assert.deepEqual(await settingsOf(owner), { type: "imbiss", tablesEnabled: true, pickupEnabled: false });
+  assert.deepEqual(await settingsOf(owner), { type: "imbiss", tablesEnabled: true, pickupEnabled: false, onlinePickupPaused: false });
 });
 
 test("a value the settings do not know is refused with field errors", async () => {
   const { owner } = await place();
-  for (const [field, value] of [["type", "hotel"], ["tablesEnabled", "no"], ["pickupEnabled", null]]) {
+  for (const [field, value] of [["type", "hotel"], ["tablesEnabled", "no"], ["pickupEnabled", null], ["onlinePickupPaused", "yes"]]) {
     const res = await change(owner, { [field]: value });
     assert.equal(res.status, 400);
     assert.equal(res.body.code, "VALIDATION");

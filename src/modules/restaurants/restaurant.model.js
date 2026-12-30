@@ -12,6 +12,7 @@ const restaurantSchema = new Schema(
     type: { type: String, enum: RESTAURANT_TYPES, default: DEFAULT_TYPE },
     tablesEnabled: { type: Boolean, default: true },
     pickupEnabled: { type: Boolean, default: false },
+    onlinePickupPaused: { type: Boolean, default: false },
     // Counts up with every table opened, only so that opening a table writes
     // this document and conflicts with switching tables off.
     tableOpenings: { type: Number, default: 0 },
