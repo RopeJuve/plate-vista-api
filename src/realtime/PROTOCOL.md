@@ -8,6 +8,7 @@ This release is **2.6**. Clients connect with `/ws?v=2`. A missing `v` defaults 
 
 ### 2.8 (being built, #152)
 
+- A restaurant can switch tables off (#153, see [`docs/payments-contract.md`](../../docs/payments-contract.md) → Restaurant type and switches). `order.create` with a `tableId` then fails with the new error `TABLES_DISABLED` and opens no session.
 - A session has a `kind`: `table` or `pickup` ([ADR-0010](../../docs/adr/0010-a-pickup-is-a-session-without-a-table.md)). It is in every `Session`: on the board, on the bill and in `session.opened`. A `pickup` session has no table: its `tableId` and `tableNumber` are `null`, and so is `tableId` on its orders and in its `session.closed`, and `tableNumber` in every event about it. Nothing opens a `pickup` session yet; for tables only the new field changes.
 
 ### 2.7 (being built, #92–#96)
@@ -249,11 +250,13 @@ Exactly one ack per message, carrying the same `requestId`:
 { "type": "ack", "requestId": "uuid", "ok": false, "error": { "code": "OUT_OF_STOCK", "message": "..." } }
 ```
 
-Error codes: `VALIDATION`, `NOT_FOUND`, `OUT_OF_STOCK`, `FORBIDDEN`, `INVALID_TRANSITION`, `SESSION_CLOSED`, `BILL_PAID`, `BILL_FROZEN`, `RATE_LIMITED`, `INTERNAL`.
+Error codes: `VALIDATION`, `NOT_FOUND`, `OUT_OF_STOCK`, `FORBIDDEN`, `INVALID_TRANSITION`, `SESSION_CLOSED`, `BILL_PAID`, `BILL_FROZEN`, `TABLES_DISABLED`, `RATE_LIMITED`, `INTERNAL`.
 
 `BILL_PAID` (2.3): the session's bill is paid, so it takes no more orders or cancellations. `order.create`, `order.update`, and `order.cancel` of a ticket on that bill fail with it.
 
 `BILL_FROZEN` (2.5): a guest is paying the bill online, so it takes no orders or cancellations until the payment completes or is abandoned. `order.create`, `order.update`, and `order.cancel` fail with it; `order.status` moving a ticket forward still works. A guest's socket stays connected while the bill is frozen.
+
+`TABLES_DISABLED` (2.8): the restaurant has switched tables off, so a staff `order.create` with a `tableId` opens no session.
 
 `details` is optional:
 
