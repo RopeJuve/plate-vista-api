@@ -140,14 +140,16 @@ const place = async () => {
   const drinks = await Category.create({ restaurantId, name: "drinks", station: "bar", vatRate: "NORMAL", position: 2 });
   const pizza = await MenuItem.create({ restaurantId, title: "Pizza", priceCents: 1000, categoryId: food._id, inStock: true });
   const beer = await MenuItem.create({ restaurantId, title: "Beer", priceCents: 450, categoryId: drinks._id, inStock: true });
-  const items = [{ productId: String(pizza._id), quantity: 1 }, { productId: String(beer._id), quantity: 1 }];
+  const some = (quantities) =>
+    Object.entries(quantities).map(([name, quantity]) => ({ productId: String({ pizza, beer }[name]._id), quantity }));
+  const pizzaAndBeer = some({ pizza: 1, beer: 1 });
   const as = (token) => (method, path, body) =>
     request(app)[method](`/api/v1${path}`).set("Authorization", `Bearer ${token}`).send(body);
   const api = as(tokens.owner);
   const staff = await connect(tokens.bar);
 
-  // A guest pays 14.50 € on Stripe Checkout.
-  const paidOnline = async ({ beforeWebhook = () => {} } = {}) => {
+  // A guest pays 14.50 €, or for `items`, on Stripe Checkout.
+  const paidOnline = async ({ beforeWebhook = () => {}, items = pizzaAndBeer } = {}) => {
     const started = await request(app)
       .post(`/api/v1/r/${slug}/pickups`)
       .send({ clientOrderId: randomUUID(), guestName: "Ada", items });
@@ -160,14 +162,14 @@ const place = async () => {
     return { sessionId: checkout.metadata.sessionId, paymentIntentId: checkout.payment_intent };
   };
 
-  // Staff enter it at the counter and the guest taps a card for 14.50 €.
+  // Staff enter it at the counter and the guest taps a card for 14.50 €, or for `items`.
   let readerId;
-  const paidOnReader = async () => {
+  const paidOnReader = async ({ items = pizzaAndBeer, totalCents = 1450 } = {}) => {
     readerId ??= (await api("post", "/restaurant/card-readers/simulated", { name: "Bar" })).body.id;
     const entered = await staff.ask("order.create", { clientOrderId: randomUUID(), items, pickup: {} });
     assert.equal(entered.ok, true, JSON.stringify(entered));
     const { sessionId } = entered.data.order;
-    const started = await api("post", `/sessions/${sessionId}/card-reader-payment`, { readerId, expectedTotalCents: 1450 });
+    const started = await api("post", `/sessions/${sessionId}/card-reader-payment`, { readerId, expectedTotalCents: totalCents });
     assert.equal(started.status, 200, JSON.stringify(started.body));
     const paymentIntentId = stripe.calls.filter(([op]) => op === "terminal.readers.processPaymentIntent").at(-1)[2].payment_intent;
     await api("post", `/sessions/${sessionId}/card-reader-payment/test-card`, { card: "APPROVED" });
@@ -184,6 +186,7 @@ const place = async () => {
     staff,
     as,
     api,
+    some,
     paidOnline,
     paidOnReader,
     bill,
@@ -715,6 +718,193 @@ test("in any order of answers, losses, webhooks, sweeps, retries and new request
     const inEffect = bill.refunds.filter(({ refundedAt }) => refundedAt).length;
     assert.ok(inEffect <= 1, why);
     assert.equal(await signed(), inEffect ? 4 : 2, why);
+    fiskaly = createFakeFiskaly();
+    setFiskalyClient(createFiskalyClient({ apiKey: "key", apiSecret: "secret", fetch: fiskaly.fetch }));
+  }
+});
+
+// Single items (#163): 3 pizzas and 2 beers, 39.00 €.
+const BIG = { pizza: 3, beer: 2 };
+const big = (p) => ({ items: p.some(BIG), totalCents: 3900 });
+
+for (const [method, pay] of [["ONLINE", "paidOnline"], ["CARD_READER", "paidOnReader"]]) {
+  test(`single items of a Pickup paid by ${method} go back to the card, each Refund with its own amount and fee share`, async () => {
+    const p = await place();
+    const { sessionId } = await p[pay](big(p));
+    assert.equal(await signed(), 2);
+    for (const [quantities, amountCents, leftCents] of [[{ beer: 1 }, 450, 3450], [{ pizza: 2, beer: 1 }, 2450, 1000]]) {
+      const { status, body } = await p.refund(sessionId, { lines: p.some(quantities) });
+      assert.deepEqual([status, body.status, body.amountCents], [201, "done", amountCents], JSON.stringify(body));
+      const [, params, options] = stripe.calls.filter(([op]) => op === "refunds.create").at(-1);
+      assert.deepEqual([params.amount, params.refund_application_fee, options.stripeAccount], [amountCents, true, p.stripeAccountId]);
+      const bill = await p.bill(sessionId);
+      assert.deepEqual([bill.session.status, bill.totalCents, bill.session.refundedCents], ["open", leftCents, 3900 - leftCents]);
+      assert.deepEqual([p.sentBack(), await p.sales()], [3900 - leftCents, leftCents]);
+      assert.deepEqual(await p.byMethod(), [{ method, count: 1, totalCents: leftCents }]);
+    }
+    assert.equal(await signed(), 6);
+    // The rest, without naming it.
+    assert.equal((await p.refund(sessionId)).body.amountCents, 1000);
+    assert.deepEqual([p.sentBack(), await p.sales(), (await p.bill(sessionId)).session.status], [3900, 0, "closed"]);
+    assert.equal(await signed(), 8);
+  });
+}
+
+test("a pending partial refund reserves only its items; the others can be refunded and it completes later", async () => {
+  const p = await place();
+  const { sessionId } = await p.paidOnline(big(p));
+  assert.equal(await signed(), 2);
+  stripe.nextRefund({ status: "pending", pending_reason: "processing" });
+  const { body: waiting } = await p.refund(sessionId, { lines: p.some({ pizza: 2 }) });
+  assert.equal(waiting.status, "pending");
+  assert.deepEqual((await p.bill(sessionId)).orders[0].items.map(({ refundedQuantity }) => refundedQuantity), [0, 0]);
+  const tooMany = await p.refund(sessionId, { lines: p.some({ pizza: 2 }) });
+  assert.deepEqual([tooMany.status, tooMany.body.details], [409, { lines: [{ productId: p.some({ pizza: 1 })[0].productId, quantityLeft: 1 }] }]);
+  assert.equal((await p.refund(sessionId)).body.amountCents, 1900);
+  assert.deepEqual((await p.bill(sessionId)).orders[0].tickets.map(({ status }) => status), ["pending", "cancelled"]);
+  await p.tell(stripe.changeRefund(refundsMade(p)[0].id, { status: "succeeded" }));
+  const bill = await p.bill(sessionId);
+  assert.deepEqual([bill.session.status, bill.totalCents, bill.session.refundedCents, p.sentBack()], ["closed", 0, 3900, 3900]);
+  assert.equal(await signed(), 6);
+});
+
+test("a failed partial refund frees its items; a retry is refused once a newer Refund has some of them", async () => {
+  const p = await place();
+  const { sessionId } = await p.paidOnline(big(p));
+  const fail = async (quantities) => {
+    stripe.nextRefund({ status: "failed", failure_reason: "declined" });
+    return (await p.refund(sessionId, { lines: p.some(quantities) })).body;
+  };
+  const pizzas = await fail({ pizza: 2 });
+  const beers = await fail({ beer: 1 });
+  assert.deepEqual([pizzas.status, beers.status], ["failed", "failed"]);
+  assert.equal((await p.refund(sessionId, { lines: p.some({ pizza: 2 }) })).body.status, "done");
+  assert.equal((await p.retry(sessionId, pizzas.id)).body.code, "NOTHING_TO_REFUND");
+  assert.deepEqual((await p.attention()).body.items.map(({ id }) => id), [beers.id]);
+  assert.equal((await p.retry(sessionId, beers.id)).body.status, "done");
+  const bill = await p.bill(sessionId);
+  assert.deepEqual([bill.totalCents, bill.session.refundedCents, p.sentBack()], [1450, 2450, 2450]);
+});
+
+test("a partial refund that bounces keeps its items; only its own money is sent again", async () => {
+  const p = await place();
+  const { sessionId } = await p.paidOnline(big(p));
+  assert.equal(await signed(), 2);
+  const { body: first } = await p.refund(sessionId, { lines: p.some({ pizza: 1 }) });
+  await p.refund(sessionId, { lines: p.some({ beer: 2 }) });
+  await p.tell(stripe.changeRefund(refundsMade(p)[0].id, FAILED));
+  assert.equal((await p.refund(sessionId, { lines: p.some({ pizza: 3 }) })).body.code, "NOTHING_TO_REFUND");
+  assert.equal((await p.refund(sessionId)).body.amountCents, 2000);
+  assert.equal(p.sentBack(), 2900);
+  const again = (await p.retry(sessionId, first.id)).body;
+  assert.deepEqual([again.status, again.amountCents, p.sentBack()], ["done", 1000, 3900]);
+  assert.equal(await signed(), 8);
+});
+
+test("partial refunds in any order and mix: never more than was ordered or paid, and all records agree in the end", async () => {
+  const NAMES = Object.keys(BIG);
+  for (let seed = 1; seed <= 16; seed += 1) {
+    await Promise.all([Order, Payment, Refund].map((model) => model.deleteMany({}).setOptions({ skipTenant: true })));
+    const roll = dice(seed);
+    const pick = (choices) => choices[Math.floor(roll() * choices.length)];
+    const p = await place();
+    const { sessionId } = await p[seed % 2 ? "paidOnline" : "paidOnReader"](big(p));
+    const nameOf = new Map(NAMES.map((name) => [p.some({ [name]: 1 })[0].productId, name]));
+    let minutes = 0;
+    const alive = () => refundsMade(p).filter(({ status }) => status !== "failed");
+    const partial = (lines) => async () => {
+      const res = await p.refund(sessionId, { lines: p.some(lines) });
+      assert.ok(res.status === 201 || res.body.code === "NOTHING_TO_REFUND", JSON.stringify(res.body));
+    };
+    const steps = {
+      onePizza: partial({ pizza: 1 }),
+      twoPizzas: partial({ pizza: 2 }),
+      oneBeer: partial({ beer: 1 }),
+      oneOfEach: partial({ pizza: 1, beer: 1 }),
+      rest: async () => {
+        // Rarely, or nothing is left to mix.
+        if (roll() < 0.3) await p.refund(sessionId);
+      },
+      retry: async () => {
+        const { refunds } = await p.bill(sessionId);
+        if (refunds.length > 0) await p.retry(sessionId, pick(refunds).id);
+      },
+      sweep: () => sweep((minutes += 400)),
+      sign,
+      loseReply: async () => stripe.loseReply("refunds.create"),
+      down: async () => stripe.failNext(pick(["refunds.create", "refunds.list", "paymentIntents.retrieve"])),
+      slow: async () => stripe.nextRefund({ status: "pending", pending_reason: "processing" }),
+      fail: async () => stripe.nextRefund(FAILED),
+      bounce: async () => {
+        const made = alive();
+        if (made.length > 0) stripe.changeRefund(pick(made).id, FAILED);
+      },
+      accept: async () => {
+        for (const { id, status } of alive()) if (status === "pending") stripe.changeRefund(id, { status: "succeeded" });
+      },
+      forget: async () => stripe.forgetIdempotencyKeys(),
+      tell: async () => {
+        const made = refundsMade(p);
+        if (made.length > 0) await p.tell(pick(made));
+      },
+    };
+    const history = [];
+    const check = async () => {
+      const why = `seed ${seed}: ${history.join(", ")}`;
+      const { refunds } = await p.bill(sessionId);
+      const byId = new Map(refunds.map((refund) => [refund.id, refund]));
+      const having = refunds.filter(({ status, refundedAt }) => status !== "failed" || refundedAt);
+      for (const name of NAMES) {
+        const taken = having.flatMap(({ lines }) => lines).filter(({ productId }) => nameOf.get(productId) === name);
+        assert.ok(taken.reduce((sum, { quantity }) => sum + quantity, 0) <= BIG[name], `${name}, ${why}`);
+      }
+      assert.ok(having.reduce((sum, { amountCents }) => sum + amountCents, 0) <= 3900, why);
+      const made = alive();
+      assert.ok(made.reduce((sum, { amount }) => sum + amount, 0) <= 3900, why);
+      assert.equal(new Set(made.map(({ metadata }) => metadata.refundId)).size, made.length, why);
+      for (const { amount, metadata } of made) {
+        assert.equal(amount, byId.get(metadata.refundId).amountCents, why);
+        assert.ok(having.includes(byId.get(metadata.refundId)), `money left for items that are free again, ${why}`);
+      }
+    };
+    const names = Object.keys(steps);
+    for (let i = 0; i < 25; i += 1) {
+      const together = [pick(names), pick(names), pick(names)];
+      history.push(together.join("+"));
+      await Promise.all(together.map((name) => steps[name]()));
+      await check();
+    }
+    // Losses and delays from above may still be waiting to happen.
+    for (let i = 0; i < 8; i += 1) {
+      await steps.sweep();
+      await steps.accept();
+      for (const made of refundsMade(p)) await p.tell(made);
+    }
+    history.push("end");
+    await check();
+    const why = `seed ${seed}: ${history.join(", ")}`;
+    const bill = await p.bill(sessionId);
+    const total = (refunds) => refunds.reduce((sum, { amountCents }) => sum + amountCents, 0);
+    const done = bill.refunds.filter(({ status }) => status === "done");
+    const inEffect = bill.refunds.filter(({ refundedAt }) => refundedAt);
+    assert.equal(bill.refunds.some(({ status }) => status === "pending"), false, why);
+    assert.equal(total(done), p.sentBack(), why);
+    const leftCents = 3900 - total(inEffect);
+    assert.deepEqual([bill.totalCents, bill.session.refundedCents, bill.session.status], [leftCents, 3900 - leftCents, leftCents ? "open" : "closed"], why);
+    assert.equal(await p.sales(), leftCents, why);
+    assert.equal((await p.byMethod()).reduce((sum, { totalCents }) => sum + totalCents, 0), leftCents, why);
+    // Signed: the sale, and each Refund that took effect once. Corrections may
+    // cover several Refunds when these came before the Bestellung was signed.
+    for (let i = 0; i < 3; i += 1) await sign();
+    const recorded = fiskaly
+      .allTss()
+      .flatMap((tss) => [...tss.transactions.values()].filter((tx) => tx.state === "FINISHED"))
+      .map(({ schema }) => schema.standard_v1);
+    const cents = (value) => Math.round(Number(value) * 100);
+    const receipts = recorded.filter(({ receipt }) => receipt).map(({ receipt }) => cents(receipt.amounts_per_payment_type[0].amount));
+    assert.deepEqual(receipts.sort((a, b) => a - b), [3900, ...inEffect.map(({ amountCents }) => -amountCents)].sort((a, b) => a - b), why);
+    const orders = recorded.filter(({ order }) => order).flatMap(({ order }) => order.line_items);
+    assert.equal(orders.reduce((sum, line) => sum + Number(line.quantity) * cents(line.price_per_unit), 0), leftCents, why);
     fiskaly = createFakeFiskaly();
     setFiskalyClient(createFiskalyClient({ apiKey: "key", apiSecret: "secret", fetch: fiskaly.fetch }));
   }
