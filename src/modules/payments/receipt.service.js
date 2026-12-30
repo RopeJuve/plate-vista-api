@@ -1,7 +1,7 @@
 import Payment from "./payment.model.js";
 import Restaurant from "../restaurants/restaurant.model.js";
 import TableSession from "../ordering/session.model.js";
-import Table from "../tables/table.model.js";
+import { tableNumberOf } from "../tables/tableNumbers.js";
 import { serializeLegalDetails } from "../restaurants/legal.js";
 import { getBillLines } from "../ordering/order.service.js";
 import { mergeReceiptLines, totalsByVat } from "./money.js";
@@ -78,11 +78,9 @@ export const getReceipt = async (receiptToken) => {
   }
   const payment = await Payment.findOne({ receiptToken }).setOptions({ skipTenant: true }).lean();
   if (!payment) throw notFound();
-  const [restaurant, table, billLines] = await Promise.all([
+  const [restaurant, tableNumber, billLines] = await Promise.all([
     Restaurant.findById(payment.restaurantId).select("name legal").lean(),
-    Table.findOne({ _id: payment.tableId, restaurantId: payment.restaurantId })
-      .select("tableNumber")
-      .lean(),
+    tableNumberOf(payment.restaurantId, payment.tableId),
     getBillLines(payment.restaurantId, payment.sessionId),
   ]);
   if (!restaurant) throw notFound();
@@ -96,7 +94,7 @@ export const getReceipt = async (receiptToken) => {
     restaurant: serializeRestaurant(restaurant),
     // The Receipt Number is the TSE's transaction number (ADR-0007).
     receiptNumber: payment.tse?.status === "SIGNED" && payment.tse.txNumber != null ? payment.tse.txNumber : null,
-    ...(table ? { tableNumber: table.tableNumber } : {}),
+    ...(tableNumber != null ? { tableNumber } : {}),
     servicePeriod: { start: iso(servedFrom) ?? iso(payment.paidAt), end: iso(payment.paidAt) },
     lines,
     totalsByVat: totals,

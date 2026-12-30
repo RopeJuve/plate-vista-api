@@ -1,7 +1,7 @@
 import { z } from "zod";
 import OnlinePaymentRefund from "./onlinePaymentRefund.model.js";
 import Restaurant from "../restaurants/restaurant.model.js";
-import Table from "../tables/table.model.js";
+import { tableNumberOf } from "../tables/tableNumbers.js";
 import TableSession from "../ordering/session.model.js";
 import { refundOnlinePayment } from "../payouts/stripe.js";
 import { publishOnlinePaymentRefunded } from "./events.js";
@@ -36,14 +36,14 @@ export const refundLatePayment = async ({ restaurantId, sessionId, checkout, str
     paymentIntentId: checkout.payment_intent,
     checkoutSessionId: checkout.id,
   });
-  const table = await Table.findOne({ _id: session.tableId, restaurantId }).select("tableNumber").lean();
+  const tableNumber = await tableNumberOf(restaurantId, session.tableId);
   let refund;
   try {
     refund = await OnlinePaymentRefund.create({
       restaurantId,
       sessionId,
       tableId: session.tableId,
-      tableNumber: table?.tableNumber,
+      tableNumber: tableNumber ?? undefined,
       checkoutSessionId: checkout.id,
       paymentIntentId: checkout.payment_intent,
       amountCents: checkout.amount_total,
