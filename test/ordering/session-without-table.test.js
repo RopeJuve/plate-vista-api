@@ -345,9 +345,9 @@ test("a card reader taking a bill without a table is busy with no table number, 
   assert.equal(started.status, 200, JSON.stringify(started.body));
   const busy = await start(seated.data.order.sessionId);
   assert.equal(busy.body.code, "CARD_READER_BUSY");
-  assert.deepEqual(busy.body.details, { tableNumber: null });
+  assert.deepEqual(busy.body.details, { tableNumber: null, kind: "pickup", pickupNumber: null, guestName: null });
   const bill = await p.api("get", `/sessions/${sessionId}/bill`);
-  assert.deepEqual(bill.body.cardReader.readers[0].busyWith, { sessionId, tableNumber: null });
+  assert.deepEqual(bill.body.cardReader.readers[0].busyWith, { sessionId, tableNumber: null, kind: "pickup", pickupNumber: null, guestName: null });
 
   const tapped = await p.api("post", `/sessions/${sessionId}/card-reader-payment/test-card`, { card: "INSUFFICIENT_FUNDS" });
   assert.equal(tapped.status, 200, JSON.stringify(tapped.body));

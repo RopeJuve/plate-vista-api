@@ -1,5 +1,6 @@
 import Restaurant from "../restaurants/restaurant.model.js";
 import TableSession from "../ordering/session.model.js";
+import { LABEL_FIELDS, namedBillLabelOf } from "../ordering/billLabel.js";
 import { tableNumberOf } from "../tables/tableNumbers.js";
 import { CARD_READER_ATTEMPT, reopenFrozenBill, UNFREEZE_REASON } from "./billFreeze.js";
 import { retrieveCardReaderPaymentIntent } from "../payouts/stripe.js";
@@ -102,7 +103,7 @@ export const failCardReaderAttempt = async (event) => {
     ...CARD_READER_ATTEMPT,
     "paymentInProgress.paymentIntentId": failed.paymentIntentId,
   })
-    .select("tableId paymentInProgress")
+    .select(`tableId paymentInProgress ${LABEL_FIELDS}`)
     .lean();
   const attempt = session?.paymentInProgress;
   if (!attempt || isEarlierTrys(event, attempt)) {
@@ -124,6 +125,7 @@ export const failCardReaderAttempt = async (event) => {
     restaurantId,
     sessionId: session._id,
     tableNumber: await tableNumberOf(restaurantId, session.tableId),
+    billLabel: namedBillLabelOf(session),
     readerName: attempt.readerName,
     amountCents: attempt.amountCents,
     failure,

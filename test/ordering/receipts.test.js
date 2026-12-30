@@ -191,9 +191,11 @@ test("a valid token answers the receipt; lines merge across orders and leave out
   const res = await getReceipt(payment.receiptToken);
   assert.equal(res.status, 200, JSON.stringify(res.body));
   assert.deepEqual(Object.keys(res.body).sort(), [
+    "kind",
     "lines",
     "method",
     "paidAt",
+    "pickupNumber",
     "receiptNumber",
     "restaurant",
     "servicePeriod",

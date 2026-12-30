@@ -307,20 +307,28 @@ export const countFailedOrderSignatures = async (restaurantId) => {
 
 const centsOf = (lines = []) => lines.reduce((sum, line) => sum + line.quantity * line.unitPriceCents, 0);
 
-// Each failed Bestellung or correction as `{ id, tableId, at, amountCents,
-// error, retryCount }`; a correction carries its order's id and is as old as
+// Each failed Bestellung or correction as `{ id, sessionId, tableId, at,
+// amountCents, error, retryCount }`; a correction carries its order's id and is as old as
 // the correction itself, its amount negative for what was taken off.
 export const listFailedOrderSignatures = async (restaurantId) => {
   const orders = await Order.find({
     restaurantId,
     $or: [{ "tse.status": "FAILED" }, { "tseCorrections.status": "FAILED" }],
   })
-    .select("tableId createdAt items tickets tse.status tse.lines tse.lastError tse.retryCount tseCorrections")
+    .select("sessionId tableId createdAt items tickets tse.status tse.lines tse.lastError tse.retryCount tseCorrections")
     .lean();
   const failed = [];
   for (const order of orders) {
     const entry = (at, amountCents, { lastError, retryCount }) =>
-      failed.push({ id: order._id, tableId: order.tableId, at, amountCents, error: lastError, retryCount });
+      failed.push({
+        id: order._id,
+        sessionId: order.sessionId,
+        tableId: order.tableId,
+        at,
+        amountCents,
+        error: lastError,
+        retryCount,
+      });
     if (order.tse?.status === "FAILED") {
       entry(order.createdAt, centsOf(order.tse.lines || linesToSign(order)), order.tse);
     }

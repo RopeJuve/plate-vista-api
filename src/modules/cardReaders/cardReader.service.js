@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import Restaurant from "../restaurants/restaurant.model.js";
 import TableSession from "../ordering/session.model.js";
+import { LABEL_FIELDS, namedBillLabelOf } from "../ordering/billLabel.js";
 import { tableNumbersOf } from "../tables/tableNumbers.js";
 import { CARD_READER_ATTEMPT } from "../payments/billFreeze.js";
 import { AppError } from "../../shared/errors.js";
@@ -48,10 +49,10 @@ const BY_NAME = { name: 1, createdAt: 1, _id: 1 };
 const NAME_COLLATION = { locale: "de", strength: 2 };
 
 // The bills whose card reader payment the restaurant's readers are taking
-// now, by reader id: { sessionId, tableNumber }.
+// now, by reader id: { sessionId, tableNumber, kind, pickupNumber, guestName }.
 export const busyReaders = async (restaurantId, mongoSession = null) => {
   const paying = await TableSession.find({ restaurantId, ...CARD_READER_ATTEMPT })
-    .select("tableId paymentInProgress.readerId")
+    .select(`tableId paymentInProgress.readerId ${LABEL_FIELDS}`)
     .session(mongoSession)
     .lean();
   if (paying.length === 0) return new Map();
@@ -59,10 +60,23 @@ export const busyReaders = async (restaurantId, mongoSession = null) => {
   return new Map(
     paying.map((session) => [
       String(session.paymentInProgress.readerId),
-      { sessionId: String(session._id), tableNumber: tableNumbers.get(String(session.tableId)) ?? null },
+      {
+        sessionId: String(session._id),
+        tableNumber: tableNumbers.get(String(session.tableId)) ?? null,
+        ...namedBillLabelOf(session),
+      },
     ])
   );
 };
+
+// CARD_READER_BUSY's details: the bill the reader is busy with (busyReaders),
+// or all null when that is something outside Plate Vista.
+export const busyDetails = ({ tableNumber = null, kind = null, pickupNumber = null, guestName = null } = {}) => ({
+  tableNumber,
+  kind,
+  pickupNumber,
+  guestName,
+});
 
 // How old a reader's status may be when shown (contract: CardReader.status).
 const STATUS_MAX_AGE_MS = 30 * 1000;
@@ -222,9 +236,7 @@ export const removeCardReader = async (restaurantId, id) => {
   if (!reader) throw notFound();
   const busyWith = (await busyReaders(restaurantId)).get(String(reader._id));
   if (busyWith) {
-    throw new AppError("CARD_READER_BUSY", "The card reader is taking a payment.", undefined, {
-      tableNumber: busyWith.tableNumber,
-    });
+    throw new AppError("CARD_READER_BUSY", "The card reader is taking a payment.", undefined, busyDetails(busyWith));
   }
   try {
     await removeStripeReader({ stripeAccountId: reader.stripeAccountId, stripeReaderId: reader.stripeReaderId });
