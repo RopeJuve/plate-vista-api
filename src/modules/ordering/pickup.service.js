@@ -5,9 +5,9 @@
 import { customAlphabet } from "nanoid";
 import Order from "./order.model.js";
 import PickupCounter from "./pickupCounter.model.js";
-import TableSession, { SESSION_KIND } from "./session.model.js";
+import TableSession, { PICKUP_CHANNEL, SESSION_KIND } from "./session.model.js";
 import { serializeBoardSession, serializeOrder } from "./serialize.js";
-import { ticketFields, ticketsOf } from "./tickets.js";
+import { buildTickets, ticketFields, ticketsOf } from "./tickets.js";
 import { stock } from "./stock.js";
 import Payment from "../payments/payment.model.js";
 import Restaurant from "../restaurants/restaurant.model.js";
@@ -22,8 +22,31 @@ const newCode = customAlphabet("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", 4);
 
 export const isPickup = (session) => session?.kind === SESSION_KIND.PICKUP;
 
+// An online Pickup that was never paid does not exist for staff (ADR-0011):
+// it is on no screen and in no event, and its ids find nothing. A Pickup has a
+// number once it is paid. The filter is the same for a query of sessions.
+export const isHiddenFromStaff = (session) =>
+  isPickup(session) && session.pickup?.channel === PICKUP_CHANNEL.ONLINE && session.pickup.number == null;
+export const NOT_HIDDEN_FROM_STAFF = Object.freeze({
+  $nor: [{ kind: SESSION_KIND.PICKUP, "pickup.channel": PICKUP_CHANNEL.ONLINE, "pickup.number": { $exists: false } }],
+});
+
+export const isSessionHidden = async (restaurantId, sessionId, mongoSession = null) => {
+  const session = await TableSession.findOne({ _id: sessionId, restaurantId })
+    .select("kind pickup.channel pickup.number")
+    .session(mongoSession)
+    .lean();
+  return isHiddenFromStaff(session);
+};
+
+export const assertNotHidden = async (restaurantId, sessionId, mongoSession = null) => {
+  if (await isSessionHidden(restaurantId, sessionId, mongoSession)) throw new AppError("NOT_FOUND", "Not found", 404);
+};
+
 // Runs inside the caller's transaction, which saves the held Order with it.
-export const openPickup = async ({ restaurantId, channel, guestName, mongoSession }) => {
+// An online Pickup also has its `token` and starts frozen for `attempt`, the
+// online payment it waits for.
+export const openPickup = async ({ restaurantId, channel, guestName, token, attempt, mongoSession }) => {
   const restaurant = await Restaurant.findById(restaurantId).select("pickupEnabled").session(mongoSession).lean();
   if (!restaurant?.pickupEnabled) {
     throw new AppError("PICKUP_DISABLED", "This restaurant does not take pickup orders");
@@ -34,12 +57,34 @@ export const openPickup = async ({ restaurantId, channel, guestName, mongoSessio
         restaurantId,
         kind: SESSION_KIND.PICKUP,
         code: newCode(),
-        pickup: { channel, ...(guestName ? { guestName } : {}) },
+        pickup: { channel, ...(guestName ? { guestName } : {}), ...(token ? { token } : {}) },
+        ...(attempt ? { status: "paying", paymentInProgress: attempt } : {}),
       },
     ],
     { session: mongoSession }
   );
   return session;
+};
+
+// Saves a Pickup's Order as held, in the transaction that opened its session.
+// It counts as sold and is signed once it is paid (releaseHeldOrder).
+export const saveHeldOrder = async ({ restaurantId, sessionId, clientOrderId, priced, mongoSession }) => {
+  const [order] = await Order.create(
+    [
+      {
+        restaurantId,
+        sessionId,
+        clientOrderId,
+        items: priced.items,
+        tickets: buildTickets(priced.items),
+        totalCents: priced.totalCents,
+        held: true,
+        statusHistory: [{ status: "pending", at: new Date() }],
+      },
+    ],
+    { session: mongoSession }
+  );
+  return order;
 };
 
 // The calendar day a business day started on where the restaurant is, as
