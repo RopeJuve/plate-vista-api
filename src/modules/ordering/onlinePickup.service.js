@@ -26,7 +26,7 @@ import { parseOrThrow } from "../../shared/validate.js";
 const newPickupToken = () => randomBytes(16).toString("hex");
 
 const findActive = async (slug) => {
-  const restaurant = await Restaurant.findOne({ slug: String(slug).toLowerCase(), status: "active" }).select("pickupEnabled").lean();
+  const restaurant = await Restaurant.findOne({ slug: String(slug).toLowerCase(), status: "active" }).select("pickupEnabled onlinePickupPaused").lean();
   if (!restaurant) throw new AppError("NOT_FOUND", "Not found", 404);
   return restaurant;
 };
@@ -58,6 +58,7 @@ const hold = async (ctx, { clientOrderId, guestName, items }) => {
 const REFUSALS = {
   PICKUP_DISABLED: "This restaurant does not take pickup orders",
   ONLINE_PAYMENT_UNAVAILABLE: "This restaurant cannot take online payments right now",
+  ONLINE_PICKUP_PAUSED: "This restaurant has paused online orders for now",
 };
 const refusal = (reason) => new AppError(reason, REFUSALS[reason]);
 const unavailable = () => refusal("ONLINE_PAYMENT_UNAVAILABLE");
@@ -170,13 +171,14 @@ const resumeStarted = async (ctx, clientOrderId) => {
 const whyUnavailable = async (restaurant) => {
   if (!restaurant.pickupEnabled) return "PICKUP_DISABLED";
   if (!process.env.GUEST_APP_URL || !(await canTakeOnlinePayments(restaurant._id))) return "ONLINE_PAYMENT_UNAVAILABLE";
+  if (restaurant.onlinePickupPaused) return "ONLINE_PICKUP_PAUSED";
   return null;
 };
 
 // The contract's PickupAvailability, for before the guest fills a cart.
 export const getPickupAvailability = async (slug) => {
   const reason = await whyUnavailable(await findActive(slug));
-  return { available: !reason, reason };
+  return { available: !reason, reason, nextOpensAt: null };
 };
 
 // Starts an online Pickup and has Stripe make its Checkout Session. The same

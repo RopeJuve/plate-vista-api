@@ -532,7 +532,7 @@ test("each refusal has its own reason, starts nothing, and shows before a cart i
   const p = await place();
   const settings = (change) => Restaurant.updateOne({ _id: p.restaurantId }, change);
   const available = async () => (await p.guest("get", "/pickup")).body;
-  assert.deepEqual(await available(), { available: true, reason: null });
+  assert.deepEqual(await available(), { available: true, reason: null, nextOpensAt: null });
 
   const refusals = [
     ["PICKUP_DISABLED", { pickupEnabled: false }, { pickupEnabled: true }],
@@ -542,14 +542,14 @@ test("each refusal has its own reason, starts nothing, and shows before a cart i
   ];
   for (const [code, off, on] of refusals) {
     await settings({ $set: off });
-    assert.deepEqual(await available(), { available: false, reason: code });
+    assert.deepEqual(await available(), { available: false, reason: code, nextOpensAt: null });
     const res = await p.start();
     assert.deepEqual([res.status, res.body.code], [409, code], JSON.stringify(off));
     await settings({ $set: on });
   }
   for (const name of ["STRIPE_SECRET_KEY", "GUEST_APP_URL"]) {
     delete process.env[name];
-    assert.deepEqual(await available(), { available: false, reason: "ONLINE_PAYMENT_UNAVAILABLE" });
+    assert.deepEqual(await available(), { available: false, reason: "ONLINE_PAYMENT_UNAVAILABLE", nextOpensAt: null });
     assert.equal((await p.start()).body.code, "ONLINE_PAYMENT_UNAVAILABLE");
     process.env[name] = STRIPE_ENV[name];
   }

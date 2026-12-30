@@ -8,13 +8,14 @@ import { AppError } from "../../shared/errors.js";
 import { parseOrThrow } from "../../shared/validate.js";
 import { DEFAULT_TYPE, settingsChangeSchema } from "./settings.schemas.js";
 
-const FIELDS = "type tablesEnabled pickupEnabled";
+const FIELDS = "type tablesEnabled pickupEnabled onlinePickupPaused";
 
 // A restaurant stored before these fields existed is a Restaurant with tables.
 const serializeSettings = (restaurant) => ({
   type: restaurant.type ?? DEFAULT_TYPE,
   tablesEnabled: restaurant.tablesEnabled ?? true,
   pickupEnabled: restaurant.pickupEnabled ?? false,
+  onlinePickupPaused: restaurant.onlinePickupPaused ?? false,
 });
 
 const notFound = () => new AppError("NOT_FOUND", "Restaurant not found");

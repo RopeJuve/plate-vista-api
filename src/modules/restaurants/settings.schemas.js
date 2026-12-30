@@ -15,4 +15,5 @@ export const settingsChangeSchema = z.object({
   type: z.enum(RESTAURANT_TYPES, { error: "Type must be restaurant or imbiss" }).optional(),
   tablesEnabled: onOrOff,
   pickupEnabled: onOrOff,
+  onlinePickupPaused: onOrOff,
 });
