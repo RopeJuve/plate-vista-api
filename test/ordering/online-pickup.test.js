@@ -313,6 +313,7 @@ test("staff who know the ids of an unpaid online Pickup still find nothing", asy
     ["get", `/sessions/${sessionId}/receipt-token`],
     ["post", `/sessions/${sessionId}/close`, { unpaidReason: "gone" }],
     ["post", `/sessions/${sessionId}/payments`, { method: "CASH", clientPaymentId: randomUUID(), expectedTotalCents: 1450 }],
+    ["post", `/sessions/${sessionId}/refunds`, { reason: "gone", clientRefundId: randomUUID() }],
     ["post", `/sessions/${sessionId}/online-payment`],
     ["post", `/sessions/${sessionId}/online-payment/cancel`],
     ["post", `/sessions/${sessionId}/card-reader-payment`, { readerId: String(_id), expectedTotalCents: 1450 }],

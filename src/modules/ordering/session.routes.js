@@ -6,6 +6,7 @@ import { closeSession } from "./session.service.js";
 import { getSessionBill } from "./order.service.js";
 import { assertNotHidden } from "./pickup.service.js";
 import { recordPayment } from "../payments/payment.service.js";
+import { listBillRefunds, refundPickup } from "../payments/refund.service.js";
 import { getReceiptTokenForSession } from "../payments/receipt.service.js";
 import { receiptTokenLimiter } from "../../shared/rateLimiters.js";
 import { closeSessionSchema } from "../payments/payment.schemas.js";
@@ -50,7 +51,8 @@ sessionRouter.get(
     const payPanel = await payPanelOf(req.tenant.restaurantId, req.params.id, bill, {
       staff: req.user.role !== "guest",
     });
-    res.status(200).json({ ...bill, canPayOnline, ...payPanel });
+    const refunds = await listBillRefunds(req.tenant.restaurantId, req.params.id, { guest: req.user.role === "guest" });
+    res.status(200).json({ ...bill, refunds, canPayOnline, ...payPanel });
   })
 );
 
@@ -166,6 +168,19 @@ const staffCtx = (req) => ({
   requestId: req.id,
   actor: { type: "employee", id: req.user.id, position: req.user.position },
 });
+
+// An owner or admin gives the money of a paid Pickup back (ADR-0012).
+sessionRouter.post(
+  "/:id/refunds",
+  requireAuth,
+  requireRole("admin"),
+  requireTenant,
+  checkSession,
+  asyncRoute(async (req, res) => {
+    const { refund, replayed } = await refundPickup(staffCtx(req), req.params.id, req.body);
+    res.status(replayed ? 200 : 201).json(refund);
+  })
+);
 
 // Any staff member sends the bill's total to a card reader (ADR-0008). Only
 // Stripe's webhook records the Payment.

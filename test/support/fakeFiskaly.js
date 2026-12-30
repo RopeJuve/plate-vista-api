@@ -40,6 +40,39 @@ const parserErrors = (schema) =>
       .map((field) => `line_items.${i}.${field}: Invalid type. Expected: string, given: ${typeof item[field] === "number" ? "integer" : typeof item[field]}`)
   );
 
+// What it refuses about a receipt. The amounts are strings with two decimals,
+// negative for a refund, and both lists add up to the same. A refund is a
+// finished RECEIPT with negative values: CANCELLATION is only for a
+// transaction that ends CANCELLED, and ANNULATION is not for a TSS. The real
+// API may be more lenient on some of these, never less as far as we know
+// (docs/adr/0012-a-refund-is-its-own-signed-record.md, "Not confirmed").
+const AMOUNT = /^(?!-0+\.00$)-?\d+\.\d{2}$/;
+const VAT_RATES = ["NORMAL", "REDUCED_1", "SPECIAL_RATE_1", "SPECIAL_RATE_2", "NULL"];
+const PAYMENT_TYPES = ["CASH", "NON_CASH"];
+const inCents = (amount) => Math.round(Number(amount) * 100);
+const receiptErrors = (schema, state) => {
+  const receipt = schema?.standard_v1?.receipt;
+  if (!receipt) return [];
+  const errors = [];
+  if (receipt.receipt_type === "ANNULATION" || (receipt.receipt_type === "CANCELLATION" && state !== "CANCELLED")) {
+    errors.push(`receipt_type: ${receipt.receipt_type} is not allowed for a ${state} transaction`);
+  }
+  const check = (list, kind, allowed) =>
+    (receipt[list] || []).forEach((entry, i) => {
+      if (!allowed.includes(entry[kind])) errors.push(`${list}.${i}.${kind}: unknown value ${entry[kind]}`);
+      if (typeof entry.amount !== "string" || !AMOUNT.test(entry.amount)) {
+        errors.push(`${list}.${i}.amount: Does not match the amount pattern: ${JSON.stringify(entry.amount)}`);
+      }
+    });
+  check("amounts_per_vat_rate", "vat_rate", VAT_RATES);
+  check("amounts_per_payment_type", "payment_type", PAYMENT_TYPES);
+  const total = (list) => (receipt[list] || []).reduce((sum, { amount }) => sum + inCents(amount), 0);
+  if (errors.length === 0 && total("amounts_per_vat_rate") !== total("amounts_per_payment_type")) {
+    errors.push("the amounts per VAT rate and per payment type do not add up to the same total");
+  }
+  return errors;
+};
+
 const TX_OPS = { ACTIVE: "startTx", FINISHED: "finishTx", CANCELLED: "cancelTx" };
 
 export const createFakeFiskaly = ({
@@ -182,7 +215,7 @@ export const createFakeFiskaly = ({
       const revision = Number(url.searchParams.get("tx_revision"));
       const existing = tss.transactions.get(txId);
       const timestamp = Math.floor(now() / 1000);
-      const errors = parserErrors(body.schema);
+      const errors = [...parserErrors(body.schema), ...receiptErrors(body.schema, body.state)];
       if (errors.length) return fail(400, "E_PARSER", `error parsing request body:\n${errors.join("\n")}\n`);
       if (body.state === "ACTIVE" && !existing) {
         if (revision !== 1) return fail(400, "E_TX_REVISION", "First revision must be 1");
