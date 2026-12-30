@@ -17,6 +17,7 @@ This release is **2.6**. Clients connect with `/ws?v=2`. A missing `v` defaults 
 - Pausing online Pickups and Opening Hours (#160) stop only `POST /r/:slug/pickups`. No message, event or error changes: `order.create`, for a table or a counter Pickup, works while paused and outside Opening Hours.
 - Refunds of a paid Pickup (#161, see [Pickups](#pickups) and [`docs/payments-contract.md`](../../docs/payments-contract.md) → Refunds). An order's items gain `refundedQuantity`, `Session` gains `refundedCents`. New events: `bill.refunded` (staff room and the session's room) and `refund.updated` (staff room only).
 - Refunds of a Pickup paid online or on a card reader (#162): the `refund` of `refund.updated` can be `pending` or `failed`, and gains `pendingReason` and `failure`. No new event.
+- After the review of #152: `order.create` with `pickup` can also fail with `PICKUP_UNAVAILABLE` and `BILL_EMPTY`, and `order.update` of a held order with `BILL_EMPTY`; a Refund's `signature` can have `waitsFor`; `recentlyClosed` has up to 50 tables and 50 Pickups. No new message or event.
 
 ### 2.7 (being built, #92–#96)
 

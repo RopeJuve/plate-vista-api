@@ -9,7 +9,7 @@ A Pickup is an order collected at the counter, with no table. We store it as the
 
 ## Consequences
 
-- The rule of one open session per table covers only sessions that have a table; otherwise a restaurant's second open Pickup would collide with its first. The old index counts every session without a table as the same table, so `npm run migrate:session-table-index` must have replaced it before pickup is switched on for any restaurant.
+- The rule of one open session per table covers only sessions that have a table; otherwise a restaurant's second open Pickup would collide with its first. The old index counts every session without a table as the same table, so `npm run migrate:session-table-index` must have replaced it before pickup is switched on for any restaurant. While the old index exists no Pickup can be started (`PICKUP_UNAVAILABLE`). The servers only look for it and never drop it: an older version may still run and rely on it.
 - Code that needs a table must cope with there being none: `tableId` and `tableNumber` are `null`, and a Receipt has no `tableNumber`.
 - Sessions saved before `kind` existed read as `table`; nothing is backfilled.
 - Clients tell the two apart by `kind`, not by a missing table.
