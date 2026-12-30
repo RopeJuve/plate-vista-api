@@ -1,7 +1,7 @@
 import mongoose from "mongoose";
 import TableSession, { PAYMENT_IN_PROGRESS_KIND, PICKUP_CHANNEL, SESSION_KIND } from "../ordering/session.model.js";
 import { cancelHeldOrder } from "../ordering/pickup.service.js";
-import { expireOnlinePaymentCheckout } from "../payouts/stripe.js";
+import { expireOnlinePaymentCheckout, hasOnlinePaymentFailed } from "../payouts/stripe.js";
 import { isRefunded } from "./latePayment.service.js";
 import { reconcileOnlinePayment } from "./onlinePayment.service.js";
 import { stripeAccountOf } from "./stripeContext.js";
@@ -63,7 +63,8 @@ const END_ATTEMPTS = 4;
 
 // Ends the online payment an online Pickup waits for. `onlyIf(attempt)` leaves
 // an attempt alone that is not the one meant; `paymentFailed` says Stripe
-// reported that its delayed payment failed. Returns a PICKUP_END, or null when
+// reported that its delayed payment failed; without that, the payment's own
+// state is read, as that report may never arrive. Returns a PICKUP_END, or null when
 // there is no such Pickup or `onlyIf` left it alone. Stripe failures throw and
 // change nothing.
 export const endOnlinePickup = async (ctx, sessionId, { onlyIf = () => true, paymentFailed = false } = {}) => {
@@ -87,12 +88,11 @@ export const endOnlinePickup = async (ctx, sessionId, { onlyIf = () => true, pay
       continue;
     }
     // Without a Checkout Session on the bill nobody was ever sent to one.
-    const outcome = checkoutSessionId
-      ? await expireOnlinePaymentCheckout({ stripeAccountId: await stripeAccountOf(ctx.restaurantId), checkoutSessionId })
-      : "expired";
+    const checkout = { stripeAccountId: await stripeAccountOf(ctx.restaurantId), checkoutSessionId };
+    const outcome = checkoutSessionId ? await expireOnlinePaymentCheckout(checkout) : "expired";
     if (outcome === "complete") {
       if (await reconcileOnlinePayment(ctx.restaurantId, sessionId)) continue;
-      if (!paymentFailed) {
+      if (!paymentFailed && !(await hasOnlinePaymentFailed(checkout))) {
         processing = attempt.attemptId;
         continue;
       }

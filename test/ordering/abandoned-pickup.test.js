@@ -472,6 +472,57 @@ test("a delayed payment that fails closes the Pickup", async () => {
   await isInvisible(p);
 });
 
+for (const [who, end] of [
+  ["the sweep", async () => sweepIn(32)],
+  ["the guest cancelling", async (p, pickup) => assert.deepEqual((await p.cancel(pickup.pickupToken)).body, NOTHING_ORDERED)],
+]) {
+  test(`a delayed payment whose failure Stripe never told us about is found by ${who}`, async () => {
+    const p = await place();
+    const pickup = await begin(p);
+    stripe.processCheckoutSession(pickup.checkoutId);
+    await told(p, pickup.checkoutId, "completed");
+    stripe.failDelayedPayment(pickup.checkoutId);
+    await end(p, pickup);
+    await isOver(pickup);
+    assert.equal((await p.status(pickup.pickupToken)).status, "abandoned");
+    await isInvisible(p);
+  });
+}
+
+test("a payment Stripe can still complete is never called failed, whatever its state", async () => {
+  const p = await place();
+  const pickup = await begin(p);
+  stripe.processCheckoutSession(pickup.checkoutId);
+  for (const status of ["processing", "requires_action", "requires_confirmation", "requires_capture", "a_status_of_the_future"]) {
+    stripe.changeCheckoutIntent(pickup.checkoutId, { status });
+    await sweepIn(32);
+    const cancelled = await p.cancel(pickup.pickupToken);
+    assert.deepEqual([cancelled.status, cancelled.body.code], [409, "BILL_PAYING_ONLINE"], status);
+    assert.equal((await p.status(pickup.pickupToken)).status, "awaiting_payment", status);
+  }
+  await pay(p, pickup.url);
+  await isReleased(p);
+});
+
+test("when Stripe cannot say whether a delayed payment failed, the Pickup waits", async () => {
+  const p = await place();
+  const pickup = await begin(p);
+  stripe.processCheckoutSession(pickup.checkoutId);
+  stripe.failDelayedPayment(pickup.checkoutId);
+  const { retrieve } = stripe.checkout.sessions;
+  stripe.checkout.sessions.retrieve = async (id, params, options) => {
+    if (params?.expand) throw Object.assign(new Error("down"), { type: "StripeAPIError" });
+    return retrieve(id, params, options);
+  };
+  const failed = await p.cancel(pickup.pickupToken);
+  assert.deepEqual([failed.status, failed.body.code], [502, "PAYMENT_PROVIDER_ERROR"]);
+  await sweepIn(32);
+  assert.equal((await p.status(pickup.pickupToken)).status, "awaiting_payment");
+  stripe.checkout.sessions.retrieve = retrieve;
+  await sweepIn(32);
+  assert.equal((await p.status(pickup.pickupToken)).status, "abandoned");
+});
+
 test("money that arrives after the Pickup closed is given back once, listed for the owner, and never releases the order", async () => {
   const p = await place();
   const pickup = await begin(p);

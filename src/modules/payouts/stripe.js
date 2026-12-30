@@ -163,6 +163,26 @@ export const createOnlinePaymentCheckout = async ({
 export const retrieveOnlinePaymentCheckout = ({ stripeAccountId, checkoutSessionId }) =>
   client().checkout.sessions.retrieve(checkoutSessionId, {}, { stripeAccount: stripeAccountId });
 
+// Whether the payment of a completed Checkout Session has failed for good. The
+// Checkout Session itself looks the same as while a delayed payment (a bank
+// debit) is processed, so its PaymentIntent is read: a failed payment puts it
+// back to `requires_payment_method`, or cancels it. Nobody can give a completed
+// Checkout Session another payment method, so neither can still succeed. Every
+// other status, also one we don't know, can.
+const FAILED_FOR_GOOD = ["requires_payment_method", "canceled"];
+export const hasOnlinePaymentFailed = async ({ stripeAccountId, checkoutSessionId }) => {
+  const checkout = await client().checkout.sessions.retrieve(
+    checkoutSessionId,
+    { expand: ["payment_intent"] },
+    { stripeAccount: stripeAccountId }
+  );
+  return (
+    checkout.status === "complete" &&
+    checkout.payment_status === "unpaid" &&
+    FAILED_FOR_GOOD.includes(checkout.payment_intent?.status)
+  );
+};
+
 const fromUnix = (seconds) => (Number.isFinite(seconds) ? new Date(seconds * 1000) : undefined);
 
 // What the guest's receipt shows about how they paid, from a Checkout Session
