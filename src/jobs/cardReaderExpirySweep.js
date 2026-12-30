@@ -1,4 +1,4 @@
-import { captureException, logger } from "../shared/logger.js";
+import { createSweep } from "./createSweep.js";
 import { expireCardReaderPayments } from "../modules/payments/cardReaderPaymentEnd.js";
 
 // Every 15 s, ends the card reader payments nobody presented a card for by
@@ -10,38 +10,9 @@ export const createCardReaderExpirySweep = ({
   batchSize = 50,
   now = () => new Date(),
   expire = expireCardReaderPayments,
-} = {}) => {
-  let timer = null;
-  let running = null;
-
-  const runOnce = async () => {
-    if (running) return { skipped: true };
-    running = expire({ now: now(), limit: batchSize });
-    try {
-      return { skipped: false, ended: await running };
-    } finally {
-      running = null;
-    }
-  };
-
-  const tick = () => {
-    runOnce().catch((error) => {
-      logger.error({ err: error }, "card reader expiry sweep failed");
-      captureException(error);
-    });
-  };
-
-  return {
-    runOnce,
-    start() {
-      if (timer) return;
-      timer = setInterval(tick, intervalMs);
-      timer.unref?.();
-    },
-    async stop() {
-      if (timer) clearInterval(timer);
-      timer = null;
-      if (running) await running.catch(() => {});
-    },
-  };
-};
+} = {}) =>
+  createSweep({
+    name: "card reader expiry",
+    intervalMs,
+    run: async () => ({ ended: await expire({ now: now(), limit: batchSize }) }),
+  });

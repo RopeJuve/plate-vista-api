@@ -1,4 +1,4 @@
-import { captureException, logger } from "../shared/logger.js";
+import { createSweep } from "./createSweep.js";
 import { expireOnlinePickups } from "../modules/payments/onlinePickupEnd.js";
 
 // Every minute, ends the online Pickups nobody paid by their expiresAt: each
@@ -11,40 +11,14 @@ export const createOnlinePickupExpirySweep = ({
   now = () => new Date(),
   expire = expireOnlinePickups,
 } = {}) => {
-  let timer = null;
-  let running = null;
   let after = null;
-
-  const runOnce = async () => {
-    if (running) return { skipped: true };
-    running = expire({ now: now(), limit: batchSize, after });
-    try {
-      const { ended, next } = await running;
+  return createSweep({
+    name: "online Pickup expiry",
+    intervalMs,
+    run: async () => {
+      const { ended, next } = await expire({ now: now(), limit: batchSize, after });
       after = next;
-      return { skipped: false, ended };
-    } finally {
-      running = null;
-    }
-  };
-
-  const tick = () => {
-    runOnce().catch((error) => {
-      logger.error({ err: error }, "online Pickup expiry sweep failed");
-      captureException(error);
-    });
-  };
-
-  return {
-    runOnce,
-    start() {
-      if (timer) return;
-      timer = setInterval(tick, intervalMs);
-      timer.unref?.();
+      return { ended };
     },
-    async stop() {
-      if (timer) clearInterval(timer);
-      timer = null;
-      if (running) await running.catch(() => {});
-    },
-  };
+  });
 };
