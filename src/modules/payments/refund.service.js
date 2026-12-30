@@ -39,8 +39,8 @@ const unavailable = (reason, message) => new AppError("REFUND_UNAVAILABLE", mess
 // effect. One that failed before that gave them back.
 const HAS_ITS_LINES = Object.freeze({ $or: [{ status: { $ne: REFUND_STATUS.FAILED } }, TOOK_EFFECT] });
 
-// The paid lines that no Refund has taken yet.
-const linesLeft = async (payment, mongoSession = null) => {
+// The paid lines, one per item, with what no Refund has taken yet.
+const withQuantityLeft = async (payment, mongoSession = null) => {
   const refunds = await Refund.find({ restaurantId: payment.restaurantId, paymentId: payment._id, ...HAS_ITS_LINES })
     .session(mongoSession)
     .lean();
@@ -48,21 +48,50 @@ const linesLeft = async (payment, mongoSession = null) => {
   for (const { productId, quantity } of refunds.flatMap((refund) => refund.lines)) {
     taken.set(String(productId), (taken.get(String(productId)) || 0) + quantity);
   }
-  return (await paidLinesOf(payment))
-    .map(({ productId, title, quantity, unitPriceCents, vatRate }) => {
-      const left = quantity - (taken.get(String(productId)) || 0);
-      return { productId, title, quantity: left, unitPriceCents, lineTotalCents: left * unitPriceCents, vatRate };
-    })
-    .filter((line) => line.quantity > 0);
+  return (await paidLinesOf(payment)).map(({ productId, title, quantity, unitPriceCents, vatRate }) => {
+    const left = quantity - (taken.get(String(productId)) || 0);
+    return { productId, title, quantity: left, unitPriceCents, lineTotalCents: left * unitPriceCents, vatRate };
+  });
+};
+
+const linesLeft = async (payment, mongoSession) =>
+  (await withQuantityLeft(payment, mongoSession)).filter((line) => line.quantity > 0);
+
+const sumOf = (lines) => lines.reduce((sum, line) => sum + line.lineTotalCents, 0);
+
+// The lines for a new Refund: `asked` ({ productId, quantity } each), or
+// everything that is left. Less left than asked for refuses all of it, so the
+// owner never gives back something else than they chose.
+const linesToRefund = (paid, asked) => {
+  const left = paid.filter((line) => line.quantity > 0);
+  if (left.length === 0) throw new AppError("NOTHING_TO_REFUND", "Everything on this bill is refunded already, or being refunded");
+  if (!asked) return left;
+  const chosen = asked.map(({ productId, quantity }) => {
+    const line = paid.find((entry) => String(entry.productId) === productId);
+    if (!line) {
+      throw new AppError("VALIDATION", "lines names an item that is not on this bill", 400, {
+        fields: { lines: "names an item that is not on this bill" },
+      });
+    }
+    return { line, quantity };
+  });
+  const short = chosen.filter(({ line, quantity }) => quantity > line.quantity);
+  if (short.length > 0) {
+    throw new AppError("NOTHING_TO_REFUND", "Less is left to refund of these items than was asked for", undefined, {
+      lines: short.map(({ line }) => ({ productId: String(line.productId), quantityLeft: line.quantity })),
+    });
+  }
+  return chosen.map(({ line, quantity }) => ({ ...line, quantity, lineTotalCents: quantity * line.unitPriceCents }));
 };
 
 const areAllLeft = (lines, left) =>
   lines.every((line) => left.some(({ productId, quantity }) => String(productId) === String(line.productId) && quantity >= line.quantity));
 
-// Saves a `pending` Refund of everything that is left, which reserves it. It
+// Saves a `pending` Refund of the asked lines, or of everything that is left,
+// which reserves them. It
 // writes the session first, so two at the same moment conflict and the later
 // one sees what the first one took.
-const reserveRefund = async (ctx, sessionId, { reason, clientRefundId }, mongoSession) => {
+const reserveRefund = async (ctx, sessionId, { reason, clientRefundId, lines: asked }, mongoSession) => {
   const { restaurantId } = ctx;
   await touchSession(restaurantId, sessionId, mongoSession);
   const session = await findSession(restaurantId, sessionId, mongoSession);
@@ -76,8 +105,9 @@ const reserveRefund = async (ctx, sessionId, { reason, clientRefundId }, mongoSe
     }
     assertRefundsConfigured();
   }
-  const lines = await linesLeft(payment, mongoSession);
-  if (lines.length === 0) throw new AppError("NOTHING_TO_REFUND", "Everything on this bill is refunded already, or being refunded");
+  const lines = linesToRefund(await withQuantityLeft(payment, mongoSession), asked);
+  const amountCents = sumOf(lines);
+  if (amountCents === 0) throw new AppError("NOTHING_TO_REFUND", "These items were free: there is no money to give back");
   const [refund] = await Refund.create(
     [
       {
@@ -87,7 +117,7 @@ const reserveRefund = async (ctx, sessionId, { reason, clientRefundId }, mongoSe
         clientRefundId,
         method: payment.method,
         lines,
-        amountCents: lines.reduce((sum, line) => sum + line.lineTotalCents, 0),
+        amountCents,
         reason,
         refundedBy: ctx.actor?.id,
         ...(byHand ? {} : { stripe: { attempt: 1, nextCheckAt: firstCheckAt() } }),
@@ -104,7 +134,8 @@ const settled = async ({ restaurantId }, refundId) => {
   return Refund.findOne({ _id: refundId, restaurantId }).lean();
 };
 
-// Refunds everything of a paid Pickup that is not refunded yet. Returns
+// Refunds the items of a paid Pickup that `input.lines` names, or everything
+// that is not refunded yet. Returns
 // { refund, replayed }; a replay is the Refund an earlier request with the same
 // clientRefundId made.
 export const refundPickup = async (ctx, sessionId, input) => {
