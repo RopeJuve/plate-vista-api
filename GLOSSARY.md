@@ -91,7 +91,7 @@ Settling a bill, in cash, by card on a card reader or at a card terminal, or onl
 _Avoid_: Checkout (in product language), transaction (a transaction is the till's record)
 
 **Refund**:
-Money given back on a payment, for items of a paid pickup, recorded by the owner or an admin with a reason. It is a record of its own with its own TSE signature and receipt; the payment and its receipt stay as they were. Its amount comes from what was paid, never typed in. Refunded items no longer count as sold, and those not handed over yet are not made. Cash and card terminal refunds are recorded after staff gave the money back. A table's bill has none.
+Money given back on a payment, for items of a paid pickup, recorded by the owner or an admin with a reason. It is a record of its own with its own TSE signature and receipt; the payment and its receipt stay as they were. Its amount comes from what was paid, never typed in. Refunded items no longer count as sold, and those not handed over yet are not made. Cash and card terminal refunds are recorded after staff gave the money back; the payment provider sends card reader and online ones back to the card. A refund takes effect only once the money is on its way: until then it is pending, or it failed and can be retried. One that fails after it took effect stays in effect, since the guest is still owed the money. A table's bill has none.
 _Avoid_: Late payment (never became a payment, and goes back by itself), cancellation, storno (in English copy), chargeback
 
 **Card Reader**:
