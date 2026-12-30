@@ -1,4 +1,5 @@
-import rateLimit, { ipKeyGenerator } from "express-rate-limit";
+import rateLimit, { ipKeyGenerator, MemoryStore } from "express-rate-limit";
+import { AppError } from "./errors.js";
 
 // Applied to login and registration endpoints to slow down credential
 // stuffing / brute-force and registration-spam attempts.
@@ -46,3 +47,21 @@ export const receiptTokenLimiter = rateLimit({
   legacyHeaders: false,
   message: { code: "RATE_LIMITED", message: "Too many requests, please try again later" },
 });
+
+// Guards starting online Pickups (POST /r/:slug/pickups) against floods of fake
+// checkouts. Per client and restaurant: 30 leaves room for several guests on
+// one Wi-Fi, and nobody can use up another client's or restaurant's allowance.
+// Called rather than mounted: only the service knows whether a request starts
+// a new checkout or repeats one, and repeats must neither count nor be refused.
+const PICKUP_CHECKOUT_LIMIT = 30;
+const pickupCheckouts = new MemoryStore();
+pickupCheckouts.init({ windowMs: 15 * 60 * 1000 });
+
+// Counts one new checkout. Throws RATE_LIMITED when there are too many.
+export const countPickupCheckout = async ({ clientIp, restaurantId }) => {
+  const { totalHits, resetTime } = await pickupCheckouts.increment(`${ipKeyGenerator(clientIp)}:${restaurantId}`);
+  if (totalHits <= PICKUP_CHECKOUT_LIMIT) return;
+  throw new AppError("RATE_LIMITED", "Too many orders were started from here, please try again later", undefined, {
+    retryAfterMs: Math.max(0, resetTime.getTime() - Date.now()),
+  });
+};

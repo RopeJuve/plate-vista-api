@@ -403,3 +403,65 @@ test("paused is said before closed", async (t) => {
   await settingsAre(p, { onlinePickupPaused: true });
   assert.deepEqual(await availability(p), { available: false, reason: "ONLINE_PICKUP_PAUSED", nextOpensAt: null });
 });
+
+const LIMIT = 30;
+
+// `client` is the X-Forwarded-For the app receives; the proxy adds the last address.
+const startFrom = (p, client, body) => p.start(body).set("X-Forwarded-For", client);
+
+// Starts `count` new checkouts and expects every one to be let through.
+const startMany = async (p, client, count) => {
+  for (let i = 0; i < count; i += 1) {
+    const started = await startFrom(p, client);
+    assert.equal(started.status, 201, `checkout ${i + 1}: ${JSON.stringify(started.body)}`);
+  }
+};
+
+test("too many checkouts from one client are refused, for that client at that restaurant only", async (t) => {
+  const p = await placeAt(t, "2027-01-13T12:00:00Z");
+  const other = await place();
+  const clientOrderId = randomUUID();
+  const first = await startFrom(p, "203.0.113.1", { clientOrderId });
+  assert.equal(first.status, 201);
+  await startMany(p, "203.0.113.1", LIMIT - 1);
+  const made = stripe.checkoutSessionsCreated();
+
+  // Neither an address the client made up nor another spelling of the slug helps.
+  const again = { clientOrderId: randomUUID() };
+  for (const refused of [
+    await startFrom(p, "203.0.113.1", again),
+    await startFrom(p, "198.51.100.7, 203.0.113.1"),
+    await request(app)
+      .post(`/api/v1/r/${p.slug.toUpperCase()}/pickups`)
+      .set("X-Forwarded-For", "203.0.113.1")
+      .send({ clientOrderId: randomUUID(), guestName: "Ada", items: p.pizzaAndBeer }),
+  ]) {
+    assert.deepEqual([refused.status, refused.body.code], [429, "RATE_LIMITED"]);
+    const { retryAfterMs } = refused.body.details;
+    assert.ok(retryAfterMs > 0 && retryAfterMs <= 15 * 60_000, String(retryAfterMs));
+  }
+  assert.equal(stripe.checkoutSessionsCreated(), made);
+
+  assert.equal((await startFrom(p, "203.0.113.2")).status, 201);
+  assert.equal((await startFrom(other, "203.0.113.1")).status, 201);
+  // A checkout they already have is still theirs.
+  const repeat = await startFrom(p, "203.0.113.1", { clientOrderId });
+  assert.deepEqual([repeat.status, repeat.body], [200, first.body]);
+
+  t.mock.timers.tick(15 * 60_000);
+  assert.equal((await startFrom(p, "203.0.113.1", again)).status, 201);
+});
+
+test("only new checkouts count: repeats, also at the same moment, and refused ones do not", async () => {
+  const p = await place();
+  const clientOrderId = randomUUID();
+  const sameMoment = await Promise.all(Array.from({ length: 5 }, () => startFrom(p, "203.0.113.9", { clientOrderId })));
+  assert.deepEqual(sameMoment.map(({ status }) => status).sort(), [200, 200, 200, 200, 201]);
+  for (let i = 0; i < LIMIT; i += 1) {
+    assert.equal((await startFrom(p, "203.0.113.9", { clientOrderId })).status, 200);
+    assert.equal((await startFrom(p, "203.0.113.9", { items: [] })).status, 400);
+    assert.equal((await startFrom(p, "203.0.113.9", { items: [{ productId: randomUUID().replaceAll("-", "").slice(0, 24), quantity: 1 }] })).status, 409);
+  }
+  await startMany(p, "203.0.113.9", LIMIT - 1);
+  assert.equal((await startFrom(p, "203.0.113.9")).status, 429);
+});

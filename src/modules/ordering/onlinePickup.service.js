@@ -21,6 +21,7 @@ import {
   stripeStillTakes,
 } from "../payments/onlinePayment.service.js";
 import { AppError, duplicateKeyOn } from "../../shared/errors.js";
+import { countPickupCheckout } from "../../shared/rateLimiters.js";
 import { captureException, logger } from "../../shared/logger.js";
 import { parseOrThrow } from "../../shared/validate.js";
 
@@ -39,6 +40,7 @@ const findActive = async (slug) => {
 // frozen from the start, all or nothing. Returns the session.
 const hold = async (ctx, { clientOrderId, guestName, items }) => {
   const mongoSession = await mongoose.startSession();
+  let counted;
   try {
     return await mongoSession.withTransaction(async () => {
       const priced = await priceItems(ctx.restaurantId, items, mongoSession, { missingIsOutOfStock: true });
@@ -52,6 +54,9 @@ const hold = async (ctx, { clientOrderId, guestName, items }) => {
         mongoSession,
       });
       await saveHeldOrder({ restaurantId: ctx.restaurantId, sessionId: session._id, clientOrderId, priced, mongoSession });
+      // Last, so that a refused order or a clientOrderId already in use does not
+      // count, and once, also when the transaction runs again.
+      await (counted ??= countPickupCheckout(ctx));
       return session.toObject();
     });
   } finally {
@@ -193,10 +198,10 @@ export const getPickupAvailability = async (slug) => {
 // Starts an online Pickup and has Stripe make its Checkout Session. The same
 // clientOrderId again finds the same Pickup, whatever became of the first
 // request. Returns { checkout, replayed }: the contract's PickupCheckout.
-export const startOnlinePickup = async (slug, input, { requestId } = {}) => {
+export const startOnlinePickup = async (slug, input, { requestId, clientIp } = {}) => {
   const payload = parseOrThrow(startOnlinePickupSchema, input ?? {});
   const restaurant = await findActive(slug);
-  const ctx = { restaurantId: restaurant._id, requestId };
+  const ctx = { restaurantId: restaurant._id, requestId, clientIp };
   const replay = async () => ({ checkout: await resumeStarted(ctx, payload.clientOrderId), replayed: true });
 
   if (await findStarted(ctx, payload.clientOrderId)) return replay();
