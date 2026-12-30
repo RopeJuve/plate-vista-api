@@ -219,3 +219,36 @@ test("getTx reads a transaction's state and revision and returns null on 404", a
   assert.ok(error instanceof FiskalyError);
   assert.equal(error.status, 500);
 });
+
+test("the fake refuses receipts the real API is known or expected to refuse", async () => {
+  const { client } = setup();
+  const { tssId, clientId } = await activate(client);
+  const receipt = (fields = {}, amount = "-12.50") => ({
+    standard_v1: {
+      receipt: {
+        receipt_type: "RECEIPT",
+        amounts_per_vat_rate: [{ vat_rate: "NORMAL", amount }],
+        amounts_per_payment_type: [{ payment_type: "CASH", amount }],
+        ...fields,
+      },
+    },
+  });
+  const finish = async (schema) => {
+    const txId = randomUUID();
+    await client.startTx(tssId, txId, { clientId });
+    return client.finishTx(tssId, txId, { clientId, schema });
+  };
+  for (const amount of ["-12.50", "-0.50", "0.00", "12.50"]) assert.equal((await finish(receipt({}, amount))).state, "FINISHED");
+  for (const schema of [
+    receipt({}, -12.5),
+    receipt({}, "-12.5"),
+    receipt({}, "--0.50"),
+    receipt({}, "-0.00"),
+    receipt({ receipt_type: "CANCELLATION" }),
+    receipt({ receipt_type: "ANNULATION" }),
+    receipt({ amounts_per_payment_type: [{ payment_type: "CASH", amount: "12.50" }] }),
+    receipt({ amounts_per_vat_rate: [{ vat_rate: "7", amount: "-12.50" }] }),
+  ]) {
+    await assert.rejects(finish(schema), (error) => error.status === 400 && error.code === "E_PARSER");
+  }
+});

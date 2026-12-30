@@ -67,6 +67,8 @@ const sessionSchema = new Schema(
           businessDay: { type: String },
           // The online guest's only key to this Pickup, unguessable; never shown to staff.
           token: { type: String },
+          // What its Refunds that are done gave back.
+          refundedCents: { type: Number },
         },
         { _id: false }
       ),
