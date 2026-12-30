@@ -683,7 +683,11 @@ export const getBillLines = async (restaurantId, sessionId) => {
   const orders = await Order.findOnBill(restaurantId, sessionId)
     .sort({ createdAt: 1, _id: 1 })
     .lean();
-  return orders.flatMap((order) =>
+  return billLinesOf(orders);
+};
+
+export const billLinesOf = (orders) =>
+  orders.flatMap((order) =>
     linesOnActiveTickets(order.items, ticketsOf(order)).map((line) => ({
       orderedAt: order.createdAt,
       productId: String(line.productId),
@@ -694,7 +698,6 @@ export const getBillLines = async (restaurantId, sessionId) => {
       vatRate: line.vatRate || defaultVatRate(stationOf(line)),
     }))
   );
-};
 
 // Orders as the order history shows them: each with what its bill is for.
 const withBillLabels = async (restaurantId, orders) => {

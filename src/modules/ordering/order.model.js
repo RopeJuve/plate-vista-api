@@ -10,6 +10,8 @@ const lineItemSchema = new Schema(
     unitPriceCents: { type: Number, required: true },
     quantity: { type: Number, required: true, min: 1 },
     lineTotalCents: { type: Number, required: true },
+    // How many of `quantity` were refunded after the bill was paid (ADR-0012).
+    refundedQuantity: { type: Number, min: 0 },
     notes: { type: String, default: "" },
     status: { type: String, default: "pending" },
     station: { type: String, enum: ["kitchen", "bar"], default: "kitchen" },
@@ -63,7 +65,8 @@ const orderTseSchema = new Schema(
     txNumber: { type: Number },
     signatureCounter: { type: Number },
     timeEnd: { type: Date },
-    // What the Bestellung records, fixed when its transaction is started.
+    // What the Bestellung records, fixed when its transaction is started, or
+    // before that when the order is refunded first.
     lines: { type: [signedLineSchema], default: undefined },
     lastError: { type: String },
     retryCount: { type: Number, default: 0 },
@@ -112,6 +115,8 @@ const orderSchema = new Schema(
     // is discarded stays held. Staff see it on its Pickup only: whatever reads
     // orders as placed ones leaves it out with NOT_HELD.
     held: { type: Boolean },
+    // Nothing of the order is left after Refunds: it no longer counts as sold.
+    refundedInFull: { type: Boolean },
     totalCents: { type: Number, required: true },
     // The slowest ticket that is not cancelled; kept in step with the tickets.
     status: { type: String, enum: ORDER_STATUSES, default: "pending" },

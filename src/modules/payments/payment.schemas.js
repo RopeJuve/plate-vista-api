@@ -16,6 +16,19 @@ export const recordPaymentSchema = z.object({
     .min(0, "expectedTotalCents must be >= 0"),
 });
 
+export const refundSchema = z.object({
+  reason: z
+    .string({ error: "reason is required" })
+    .trim()
+    .min(1, "reason is required")
+    .max(500, "reason must be at most 500 characters"),
+  clientRefundId: z
+    .string({ error: "clientRefundId is required" })
+    .trim()
+    .min(1, "clientRefundId is required")
+    .max(100, "clientRefundId must be at most 100 characters"),
+});
+
 export const closeSessionSchema = z.object({
   unpaidReason: z
     .string()
