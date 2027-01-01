@@ -17,6 +17,7 @@ This release is **2.6**. Clients connect with `/ws?v=2`. A missing `v` defaults 
 - Pausing online Pickups and Opening Hours (#160) stop only `POST /r/:slug/pickups`. No message, event or error changes: `order.create`, for a table or a counter Pickup, works while paused and outside Opening Hours.
 - Refunds of a paid Pickup (#161, see [Pickups](#pickups) and [`docs/payments-contract.md`](../../docs/payments-contract.md) → Refunds). An order's items gain `refundedQuantity`, `Session` gains `refundedCents`. New events: `bill.refunded` (staff room and the session's room) and `refund.updated` (staff room only).
 - Refunds of a Pickup paid online or on a card reader (#162): the `refund` of `refund.updated` can be `pending` or `failed`, and gains `pendingReason` and `failure`. No new event.
+- A socket ends with the access token it came from, and a staff socket when the account changes (#137, see [Lifetime](#lifetime)). Sockets opened with a ticket now close with `4001` too; before, they had no end. New close code: `1011`. No new message or event.
 - After the review of #152: `order.create` with `pickup` can also fail with `PICKUP_UNAVAILABLE` and `BILL_EMPTY`, and `order.update` of a held order with `BILL_EMPTY`; a Refund's `signature` can have `waitsFor`; `recentlyClosed` has up to 50 tables and 50 Pickups. No new message or event.
 
 ### 2.7 (being built, #92–#96)
@@ -75,7 +76,7 @@ GET /ws?v=2&ticket=<ws-jwt>
 GET /ws?v=2&token=<jwt>     # deprecated for one release; prefer ticket
 ```
 
-`POST /api/v1/ws-ticket` (authenticated) returns `{ "ticket": "<jwt>", "expiresIn": 60 }`. The caller must send an employee, owner or customer access token or a guest table token; a ticket is not accepted, there or on any other HTTP route. The ticket is a JWT with `typ: "ws"` and `purpose: "ws"`, the same other claims as the caller, and a 60 second expiry. `/ws?ticket=` accepts only tokens whose `purpose` is `"ws"`. A normal API JWT is rejected. A ticket older than 60 seconds is rejected at connect time; once connected, the socket stays open after the ticket expires.
+`POST /api/v1/ws-ticket` (authenticated) returns `{ "ticket": "<jwt>", "expiresIn": 60 }`. The caller must send an employee, owner or customer access token or a guest table token; a ticket is not accepted, there or on any other HTTP route. The ticket is a JWT with `typ: "ws"` and `purpose: "ws"`, the same other claims as the caller, `sourceExp` (when the caller's token expires), and a 60 second expiry. `/ws?ticket=` accepts only tokens whose `purpose` is `"ws"`. A normal API JWT is rejected. A ticket older than 60 seconds is rejected at connect time; once connected, the socket stays open after the ticket expires, until the caller's token does (see [Lifetime](#lifetime)).
 
 `?token=` still accepts an employee or guest API JWT while `ALLOW_LEGACY_WS_TOKEN` is not `false`. With `ALLOW_LEGACY_WS_TOKEN=false` it is closed with `4003`. Do not send long-lived tokens in the URL after clients move to tickets.
 
@@ -88,18 +89,32 @@ The server pings every 30 seconds. A socket that misses one pong is terminated o
 
 A socket with more than 1 MiB of unsent data (`MAX_BUFFERED_BYTES` in `rooms.js`) is terminated when the next event would be sent to it, and removed from all rooms. The client sees an abnormal close (`1006`) and should reconnect with backoff.
 
+### Lifetime
+
+A socket never outlives the access token it was opened with, directly (`?token=`) or through a ticket: 1 hour for staff, 4 hours for a guest, counted from when that token was issued. At that moment the server closes it with `4001`, also when the client is silent. Refreshing the access token does not extend an open socket: get a new ticket with the new token and connect again.
+
+A staff socket also ends when its account changes:
+
+- The employee is deleted: `4003`.
+- Their position changes: `4001`. The refreshed token has the new position.
+
+The same is checked when a staff socket connects, so a token from before the change gets the same close code right after the socket opens. If the check itself fails, the code is `1011`.
+
+From the moment the server closes a socket, it gets no more events and its messages are ignored without an ack. After reconnecting, load the board again: events sent meanwhile are not repeated.
+
 ## Close codes
 
 | Code | Meaning | Client action |
 |---|---|---|
 | `4000` | unsupported protocol version | stop; this client is too old or too new |
-| `4001` | token expired | refresh token / re-login |
-| `4003` | forbidden (bad token, wrong restaurant) | log out |
+| `4001` | token expired, or the employee's position changed | refresh token / re-login, then reconnect with a new ticket |
+| `4003` | forbidden (bad token, wrong restaurant, employee deleted) | log out |
 | `4004` | session closed | guest: show thank-you screen, don't reconnect |
 | `4008` | too many violations (3 rate-limit hits) | wait, then reconnect |
 | `1001` | server shutting down (SIGTERM) | reconnect with backoff |
 | `1008` | too many messages (more than 10 sent before the socket was admitted) | wait for the first ack or reply before sending more, then reconnect |
 | `1009` | message larger than 16 KB | shrink the payload and reconnect |
+| `1011` | the server could not check the staff account | reconnect with backoff |
 
 Closing a session sends `session.closed`, then closes the guest sockets of that session with `4004`. Staff sockets stay open.
 
@@ -398,4 +413,4 @@ Money on an order is integer cents (`unitPriceCents`, `lineTotalCents`, `totalCe
 
 ## Deployment
 
-Vercel serves this Express app and does not own sockets. Render runs `src/server.js`, which listens and attaches `/ws`. A Vercel-side change that must be live calls `POST {RENDER_INTERNAL_URL}/internal/emit` with header `x-internal-secret`. Requests without that secret get `401`.
+Vercel serves this Express app and does not own sockets. Render runs `src/server.js`, which listens and attaches `/ws`. A Vercel-side change that must be live calls `POST {RENDER_INTERNAL_URL}/internal/emit` with header `x-internal-secret`; deleting an employee or changing their position calls `/internal/close-employee-sockets` the same way. Requests without that secret get `401`.

@@ -7,6 +7,7 @@ import User from "./user.model.js";
 import {
   comparePassword,
   hashPassword,
+  positionOf,
   sanitizedUser,
   sanitizedUsers,
   generateTableToken,
@@ -19,6 +20,7 @@ import { anonymizeUser } from "../ordering/order.service.js";
 import { findByQrCode } from "../tables/table.service.js";
 import { announceSessionOpened, openOrJoinSessionWithRetry } from "../ordering/session.service.js";
 import { ensureDefaultCategories } from "../categories/category.service.js";
+import { ACCOUNT_CHANGES, closeEmployeeSockets } from "../../realtime/accountSockets.js";
 import { revokeRefreshTokensOf } from "./token.service.js";
 
 const registerSchema = z.object({
@@ -256,6 +258,14 @@ const loadActor = async (restaurantId, actorId) => {
   return actor;
 };
 
+// What happened to the account since this access token (or a ticket made from
+// it) was issued: one of ACCOUNT_CHANGES, or null while the token is right.
+export const findAccountChange = async ({ restaurantId, id, position }) => {
+  const employee = await Employee.findOne({ _id: id, restaurantId }).select("position role").lean();
+  if (!employee) return ACCOUNT_CHANGES.DELETED;
+  return positionOf(employee) === position ? null : ACCOUNT_CHANGES.POSITION_CHANGED;
+};
+
 const forbid = (message) => new AppError("FORBIDDEN", message);
 
 const assertCanGrant = (actor, role) => {
@@ -338,6 +348,9 @@ export const updateEmployee = async (restaurantId, actorId, id, input) => {
     throw isDuplicateKey(error) ? duplicateEmployee(error) : error;
   });
   if (!employee) throw new AppError("NOT_FOUND", "Not found", 404);
+  if (employee.position !== target.position) {
+    closeEmployeeSockets({ restaurantId, employeeId: employee._id, change: ACCOUNT_CHANGES.POSITION_CHANGED });
+  }
   if (data.password) await revokeRefreshTokensOf(employee);
   return sanitizedUser(employee);
 };
@@ -356,4 +369,5 @@ export const deleteEmployee = async (restaurantId, actorId, id) => {
     position: target.position,
   });
   if (!employee) throw new AppError("NOT_FOUND", "Not found", 404);
+  closeEmployeeSockets({ restaurantId, employeeId: employee._id, change: ACCOUNT_CHANGES.DELETED });
 };

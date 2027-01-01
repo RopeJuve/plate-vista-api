@@ -1,6 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import express from "express";
 import { z } from "zod";
+import { ACCOUNT_CHANGES, closeEmployeeSocketsLocal } from "../../realtime/accountSockets.js";
 import { deliverLocal } from "../../realtime/events.js";
 import { SIGN_KINDS, signLater } from "../tse/signing.service.js";
 import { readImportDraftLater } from "../menuImports/menuImport.service.js";
@@ -26,6 +27,13 @@ const signSchema = z.object({
 // Vercel's ping that an Import Draft waits to be read (ADR-0005, ADR-0009).
 const readMenuSchema = z.object({
   id: z.string().regex(/^[a-f\d]{24}$/i),
+});
+
+// Vercel's ping that an employee was deleted or changed position.
+const closeEmployeeSocketsSchema = z.object({
+  restaurantId: z.string().regex(/^[a-f\d]{24}$/i),
+  employeeId: z.string().regex(/^[a-f\d]{24}$/i),
+  change: z.enum(Object.values(ACCOUNT_CHANGES)),
 });
 
 const secretsMatch = (header) => {
@@ -55,6 +63,10 @@ const internalRoute = (schema, handle) => (req, res) => {
 const internalRouter = express.Router();
 
 internalRouter.post("/emit", internalRoute(emitSchema, deliverLocal));
+internalRouter.post(
+  "/close-employee-sockets",
+  internalRoute(closeEmployeeSocketsSchema, closeEmployeeSocketsLocal)
+);
 internalRouter.post("/sign", internalRoute(signSchema, signLater));
 internalRouter.post("/read-menu", internalRoute(readMenuSchema, ({ id }) => readImportDraftLater(id)));
 

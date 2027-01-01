@@ -11,10 +11,13 @@ export const comparePassword = async (password, hashedPassword) =>
 
 export const ACCESS_TOKEN_TTL_SECONDS = 60 * 60;
 
+// The position an employee's access token names.
+export const positionOf = (employee) => employee.position || employee.role;
+
 export const generateToken = (user) => {
   const isEmployee = Boolean(user.position) || user.role === "owner";
   const payload = isEmployee
-    ? { typ: "access", id: user._id, role: "employee", position: user.position || user.role }
+    ? { typ: "access", id: user._id, role: "employee", position: positionOf(user) }
     : { typ: "access", id: user._id, role: "user" };
   if (user.restaurantId) {
     payload.restaurantId = String(user.restaurantId);
@@ -37,12 +40,21 @@ export const tokenType = (payload) => {
   return payload?.role === "guest" ? "guest" : "access";
 };
 
+// The ticket itself only lives for the handshake; `sourceExp` is when the
+// token it was made from expires, which ends the socket.
 export const generateWsTicket = (claims) => {
   const { iat, exp, nbf, purpose, typ, ...rest } = claims || {};
-  return jwt.sign({ ...rest, typ: "ws", purpose: "ws" }, process.env.JWT_SECRET, {
+  return jwt.sign({ ...rest, typ: "ws", purpose: "ws", sourceExp: exp }, process.env.JWT_SECRET, {
     algorithm: "HS256",
     expiresIn: 60,
   });
+};
+
+// When a socket opened with this ticket or token has to end, in ms. A ticket
+// without `sourceExp` comes from a server still on the version before it.
+export const socketExpiresAt = (payload) => {
+  const exp = tokenType(payload) === "ws" ? payload.sourceExp : payload.exp;
+  return (exp ?? payload.iat + ACCESS_TOKEN_TTL_SECONDS) * 1000;
 };
 
 // Guest tokens are bound to a table session. Closing that session makes
