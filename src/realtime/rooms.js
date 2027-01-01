@@ -12,6 +12,10 @@ export const staffRoom = (restaurantId) => `r:${restaurantId}:staff`;
 export const sessionRoom = (restaurantId, sessionId) =>
   `r:${restaurantId}:session:${sessionId}`;
 
+// Every socket of one employee, to close them together. Nothing is sent to it,
+// so its name stays out of the `r:` prefix emitRestaurant sends to.
+export const employeeRoom = (restaurantId, employeeId) => `employee:${restaurantId}:${employeeId}`;
+
 export const join = (room, socket) => {
   let members = rooms.get(room);
   if (!members) {

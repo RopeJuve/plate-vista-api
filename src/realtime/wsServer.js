@@ -1,12 +1,14 @@
-import { WebSocketServer } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 import { parse as parseUrl } from "node:url";
-import { PICKUP_GUEST_ROLE, verifyToken } from "../shared/auth.js";
+import { PICKUP_GUEST_ROLE, socketExpiresAt, verifyToken } from "../shared/auth.js";
 import { AppError } from "../shared/errors.js";
 import { logger } from "../shared/logger.js";
-import { join, leaveAll, staffRoom, sessionRoom } from "./rooms.js";
+import { employeeRoom, join, leaveAll, staffRoom, sessionRoom } from "./rooms.js";
+import { ACCOUNT_CLOSE } from "./accountSockets.js";
 import { handleMessage, MAX_MESSAGES } from "./handlers.js";
 import { openWaiterCalls } from "./waiterCalls.js";
 import { assertLiveSession } from "../modules/ordering/session.service.js";
+import { findAccountChange } from "../modules/staff/staff.service.js";
 
 export const HEARTBEAT_INTERVAL_MS = 30_000;
 export const MAX_PAYLOAD_BYTES = 16 * 1024;
@@ -74,7 +76,30 @@ const authenticate = (query) => {
   if (!auth.restaurantId) {
     return { ok: false, code: 4003, reason: "forbidden" };
   }
+  if (socketExpiresAt(auth) <= Date.now()) {
+    return { ok: false, code: 4001, reason: "token expired" };
+  }
   return { ok: true, auth };
+};
+
+// Why this socket may not join its room, as a close code and reason; null when
+// it may. A token outlives the account or session it names, so look them up.
+const findRejection = async (auth) => {
+  const isStaff = auth.role === "employee";
+  try {
+    if (isStaff) {
+      const change = await findAccountChange(auth);
+      return change && ACCOUNT_CLOSE[change];
+    }
+    await assertLiveSession(auth.restaurantId, auth.sessionId);
+    return null;
+  } catch (error) {
+    logger.error({ err: error, restaurantId: auth.restaurantId }, "ws connection rejected");
+    // A failed lookup says nothing about the account: don't log staff out.
+    if (isStaff) return { code: 1011, reason: "internal error" };
+    const closed = error instanceof AppError && error.code === "SESSION_CLOSED";
+    return closed ? { code: 4004, reason: "session closed" } : { code: 4003, reason: "forbidden" };
+  }
 };
 
 export const attachWebSocket = (server) => {
@@ -127,12 +152,19 @@ export const attachWebSocket = (server) => {
     connection.on("error", (error) => {
       logger.warn({ err: error }, "ws socket error");
     });
-    // The client may send as soon as it sees the socket open, while a guest's
-    // session is still being checked. Listen right away and hold those
+    const expiry = setTimeout(
+      () => connection.close(4001, "token expired"),
+      socketExpiresAt(auth) - Date.now()
+    );
+    expiry.unref();
+    // The client may send as soon as it sees the socket open, while its account
+    // or session is still being checked. Listen right away and hold those
     // messages until the socket is admitted; ws drops frames nobody listens to.
     let admitted = false;
     let pending = [];
     connection.on("message", (message) => {
+      // ws still delivers messages until the client answers the close.
+      if (connection.readyState !== WebSocket.OPEN) return;
       if (admitted) {
         handleMessage(message, connection, auth);
         return;
@@ -146,22 +178,20 @@ export const attachWebSocket = (server) => {
       pending.push(message);
     });
     connection.on("close", () => {
+      clearTimeout(expiry);
       pending = null;
       leaveAll(connection);
     });
-    try {
-      if (auth.role !== "employee") {
-        await assertLiveSession(auth.restaurantId, auth.sessionId);
-      }
-    } catch (error) {
+    // Before the lookup, so an account change during it still closes this socket.
+    if (auth.role === "employee") join(employeeRoom(auth.restaurantId, auth.id), connection);
+    const rejection = await findRejection(auth);
+    if (rejection) {
       pending = null;
-      const closed = error instanceof AppError && error.code === "SESSION_CLOSED";
-      logger.error({ err: error, restaurantId: auth.restaurantId }, "ws connection rejected");
-      connection.close(closed ? 4004 : 4003, closed ? "session closed" : "forbidden");
+      connection.close(rejection.code, rejection.reason);
       return;
     }
     // Closed while we waited: joining now would leave it in the room for good.
-    if (pending === null) return;
+    if (pending === null || connection.readyState !== WebSocket.OPEN) return;
 
     join(
       auth.role === "employee"

@@ -1,5 +1,5 @@
 import { WebSocket } from "ws";
-import { PICKUP_GUEST_ROLE } from "../shared/auth.js";
+import { PICKUP_GUEST_ROLE, socketExpiresAt } from "../shared/auth.js";
 import { AppError } from "../shared/errors.js";
 import { logger } from "../shared/logger.js";
 import { zodFieldErrors } from "../shared/validate.js";
@@ -51,9 +51,8 @@ export const handleMessage = async (bytes, connection, auth) => {
     const raw = JSON.parse(bytes.toString());
     requestId = typeof raw?.requestId === "string" ? raw.requestId : null;
 
-    // A ws ticket only authorises the handshake; its 60s expiry must not end
-    // the connection. Legacy ?token= connections still expire with the token.
-    if (auth.purpose !== "ws" && auth.exp && auth.exp * 1000 <= Date.now()) {
+    // The socket's own timer closes it too (wsServer.js), but can run late.
+    if (socketExpiresAt(auth) <= Date.now()) {
       connection.close(4001, "token expired");
       return;
     }
