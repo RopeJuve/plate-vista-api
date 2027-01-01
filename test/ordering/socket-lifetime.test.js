@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import jwt from "jsonwebtoken";
 import { generateTableToken, generateToken } from "../../src/shared/auth.js";
+import { ACCOUNT_CHANGES, closeEmployeeSocketsLocal } from "../../src/realtime/accountSockets.js";
 import { publish } from "../../src/realtime/events.js";
 import { openOrJoinSessionSafe } from "../../src/modules/ordering/session.service.js";
 import Table from "../../src/modules/tables/table.model.js";
@@ -205,4 +206,68 @@ test("on Vercel an account change closes the sockets on Render", async (t) => {
   assert.equal((await deliver({})).status, 401);
   assert.equal((await deliver(init.headers)).status, 202);
   assert.equal(await closeCode(socket, 1000), 4003);
+});
+
+// Holds the next account lookup until the returned function is called, which
+// answers it with the account as it was before.
+const holdNextLookup = async (t, employee) => {
+  const before = await Employee.findOne({ _id: employee._id, restaurantId: employee.restaurantId }).lean();
+  let release;
+  const held = new Promise((resolve) => (release = () => resolve(before)));
+  t.mock.method(Employee, "findOne", () => ({ select: () => ({ lean: () => held }) }), { times: 1 });
+  return release;
+};
+
+test("deleting an employee while their socket is still connecting keeps it out of the staff room", async (t) => {
+  const { restaurant, owner, waiter } = await fixture();
+  const ticket = await ticketFor(generateToken(waiter));
+  const release = await holdNextLookup(t, waiter);
+  const socket = await connectSocket(api.port, ticket, { as: "ticket" });
+
+  await http(generateToken(owner), "delete", `/employee/${waiter._id}`);
+  assert.equal(await closeCode(socket, 1000), 4003);
+  release();
+  await settle();
+  announce(restaurant, "after");
+  await settle();
+  assert.deepEqual(socket.events(), []);
+});
+
+test("a staff socket closes with 1011, not a logout code, when the account lookup fails", async (t) => {
+  const { waiter } = await fixture();
+  const ticket = await ticketFor(generateToken(waiter));
+  t.mock.method(
+    Employee,
+    "findOne",
+    () => ({ select: () => ({ lean: () => Promise.reject(new Error("database down")) }) }),
+    { times: 1 }
+  );
+
+  assert.equal(await closeCode(await connectSocket(api.port, ticket, { as: "ticket" }), 1000), 1011);
+});
+
+test("a command sent after the server closed the socket is not carried out", async () => {
+  const { restaurant, owner, waiter } = await fixture();
+  const table = await Table.create({ restaurantId: restaurant._id, tableNumber: 1, capacity: 4 });
+  const session = await openOrJoinSessionSafe(restaurant._id, table._id);
+  const guest = await connectWithTicket(
+    generateTableToken({ restaurantId: restaurant._id, tableId: table._id, sessionId: session._id })
+  );
+  assert.equal((await guest.ask("waiter.call", {})).ok, true);
+  const colleague = await admitted(await connectWithTicket(generateToken(owner)));
+  const socket = await admitted(await connectWithTicket(generateToken(waiter)));
+
+  // The client has not read the close frame yet, so it can still send.
+  closeEmployeeSocketsLocal({
+    restaurantId: String(restaurant._id),
+    employeeId: String(waiter._id),
+    change: ACCOUNT_CHANGES.DELETED,
+  });
+  socket.ask("waiter.dismiss", { sessionId: String(session._id) }).catch(() => {});
+
+  assert.equal(await closeCode(socket, 1000), 4003);
+  await settle();
+  assert.equal(colleague.events().includes("waiter.dismissed"), false);
+  colleague.close();
+  guest.close();
 });

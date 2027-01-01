@@ -113,8 +113,8 @@ From the moment the server closes a socket, it gets no more events and its messa
 | `4008` | too many violations (3 rate-limit hits) | wait, then reconnect |
 | `1001` | server shutting down (SIGTERM) | reconnect with backoff |
 | `1008` | too many messages (more than 10 sent before the socket was admitted) | wait for the first ack or reply before sending more, then reconnect |
-| `1011` | the server could not check the staff account | reconnect with backoff |
 | `1009` | message larger than 16 KB | shrink the payload and reconnect |
+| `1011` | the server could not check the staff account | reconnect with backoff |
 
 Closing a session sends `session.closed`, then closes the guest sockets of that session with `4004`. Staff sockets stay open.
 
