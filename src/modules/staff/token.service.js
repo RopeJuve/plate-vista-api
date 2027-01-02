@@ -3,6 +3,7 @@ import { z } from "zod";
 import { ACCESS_TOKEN_TTL_SECONDS, generateToken } from "../../shared/auth.js";
 import { AppError } from "../../shared/errors.js";
 import { parseOrThrow } from "../../shared/validate.js";
+import { isRestaurantActive } from "../restaurants/status.js";
 import Employee from "./employee.model.js";
 import RefreshToken from "./refreshToken.model.js";
 import User from "./user.model.js";
@@ -25,9 +26,11 @@ const subjectTypeOf = (account) =>
 
 // Reload the account on every refresh so a deleted employee or a changed
 // position takes effect at the next refresh, not only when the old JWT expires.
+// An employee of an inactive restaurant counts as having no account.
 const loadAccount = async ({ subjectType, subjectId }) => {
   if (subjectType === "employee") {
-    return Employee.findOne({ _id: subjectId }).setOptions({ skipTenant: true });
+    const employee = await Employee.findOne({ _id: subjectId }).setOptions({ skipTenant: true });
+    return employee && (await isRestaurantActive(employee.restaurantId)) ? employee : null;
   }
   return User.findById(subjectId);
 };

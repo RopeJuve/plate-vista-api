@@ -20,6 +20,7 @@ import { anonymizeUser } from "../ordering/order.service.js";
 import { findByQrCode } from "../tables/table.service.js";
 import { announceSessionOpened, openOrJoinSessionWithRetry } from "../ordering/session.service.js";
 import { ensureDefaultCategories } from "../categories/category.service.js";
+import { isRestaurantActive } from "../restaurants/status.js";
 import { ACCOUNT_CHANGES, closeEmployeeSockets } from "../../realtime/accountSockets.js";
 import { revokeRefreshTokensOf } from "./token.service.js";
 
@@ -95,7 +96,8 @@ export const authenticateOwner = async (input) => {
   const owner = await Employee.findOne({ email: data.email, role: "owner" })
     .setOptions({ skipTenant: true })
     .select("+password");
-  return checkPassword(owner, data.password);
+  const active = owner && (await isRestaurantActive(owner.restaurantId));
+  return checkPassword(active ? owner : null, data.password);
 };
 
 const roleFromPosition = (position) => {
