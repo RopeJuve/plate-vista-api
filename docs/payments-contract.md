@@ -585,7 +585,7 @@ RunningCheckout = {
 |---|---|---|
 | `open` | the guest can pay on `checkout` | show the fields, or go to `url` for a hosted one |
 | `confirming` | the guest finished it on Stripe; the Payment is not recorded yet | say that it is being confirmed, never that it is paid; read `GET /pickups/:pickupToken`, or a table's `receipt-token`, until it is |
-| `expired` | the time to pay has run out; the Bill opens again, or the Pickup is abandoned, in a moment | say so, and let the guest start again (a Pickup with a new `clientOrderId`) |
+| `expired` | the time to pay has run out; the Bill opens again, or the Pickup is abandoned, in a moment | say so, but not that nothing was paid or ordered: Stripe may not have been asked. Leaving the page calls the cancel, which asks Stripe first and settles it. A Pickup's `clientOrderId` is kept until it is settled: repeating it answers `paid: true`, `BILL_PAYING_ONLINE`, or `SESSION_CLOSED` once it ended unpaid, and only then a new one is used |
 | `paid` | the Payment is recorded | go to the status page or the receipt |
 | `none` | no Checkout is running: the Bill is not frozen for an online payment, or Stripe has not made the Checkout yet | start one (a Pickup with the same `clientOrderId`) |
 | `over` | the Pickup was abandoned, or the table was closed unpaid | nothing can be paid here any more |
@@ -599,7 +599,8 @@ POST /sessions/:id/online-payment  { checkout?: CheckoutKind }      (#168) the b
                                              stripeFields (#168): StripeFields | null, only with checkout 'in_app'
   -> 400 VALIDATION { fields }              (#168) checkout is not a CheckoutKind
   -> 409 ONLINE_PAYMENT_UNAVAILABLE         canPayOnline is false
-  -> 502 PAYMENT_PROVIDER_ERROR             Stripe failed; the bill stays open
+  -> 409 BILL_PAYING_ONLINE                 (#168) only with checkout 'in_app': the last payment's time is up, but it is still being processed
+  -> 502 PAYMENT_PROVIDER_ERROR             Stripe failed; the bill stays open, or frozen when it was the last payment that could not be ended
   -> 503 STRIPE_NOT_CONFIGURED              (#168) also with checkout 'in_app' without a publishable key; the bill stays open
   -> 404                                     a guest token for another session
 
@@ -615,6 +616,8 @@ POST /sessions/:id/online-payment/cancel    guest of this session, owner, admin 
   -> 502 PAYMENT_PROVIDER_ERROR              guest only: Stripe failed; the bill stays frozen until it expires
   -> 404                                     a guest token for another session
 ```
+
+**A payment whose time is up (#168).** The bill can still be frozen for it while Stripe's webhook is on its way, or when that never arrives. A start with `checkout: 'in_app'` then ends it first, as a cancel does but with `bill.unfrozen` reason `EXPIRED`, and starts a new one; a payment that turns out to be paid is recorded instead. Without `'in_app'` the answer is 409 `ONLINE_PAYMENT_UNAVAILABLE` until the webhook arrives, as before.
 
 Every unfreeze expires the Stripe Checkout Session first, then the session is `open` and `bill.unfrozen` goes out.
 
