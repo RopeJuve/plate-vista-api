@@ -59,7 +59,8 @@ const isRunningOnline = (attempt, now) =>
   attempt?.kind === PAYMENT_IN_PROGRESS_KIND.ONLINE && attempt.expiresAt.getTime() > now;
 
 // Freezes an open bill that may be paid online, or finds the online payment
-// someone at the table already started, of whichever kind. Returns { attempt, froze, session }.
+// someone at the table already started, of whichever kind. Returns
+// { attempt, froze, session }.
 const freeze = async (ctx, sessionId) => {
   const mongoSession = await mongoose.startSession();
   try {

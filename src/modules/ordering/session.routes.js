@@ -159,9 +159,9 @@ sessionRouter.get(
   })
 );
 
-// The guest went back from the Checkout, or an owner or admin unfreezes the bill by
-// hand. Not frozen: nothing to do. Staff win even when Stripe is down; a
-// guest then gets 502 and the bill stays frozen until Stripe expires it.
+// The guest went back from the Checkout, or an owner or admin unfreezes the
+// bill by hand. Not frozen: nothing to do. Staff win even when Stripe is down;
+// a guest then gets 502 and the bill stays frozen until Stripe expires it.
 sessionRouter.post(
   "/:id/online-payment/cancel",
   requireAuth,
