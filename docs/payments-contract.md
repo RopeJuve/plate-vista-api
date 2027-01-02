@@ -575,9 +575,11 @@ RunningCheckout = {
 - **One payment, one Checkout.** Whoever starts again while one runs gets that one, of the kind it was started as.
 - **Going back is the page's to notice:** it calls the same cancel as before, with the same answers. Loading, reloading or returning to the page must not.
 - **Everything about the money is the same for both:** freezing, expiry, what counts as paid, delayed payments, cancelling, staff winning and Late Payments.
+- **The guest's email:** Stripe requires one to pay on an in-app Checkout. It is collected in Stripe's own fields, or comes from the wallet. The API neither takes nor stores it.
+- **Euros only:** an in-app Checkout never offers another currency.
 - **Not configured:** without Stripe's publishable key on the server, `'in_app'` answers 503 `STRIPE_NOT_CONFIGURED` and starts and freezes nothing. The hosted Checkout still works. It is not in `canPayOnline` or `PickupAvailability`.
 
-**Reading the running Checkout** is for when the page opens, reloads or is returned to: `GET /pickups/:pickupToken/checkout` for a Pickup, `GET /sessions/:id/online-payment` for a table's Bill. It changes nothing: it never starts, renews, freezes or ends a payment. Stripe is asked how the Checkout stands; if it can't be asked, the answer is what we know. Answers are never cached (`Cache-Control: no-store`).
+**Reading the running Checkout** is for when the page opens, reloads or is returned to, when its time runs out, and when confirming on Stripe's fields failed or nothing is known of it. Stripe may not tell an open page that its Checkout expired or was cancelled, so the page believes this answer and not what its fields look like: `GET /pickups/:pickupToken/checkout` for a Pickup, `GET /sessions/:id/online-payment` for a table's Bill. It changes nothing: it never starts, renews, freezes or ends a payment. While one is running, Stripe is asked how it stands, and that decides between `open` (still to be paid), `confirming` (finished) and `expired`. If Stripe can't be asked within a few seconds, the answer is `open` until `expiresAt` and `expired` after it: a finished Checkout takes no second payment, and reading again tells more. Answers are never cached (`Cache-Control: no-store`).
 
 | `state` | Meaning | What the page does |
 |---|---|---|
