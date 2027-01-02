@@ -1,5 +1,7 @@
 import mongoose from "mongoose";
-import { tokenType, verifyToken } from "../../shared/auth.js";
+import { asyncRoute } from "../../shared/asyncRoute.js";
+import { positionOf, tokenType, verifyToken } from "../../shared/auth.js";
+import Employee from "./employee.model.js";
 
 // Realtime tickets only open a WebSocket. They must not sign in to HTTP
 // routes, where one could be traded for a fresh ticket forever.
@@ -33,24 +35,34 @@ export const requireTenant = (req, res, next) => {
   next();
 };
 
-export const requireRole = (...allowed) => (req, res, next) => {
+// The token only says who the employee is. Their position comes from the
+// database, so a demoted or deleted account loses its access at once. Returns
+// null when the account is gone; loads it once per request.
+const currentPosition = async (req) => {
+  if (!req.employee) {
+    const { id, restaurantId } = req.user;
+    if (!id || !restaurantId) return null;
+    req.employee = await Employee.findOne({ _id: id, restaurantId }).select("position role").lean();
+  }
+  return req.employee && positionOf(req.employee);
+};
+
+// For employees, also sets req.user.position to the current position.
+export const requireRole = (...allowed) => asyncRoute(async (req, res, next) => {
   if (!req.user) return res.status(401).json({ message: "Unauthorized" });
-  const { role, position } = req.user;
-  const identities = new Set([role, position].filter(Boolean));
-  if (role === "employee") identities.add("employee");
-  if (
-    position === "owner" ||
-    role === "owner" ||
-    position === "admin" ||
-    role === "admin"
-  ) {
-    identities.add("admin");
-    identities.add("employee");
+  const { role } = req.user;
+  const identities = new Set([role]);
+  if (role === "employee") {
+    const position = await currentPosition(req);
+    if (!position) return res.status(401).json({ message: "Unauthorized" });
+    req.user = { ...req.user, position };
+    identities.add(position);
+    if (position === "owner") identities.add("admin");
   }
   const hasAccess = allowed.some((entry) => identities.has(entry));
   if (!hasAccess) return res.status(403).json({ message: "Forbidden" });
   next();
-};
+});
 
 // Customer accounts are global, not owned by a restaurant, so a restaurant
 // admin has no authority over them. Anyone can register a restaurant.
