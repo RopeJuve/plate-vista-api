@@ -218,4 +218,29 @@ describe("Stripe contract (test mode)", { skip }, () => {
     assert.equal(await hasOnlinePaymentFailed({ stripeAccountId, checkoutSessionId }), false);
     assert.equal(await expireOnlinePaymentCheckout({ stripeAccountId, checkoutSessionId }), "expired");
   });
+
+  test("an in-app Checkout Session is made in elements mode, once per attempt, read back and expired", async () => {
+    const request = {
+      stripeAccountId,
+      attemptId: randomUUID(),
+      lines: [{ quantity: 2, unitPriceCents: 450, title: "Espresso" }],
+      amountCents: 900,
+      applicationFeeCents: 1,
+      expiresAt: new Date(Date.now() + 31 * 60 * 1000),
+      returnUrl: "https://example.com/checkout",
+      metadata: { contractTest: run },
+    };
+    const made = await createOnlinePaymentCheckout(request);
+    const { checkoutSessionId } = made;
+    assert.equal(made.url, null);
+    assert.ok(made.clientSecret.startsWith(checkoutSessionId));
+    assert.deepEqual(await createOnlinePaymentCheckout(request), made);
+
+    const checkout = await retrieveOnlinePaymentCheckout({ stripeAccountId, checkoutSessionId });
+    assert.deepEqual(
+      [checkout.status, checkout.ui_mode, checkout.return_url, checkout.amount_total, checkout.currency],
+      ["open", "elements", request.returnUrl, 900, "eur"]
+    );
+    assert.equal(await expireOnlinePaymentCheckout({ stripeAccountId, checkoutSessionId }), "expired");
+  });
 });
