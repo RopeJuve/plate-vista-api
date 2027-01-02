@@ -102,11 +102,12 @@ const sessionSchema = new Schema(
     // names this start, so the payment provider sees a retry of the same
     // start as the same request. For `online`, the kind of Checkout it was
     // started as (none: hosted); Stripe's Checkout Session id, the Checkout's
-    // url and, in the app, its client secret arrive after the freeze. For `card_reader`, the reader it was
-    // sent to (with its name as it was then), our id for the attempt (the
-    // contract's CardReaderPayment id), and Stripe's PaymentIntent id, which
-    // arrives after the freeze; `collecting` once the reader was told. A
-    // retry keeps the CardReaderPayment id and gets a new attemptId.
+    // url and, in the app, its client secret arrive after the freeze. For
+    // `card_reader`, the reader it was sent to (with its name as it was then),
+    // our id for the attempt (the contract's CardReaderPayment id), and
+    // Stripe's PaymentIntent id, which arrives after the freeze; `collecting`
+    // once the reader was told. A retry keeps the CardReaderPayment id and gets
+    // a new attemptId.
     paymentInProgress: {
       type: new Schema(attemptFields, { _id: false }),
       default: undefined,
