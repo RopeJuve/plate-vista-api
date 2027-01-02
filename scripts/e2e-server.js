@@ -6,6 +6,10 @@
 // Stripe's part towards the guest's browser: its Checkout page is served at
 // /__e2e/checkout/:id, and it sends the signed webhooks real Stripe would send
 // when a Checkout Session is paid or a card is presented on a Simulated Reader.
+// An in-app Checkout has no page here: the guest app's fake of Stripe's fields
+// pays it with POST /__e2e/checkout/:id/pay, where :id is the part of the
+// client secret before "_secret_". That answers { status: "complete" }, or 409
+// { status: "expired" } once it can no longer be paid.
 //
 // On start it sets up a restaurant through its own API, ready for service:
 // legal details, TSE, Payout Account, a menu, tables, a bar and a kitchen
@@ -38,6 +42,7 @@ const PASSWORD = "supersecret1";
 
 Object.assign(process.env, {
   STRIPE_SECRET_KEY: "sk_test_e2e",
+  STRIPE_PUBLISHABLE_KEY: "pk_test_e2e",
   STRIPE_WEBHOOK_SECRET: WEBHOOK_SECRET,
   DASHBOARD_URL: `${GUEST_APP_URL}/admin`,
   GUEST_APP_URL,
@@ -85,18 +90,21 @@ const deliverWebhook = async (type, account, object) => {
   return res.status;
 };
 
-// Checkout Sessions send the browser to our stand-in for Stripe's page.
+// Hosted Checkout Sessions send the browser to our stand-in for Stripe's page;
+// an in-app one is paid on the guest app's own.
 const checkouts = new Map();
 const createCheckout = stripe.checkout.sessions.create.bind(stripe.checkout.sessions);
 stripe.checkout.sessions.create = async (params, options = {}) => {
   const session = await createCheckout(params, options);
+  const inApp = session.ui_mode === "elements";
   checkouts.set(session.id, {
     account: options.stripeAccount,
+    inApp,
     successUrl: params.success_url,
     cancelUrl: params.cancel_url,
     amountCents: session.amount_total,
   });
-  return { ...session, url: `${ORIGIN}/__e2e/checkout/${session.id}` };
+  return inApp ? session : { ...session, url: `${ORIGIN}/__e2e/checkout/${session.id}` };
 };
 
 // A card on a Simulated Reader that goes through makes Stripe send
@@ -130,7 +138,7 @@ const euros = (cents) => new Intl.NumberFormat("de-DE", { style: "currency", cur
 
 control.get("/checkout/:id", (req, res) => {
   const checkout = checkouts.get(req.params.id);
-  if (!checkout) return res.status(404).send("No such checkout");
+  if (!checkout || checkout.inApp) return res.status(404).send("No such checkout");
   res.type("html").send(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Test checkout</title></head>
 <body>
@@ -144,14 +152,22 @@ control.get("/checkout/:id", (req, res) => {
 });
 
 // The guest pays: Stripe completes the session, sends the webhook and
-// sends the browser back to the restaurant.
+// sends the browser back to the restaurant. On an in-app Checkout the guest's
+// page asks with fetch, from the guest app's own origin, and stays where it is.
 control.post("/checkout/:id/pay", async (req, res) => {
   const checkout = checkouts.get(req.params.id);
   if (!checkout) return res.status(404).send("No such checkout");
+  const read = () => stripe.checkout.sessions.retrieve(req.params.id, {}, { stripeAccount: checkout.account });
+  if (checkout.inApp) {
+    res.set("Access-Control-Allow-Origin", "*");
+    const { status } = await read();
+    if (status !== "open") return res.status(409).json({ status });
+  }
   stripe.completeCheckoutSession(req.params.id);
-  const session = await stripe.checkout.sessions.retrieve(req.params.id, {}, { stripeAccount: checkout.account });
+  const session = await read();
   await deliverWebhook("checkout.session.completed", checkout.account, session);
-  res.redirect(303, checkout.successUrl);
+  if (checkout.inApp) return res.json({ status: session.status });
+  return res.redirect(303, checkout.successUrl);
 });
 
 // Calls our own API, as the owner's dashboard would.
