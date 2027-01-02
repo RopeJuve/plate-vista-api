@@ -419,7 +419,17 @@ export const createFakeStripe = () => {
           calls.push(["checkout.sessions.create", params, options]);
           maybeFail("checkout.sessions.create");
           const key = options.idempotencyKey && `${options.stripeAccount}|${options.idempotencyKey}`;
-          if (key && idempotent.has(key)) return { ...idempotent.get(key) };
+          const asked = JSON.stringify(params);
+          if (key && idempotent.has(key)) {
+            const earlier = idempotent.get(key);
+            if (earlier.asked !== asked) {
+              const error = new Error("Keys for idempotent requests can only be used with the same parameters they were first used with.");
+              error.type = "StripeIdempotencyError";
+              error.statusCode = 400;
+              throw error;
+            }
+            return { ...earlier.session };
+          }
           if (params.expires_at < Math.floor(Date.now() / 1000) + 30 * 60) {
             const error = new Error("The `expires_at` timestamp must be at least 30 minutes from Checkout Session creation.");
             error.type = "StripeInvalidRequestError";
@@ -460,7 +470,7 @@ export const createFakeStripe = () => {
             stripeAccount: options.stripeAccount,
             application_fee_amount: params.payment_intent_data?.application_fee_amount ?? null,
           });
-          if (key) idempotent.set(key, session);
+          if (key) idempotent.set(key, { asked, session });
           return { ...session };
         },
         async retrieve(id, params, options = {}) {

@@ -134,7 +134,7 @@ export const createOnboardingLink = async ({ stripeAccountId, refreshUrl, return
 // Stripe's total is the bill's. A repeated attemptId returns the Checkout
 // Session Stripe made the first time instead of a second one. With `returnUrl`
 // the guest pays on our own page (elements mode, ADR-0013), which needs its
-// `clientSecret` and has no url at Stripe; otherwise on Stripe's hosted page,
+// `clientSecret`, has no url at Stripe and takes euros only; otherwise on Stripe's hosted page,
 // at `url`, which takes `successUrl` and `cancelUrl`.
 export const createOnlinePaymentCheckout = async ({
   stripeAccountId,
@@ -161,14 +161,19 @@ export const createOnlinePaymentCheckout = async ({
       })),
       expires_at: Math.floor(expiresAt.getTime() / 1000),
       ...(returnUrl
-        ? { ui_mode: "elements", return_url: returnUrl }
+        ? { ui_mode: "elements", return_url: returnUrl, adaptive_pricing: { enabled: false } }
         : { success_url: successUrl, cancel_url: cancelUrl }),
       metadata: { ...metadata, amountCents: String(amountCents) },
       ...(applicationFeeCents > 0
         ? { payment_intent_data: { application_fee_amount: applicationFeeCents } }
         : {}),
     },
-    { stripeAccount: stripeAccountId, idempotencyKey: `online-payment-${attemptId}` }
+    {
+      stripeAccount: stripeAccountId,
+      // Stripe refuses a key it has seen with other parameters, so each kind
+      // of Checkout has its own.
+      idempotencyKey: `online-payment-${returnUrl ? "in-app-" : ""}${attemptId}`,
+    }
   );
   return { checkoutSessionId: checkout.id, url: checkout.url, clientSecret: checkout.client_secret };
 };

@@ -21,9 +21,8 @@ import {
 } from "../payments/onlinePayment.service.js";
 import { endOnlinePickup, PICKUP_END } from "../payments/onlinePickupEnd.js";
 import { latePaymentRefundOf } from "../payments/latePayment.service.js";
-import { stripeFieldsOf } from "../payments/runningCheckout.js";
-import { stripeAccountOf } from "../payments/stripeContext.js";
-import { retrieveOnlinePaymentCheckout, stripePublishableKey } from "../payouts/stripe.js";
+import { askHowCheckoutStands, readRunningCheckout, stripeFieldsOf } from "../payments/runningCheckout.js";
+import { stripePublishableKey } from "../payouts/stripe.js";
 import { AppError, duplicateKeyOn } from "../../shared/errors.js";
 import { newLinkToken } from "../../shared/linkToken.js";
 import { countPickupCheckout } from "../../shared/rateLimiters.js";
@@ -169,25 +168,8 @@ const endWait = async (ctx, session) => {
   return end === PICKUP_END.PAID;
 };
 
-const STRIPE_PATIENCE_MS = 5000;
-
-// Whether the guest can still pay on the checkout they were sent to. When
-// Stripe cannot be asked the answer is yes: a finished checkout takes no second
-// payment, so sending the guest back there costs them nothing.
-const isStillPayable = async (ctx, session) => {
-  const { checkoutSessionId } = session.paymentInProgress;
-  try {
-    const stripeAccountId = await stripeAccountOf(ctx.restaurantId);
-    const { status } = await retrieveOnlinePaymentCheckout({ stripeAccountId, checkoutSessionId, timeoutMs: STRIPE_PATIENCE_MS });
-    return status === "open";
-  } catch (error) {
-    logger.warn(
-      { restaurantId: String(ctx.restaurantId), sessionId: String(session._id), requestId: ctx.requestId, err: error },
-      "a repeated online Pickup could not be checked with Stripe; the guest gets the same checkout"
-    );
-    return true;
-  }
-};
+// Whether the guest can still pay on the checkout they were sent to.
+const isStillPayable = async (ctx, session) => ["open", null].includes(await askHowCheckoutStands(ctx, session));
 
 // Where a Pickup started earlier stands: paid, on its way to Stripe, or over.
 const resume = async (ctx, session) => {
@@ -270,6 +252,13 @@ export const startOnlinePickup = async (slug, input, { requestId, clientIp } = {
   }
   const checkout = await openCheckout(ctx, session);
   return checkout ? { checkout, replayed: false } : replay();
+};
+
+// The Checkout an online Pickup is being paid on, for whoever has its token:
+// the contract's RunningCheckout.
+export const getPickupCheckout = async (pickupToken, { requestId } = {}) => {
+  const session = await findByToken(pickupToken);
+  return readRunningCheckout({ restaurantId: session.restaurantId, requestId }, session);
 };
 
 // The guest gives up an online Pickup, proving it is theirs with its token.

@@ -170,6 +170,8 @@ test("a guest who asks for the in-app Checkout gets its page and what Stripe's f
     [params.ui_mode, params.return_url, params.payment_intent_data.application_fee_amount],
     ["elements", p.pageOf(body.pickupToken), 15]
   );
+  // Guests pay in euros, whatever the restaurant's Stripe settings say.
+  assert.deepEqual(params.adaptive_pricing, { enabled: false });
 });
 
 test("the same order id answers the same Checkout, whichever kind it was started as and whichever the repeat asks for", async () => {
@@ -239,4 +241,172 @@ test("a Checkout of a kind that does not exist is refused by field", async () =>
   assert.deepEqual([refused.status, refused.body.code, Object.keys(refused.body.fields ?? refused.body.details?.fields ?? {})], [
     400, "VALIDATION", ["checkout"],
   ]);
+});
+
+const reads = async (pickupToken, expected) => {
+  const { status, body } = await read(pickupToken);
+  assert.deepEqual([status, body], [200, expected], JSON.stringify(body));
+};
+
+test("the page finds its running Checkout again by the Pickup's link, and reading changes nothing", async () => {
+  const p = await place();
+  const pickup = await begin(p);
+  const { url, expiresAt, totalCents, stripeFields } = pickup.body;
+  const before = await TableSession.findOne({ restaurantId: p.restaurantId }).lean();
+  for (const _reload of [1, 2]) await reads(pickup.token, { state: "open", checkout: { url, expiresAt, totalCents, stripeFields } });
+  assert.equal((await read(pickup.token)).headers["cache-control"], "no-store");
+  assert.deepEqual(await TableSession.findOne({ restaurantId: p.restaurantId }).lean(), before);
+  assert.deepEqual([stripe.checkoutSessionsCreated(), callsTo("checkout.sessions.expire").length], [1, 0]);
+
+  const hosted = (await p.start({ checkout: "hosted" })).body;
+  await reads(hosted.pickupToken, {
+    state: "open",
+    checkout: { url: hosted.url, expiresAt: hosted.expiresAt, totalCents: 1450, stripeFields: null },
+  });
+  assert.equal((await read("f".repeat(32))).status, 404);
+});
+
+const isNotOpen = (state) => ({ state, checkout: null });
+
+test("once the guest finished the Checkout the page reads that it is being confirmed, and paid only when it is recorded", async () => {
+  const p = await place();
+  const { token, checkoutId } = await begin(p);
+  stripe.completeCheckoutSession(checkoutId);
+  await reads(token, isNotOpen("confirming"));
+  assert.deepEqual(p.staff.events(), []);
+
+  await tell(p, checkoutId, "completed");
+  const paid = await p.staff.event("bill.paid");
+  assert.deepEqual([paid.method, paid.totalCents], ["ONLINE", 1450]);
+  await p.staff.event("order.created");
+  await reads(token, isNotOpen("paid"));
+  assert.equal(await statusOf(token), "pending");
+});
+
+test("a repeat of a paid Pickup has nothing left to pay on", async () => {
+  const p = await place();
+  const { token, checkoutId, clientOrderId } = await begin(p);
+  stripe.completeCheckoutSession(checkoutId);
+  const again = await p.start({ clientOrderId });
+  assert.deepEqual(again.body, { pickupToken: token, paid: true, url: null, expiresAt: null, totalCents: 1450, stripeFields: null });
+});
+
+test("a guest who cancels ends the in-app Checkout at Stripe, and the page reads that it is over", async () => {
+  const p = await place();
+  const { token, checkoutId } = await begin(p);
+  const cancelled = await cancel(token);
+  assert.deepEqual([cancelled.status, cancelled.body], [200, { paid: false, latePaymentRefund: null }]);
+  const checkout = await stripe.checkout.sessions.retrieve(checkoutId, {}, { stripeAccount: p.stripeAccountId });
+  assert.equal(checkout.status, "expired");
+  await reads(token, isNotOpen("over"));
+});
+
+test("a guest who goes back just after paying on the page gets the order", async () => {
+  const p = await place();
+  const { token, checkoutId } = await begin(p);
+  stripe.completeCheckoutSession(checkoutId);
+  assert.deepEqual((await cancel(token)).body, { paid: true, latePaymentRefund: null });
+  await p.staff.event("order.created");
+});
+
+test("when the time to pay runs out the page reads so, until the Pickup is abandoned", async () => {
+  const p = await place();
+  for (const end of [
+    (checkoutId) => tell(p, checkoutId, "expired"),
+    () => createOnlinePickupExpirySweep({ now: () => new Date(Date.now() + 32 * 60_000) }).runOnce(),
+  ]) {
+    const { token, checkoutId } = await begin(p);
+    await stripe.checkout.sessions.expire(checkoutId, {}, { stripeAccount: p.stripeAccountId });
+    await reads(token, isNotOpen("expired"));
+    await end(checkoutId);
+    await reads(token, isNotOpen("over"));
+  }
+  await settle();
+  assert.deepEqual(p.staff.events(), []);
+});
+
+test("when Stripe cannot be asked, the page reads its Checkout as open until its time is over", async () => {
+  const p = await place();
+  const { token, body } = await begin(p);
+  stripe.setDown(true);
+  const open = await read(token);
+  assert.deepEqual([open.status, open.body.state, open.body.checkout.stripeFields], [200, "open", body.stripeFields]);
+  await TableSession.updateOne({ restaurantId: p.restaurantId, status: "paying" }, { $set: { "paymentInProgress.expiresAt": new Date() } });
+  await reads(token, isNotOpen("expired"));
+});
+
+test("a Pickup that Stripe never made a Checkout for has none running, and reading it starts none", async () => {
+  const p = await place();
+  const clientOrderId = randomUUID();
+  stripe.failNext("checkout.sessions.create");
+  assert.equal((await p.start({ clientOrderId })).status, 502);
+  const { pickup } = await TableSession.findOne({ restaurantId: p.restaurantId }).lean();
+  await reads(pickup.token, isNotOpen("none"));
+  assert.equal(stripe.checkoutSessionsCreated(), 1);
+});
+
+test("a delayed payment on the in-app Checkout is confirmed until it settles; one that fails ends the Pickup", async () => {
+  const p = await place();
+  const failing = await begin(p);
+  stripe.processCheckoutSession(failing.checkoutId);
+  await tell(p, failing.checkoutId, "completed");
+  await reads(failing.token, isNotOpen("confirming"));
+  assert.equal((await cancel(failing.token)).body.code, "BILL_PAYING_ONLINE");
+  stripe.failDelayedPayment(failing.checkoutId);
+  await tell(p, failing.checkoutId, "async_payment_failed");
+  await reads(failing.token, isNotOpen("over"));
+
+  const settling = await begin(p);
+  stripe.processCheckoutSession(settling.checkoutId);
+  await tell(p, settling.checkoutId, "completed");
+  stripe.completeCheckoutSession(settling.checkoutId);
+  await tell(p, settling.checkoutId, "async_payment_succeeded");
+  await reads(settling.token, isNotOpen("paid"));
+});
+
+test("money that arrives on the in-app Checkout after the Pickup was abandoned is given back once", async () => {
+  const p = await place();
+  const { token, checkoutId } = await begin(p);
+  await cancel(token);
+  stripe.completeCheckoutSession(checkoutId);
+  for (const _delivery of [1, 2]) await tell(p, checkoutId, "completed");
+  assert.equal(stripe.refundsCreated(), 1);
+  assert.deepEqual((await p.refunds()).map(({ amountCents, reason }) => [amountCents, reason]), [[1450, "SESSION_CLOSED"]]);
+  await reads(token, isNotOpen("over"));
+});
+
+test("without the publishable key an in-app Checkout that is running cannot be read, but a hosted one can", async () => {
+  const p = await place();
+  const { token } = await begin(p);
+  const hosted = (await p.start({ checkout: "hosted" })).body;
+  delete process.env.STRIPE_PUBLISHABLE_KEY;
+  const refused = await read(token);
+  assert.deepEqual([refused.status, refused.body.code], [503, "STRIPE_NOT_CONFIGURED"]);
+  assert.equal((await read(hosted.pickupToken)).body.state, "open");
+});
+
+test("the client secret is in no log line, no event and nothing staff read", async () => {
+  const p = await place();
+  const { token, checkoutId, clientOrderId, body } = await begin(p);
+  const guestToken = (await request(app).post(`/api/v1/pickups/${token}/guest-token`)).body.token;
+  const guest = await connectSocket(port, guestToken);
+  // The paths that log something about a Checkout.
+  stripe.setDown(true);
+  await read(token);
+  await p.start({ clientOrderId });
+  assert.equal((await cancel(token)).status, 502);
+  await statusOf(token);
+  stripe.setDown(false);
+  stripe.completeCheckoutSession(checkoutId);
+  await statusOf(token);
+  await p.staff.event("bill.paid");
+  await guest.event("bill.paid");
+  await settle();
+
+  const logged = capturedLogs.map((entry) => (entry?.err ? { ...entry, err: { ...entry.err, message: entry.err.message, stack: entry.err.stack } } : entry));
+  assert.ok(logged.length > 2);
+  const status = (await request(app).get(`/api/v1/pickups/${token}`)).body;
+  for (const seen of [logged, p.staff.messages, guest.messages, status]) {
+    assert.equal(JSON.stringify(seen).includes(body.stripeFields.clientSecret.split("_secret_")[1]), false);
+  }
 });
