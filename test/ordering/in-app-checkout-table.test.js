@@ -1,0 +1,273 @@
+process.env.JWT_SECRET = "test-secret-in-app-checkout-table";
+process.env.NODE_ENV = "test";
+process.env.DEPLOY_TARGET = "local";
+process.env.ENCRYPTION_KEY = Buffer.alloc(32, 5).toString("base64");
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { generateToken } from "../../src/shared/auth.js";
+import { capturedLogs, clearCapturedLogs } from "../../src/shared/logger.js";
+import TableSession from "../../src/modules/ordering/session.model.js";
+import Payment from "../../src/modules/payments/payment.model.js";
+import { signing } from "../../src/modules/payments/signing.js";
+import Order from "../../src/modules/ordering/order.model.js";
+import MenuItem from "../../src/modules/menu/menuItem.model.js";
+import Table from "../../src/modules/tables/table.model.js";
+import Employee from "../../src/modules/staff/employee.model.js";
+import Restaurant from "../../src/modules/restaurants/restaurant.model.js";
+import Category from "../../src/modules/categories/category.model.js";
+import { setStripeClient } from "../../src/modules/payouts/stripe.js";
+import { createFakeStripe } from "../support/fakeStripe.js";
+import {
+  checkoutIdOfSecret,
+  connectSocket,
+  LEGAL,
+  sendStripeEvent,
+  settle,
+  startServer,
+} from "../support/orderingServer.js";
+
+// A table's Bill paid on our own Checkout in the guest app, with Stripe's
+// fields in it (#172, ADR-0013). Everything goes over HTTP and the WebSocket,
+// as guests, staff and Stripe see it.
+
+const WEBHOOK_SECRET = "whsec_in_app_checkout_table_test";
+const PUBLISHABLE_KEY = "pk_test_in_app_checkout_table";
+const STRIPE_ENV = {
+  STRIPE_SECRET_KEY: "sk_test_in_app_checkout_table",
+  STRIPE_PUBLISHABLE_KEY: PUBLISHABLE_KEY,
+  STRIPE_WEBHOOK_SECRET: WEBHOOK_SECRET,
+  DASHBOARD_URL: "https://dashboard.example.com",
+  GUEST_APP_URL: "https://guest.example.com",
+  STRIPE_APPLICATION_FEE_BPS: "100",
+};
+
+let live;
+let app;
+let request;
+let port;
+let stripe;
+const realRequestSigning = signing.requestSigning;
+
+// A table whose guest ordered a pizza for 14.50 €, with that guest's and a
+// staff screen connected.
+const seat = async () => {
+  const suffix = randomUUID().slice(0, 8);
+  const slug = `r-${suffix}`;
+  const stripeAccountId = `acct_${suffix}`;
+  const { _id: restaurantId } = await Restaurant.create({
+    name: `R${suffix}`,
+    slug,
+    legal: LEGAL,
+    tse: { setupStep: "DONE", tssSerial: "serial", clientId: "client" },
+    payoutAccount: { stripeAccountId, chargesEnabled: true, detailsSubmitted: true },
+  });
+  const owner = generateToken(
+    await Employee.create({
+      restaurantId,
+      employee: `owner-${suffix}`,
+      email: `owner-${suffix}@example.com`,
+      password: "x".repeat(60),
+      position: "owner",
+      role: "owner",
+    })
+  );
+  const food = await Category.create({ restaurantId, name: "food", station: "kitchen", position: 1 });
+  const pizza = await MenuItem.create({ restaurantId, title: "Pizza", priceCents: 1450, categoryId: food._id, inStock: true });
+  const table = await Table.create({ restaurantId, tableNumber: 1, capacity: 4 });
+  const staff = await connectSocket(port, owner);
+
+  const scan = async (joinCode) => {
+    const { status, body } = await request(app).post(`/api/v1/auth/table/${table.qrCode}`).send({ joinCode });
+    assert.equal(status, 200, JSON.stringify(body));
+    return body;
+  };
+  const { token: guestToken, sessionId, joinCode } = await scan();
+  const guest = await connectSocket(port, guestToken);
+  const order = () =>
+    guest.ask("order.create", { clientOrderId: randomUUID(), items: [{ productId: String(pizza._id), quantity: 1 }] });
+  const ordered = await order();
+  assert.equal(ordered.ok, true, JSON.stringify(ordered));
+
+  const at = `/api/v1/sessions/${sessionId}`;
+  const as = (token) => ({
+    post: (path, body) => request(app).post(`${at}${path}`).set("Authorization", `Bearer ${token}`).send(body),
+    get: (path) => request(app).get(`${at}${path}`).set("Authorization", `Bearer ${token}`),
+  });
+  return {
+    restaurantId,
+    sessionId,
+    stripeAccountId,
+    guestToken,
+    ownerToken: owner,
+    guest,
+    staff,
+    order,
+    // Someone else at the table, who was told its join code.
+    sitDown: async () => (await scan(joinCode)).token,
+    // A guest presses "Pay online", in an app with the in-app Checkout or in one that sends `body`.
+    start: (token = guestToken) => as(token).post("/online-payment", { checkout: "in_app" }),
+    startWith: (body, token = guestToken) => as(token).post("/online-payment", body),
+    read: (token = guestToken) => as(token).get("/online-payment"),
+    cancel: () => as(guestToken).post("/online-payment/cancel"),
+    bill: async () => (await as(guestToken).get("/bill")).body,
+    receiptToken: () => as(guestToken).get("/receipt-token"),
+    payCash: () =>
+      as(owner).post("/payments", { method: "CASH", clientPaymentId: randomUUID(), expectedTotalCents: 1450 }),
+    close: (body) => as(owner).post("/close", body),
+    refunds: async () =>
+      (await request(app).get("/api/v1/restaurant/online-payment-refunds").set("Authorization", `Bearer ${owner}`)).body.items,
+    page: `https://guest.example.com/r/${slug}/t/${table.qrCode}/checkout`,
+  };
+};
+
+// Starts the in-app Checkout; returns its answer and Stripe's id of it.
+const begin = async (t) => {
+  const { status, body } = await t.start();
+  assert.equal(status, 200, JSON.stringify(body));
+  return { body, checkoutId: checkoutIdOfSecret(body.stripeFields.clientSecret) };
+};
+
+const atStripe = (t, checkoutId) => stripe.checkout.sessions.retrieve(checkoutId, {}, { stripeAccount: t.stripeAccountId });
+
+// What Stripe says about a Checkout Session now, in the webhook `type`.
+const tell = async (t, checkoutId, type) => {
+  const delivered = await sendStripeEvent({
+    agent: request(app),
+    stripe,
+    secret: WEBHOOK_SECRET,
+    account: t.stripeAccountId,
+    type: `checkout.session.${type}`,
+    object: await atStripe(t, checkoutId),
+  });
+  assert.equal(delivered.status, 200, JSON.stringify(delivered.body));
+};
+
+const callsTo = (op) => stripe.calls.filter(([name]) => name === op);
+
+test.before(async () => {
+  live = await startServer([Payment, TableSession, Order]);
+  ({ app, request, port } = live);
+}, { timeout: 180000 });
+
+test.beforeEach(() => {
+  Object.assign(process.env, STRIPE_ENV);
+  stripe = createFakeStripe();
+  setStripeClient(stripe);
+  signing.requestSigning = async () => {};
+  clearCapturedLogs();
+});
+
+test.afterEach(() => {
+  for (const name of Object.keys(STRIPE_ENV)) delete process.env[name];
+  setStripeClient(null);
+  signing.requestSigning = realRequestSigning;
+});
+
+test.after(() => live?.stop());
+
+test("a guest starts the in-app Checkout for the Bill: it freezes, and the answer has the table's page and what Stripe's fields need", async () => {
+  const t = await seat();
+  const { status, body } = await t.start();
+  assert.equal(status, 200, JSON.stringify(body));
+  const { clientSecret, ...fields } = body.stripeFields;
+  assert.match(clientSecret, /^cs_test_\w+_secret_\w+$/);
+  assert.deepEqual(fields, { stripeAccountId: t.stripeAccountId, publishableKey: PUBLISHABLE_KEY });
+  assert.deepEqual(Object.keys(body).sort(), ["expiresAt", "stripeFields", "url"]);
+  assert.equal(body.url, t.page);
+
+  const [[, params, options]] = callsTo("checkout.sessions.create");
+  assert.deepEqual(
+    [options.stripeAccount, params.ui_mode, params.return_url, params.payment_intent_data.application_fee_amount],
+    [t.stripeAccountId, "elements", t.page, 15]
+  );
+
+  assert.deepEqual(await t.staff.event("bill.frozen"), {
+    sessionId: t.sessionId,
+    expiresAt: body.expiresAt,
+    kind: "ONLINE",
+    readerName: null,
+    totalCents: 1450,
+  });
+  const bill = await t.bill();
+  assert.deepEqual([bill.session.status, bill.canPayOnline], ["paying", false]);
+  assert.equal((await t.order()).error.code, "BILL_FROZEN");
+});
+
+test("another guest at the table gets the Checkout that runs, whichever kind it is and whichever their app asks for", async () => {
+  const t = await seat();
+  const other = await t.sitDown();
+  const inApp = (await begin(t)).body;
+  const same = await t.start(other);
+  assert.deepEqual([same.status, same.body], [200, inApp]);
+  // An app that knows nothing of it gets an address where it can pay, as it always got one.
+  const { stripeFields, ...withoutFields } = inApp;
+  for (const body of [undefined, {}, { checkout: "hosted" }]) {
+    const old = await t.startWith(body, other);
+    assert.deepEqual([old.status, old.body], [200, withoutFields]);
+  }
+  assert.equal(stripe.checkoutSessionsCreated(), 1);
+  assert.equal((await t.cancel()).status, 200);
+
+  const hosted = await t.startWith(undefined, other);
+  assert.match(hosted.body.url, /^https:\/\/checkout\.stripe\.test\//);
+  const met = await t.start();
+  assert.deepEqual([met.status, met.body], [200, { ...hosted.body, stripeFields: null }]);
+  assert.equal(stripe.checkoutSessionsCreated(), 2);
+});
+
+test("guests who press pay at the same moment get one in-app Checkout", async () => {
+  const t = await seat();
+  const other = await t.sitDown();
+  const taps = await Promise.all([t.start(), t.start(other), t.start()]);
+  for (const { status, body } of taps) assert.deepEqual([status, body], [200, taps[0].body]);
+  assert.equal(taps[0].body.url, t.page);
+  assert.ok(taps[0].body.stripeFields);
+  assert.equal(stripe.checkoutSessionsCreated(), 1);
+});
+
+test("a start without the choice, or for the hosted page, answers as before", async () => {
+  for (const body of [undefined, {}, { checkout: "hosted" }]) {
+    const t = await seat();
+    const res = await t.startWith(body);
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.deepEqual(Object.keys(res.body).sort(), ["expiresAt", "url"]);
+    assert.match(res.body.url, /^https:\/\/checkout\.stripe\.test\//);
+    const [, params] = callsTo("checkout.sessions.create").at(-1);
+    const tablePage = t.page.replace(/\/checkout$/, "");
+    assert.deepEqual(
+      [params.ui_mode, params.return_url, params.success_url, params.cancel_url],
+      [undefined, undefined, `${tablePage}?payment=return`, `${tablePage}?payment=cancelled`]
+    );
+  }
+});
+
+test("a Checkout of a kind that does not exist is refused by field, and the Bill stays open", async () => {
+  const t = await seat();
+  const refused = await t.startWith({ checkout: "embedded" });
+  assert.deepEqual([refused.status, refused.body.code, Object.keys(refused.body.fields ?? refused.body.details?.fields ?? {})], [
+    400, "VALIDATION", ["checkout"],
+  ]);
+  assert.equal((await t.bill()).session.status, "open");
+});
+
+test("without the publishable key the in-app Checkout is not configured and freezes nothing, and the hosted one works", async () => {
+  const t = await seat();
+  delete process.env.STRIPE_PUBLISHABLE_KEY;
+  const refused = await t.start();
+  assert.deepEqual([refused.status, refused.body.code], [503, "STRIPE_NOT_CONFIGURED"]);
+  assert.equal((await t.bill()).session.status, "open");
+  await settle();
+  assert.equal(t.staff.events().includes("bill.frozen"), false);
+  assert.equal((await t.startWith(undefined)).status, 200);
+});
+
+test("when Stripe cannot make the in-app Checkout the Bill opens again", async () => {
+  const t = await seat();
+  stripe.failNext("checkout.sessions.create");
+  const failed = await t.start();
+  assert.deepEqual([failed.status, failed.body.code], [502, "PAYMENT_PROVIDER_ERROR"]);
+  assert.equal((await t.bill()).session.status, "open");
+  assert.equal((await t.start()).status, 200);
+});

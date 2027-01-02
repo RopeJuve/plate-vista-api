@@ -1,4 +1,4 @@
-import { PAYMENT_IN_PROGRESS_KIND } from "../ordering/session.model.js";
+import { CHECKOUT_KIND, PAYMENT_IN_PROGRESS_KIND } from "../ordering/session.model.js";
 import { retrieveOnlinePaymentCheckout, stripePublishableKey } from "../payouts/stripe.js";
 import Payment from "./payment.model.js";
 import { stripeAccountOf } from "./stripeContext.js";
@@ -14,6 +14,14 @@ export const stripeFieldsOf = async (restaurantId, { clientSecret }) => {
   const publishableKey = stripePublishableKey();
   return { clientSecret, stripeAccountId: await stripeAccountOf(restaurantId), publishableKey };
 };
+
+// What the answer to starting a payment adds for `checkoutKind`, the Checkout
+// the guest's app asked for: the contract's stripeFields, only for the in-app
+// one; null when there is nothing to pay on, or a hosted one runs.
+export const stripeFieldsFor = async ({ restaurantId, checkoutKind }, attempt) =>
+  checkoutKind === CHECKOUT_KIND.IN_APP
+    ? { stripeFields: attempt ? await stripeFieldsOf(restaurantId, attempt) : null }
+    : {};
 
 const STRIPE_PATIENCE_MS = 5000;
 

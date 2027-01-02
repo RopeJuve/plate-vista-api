@@ -17,6 +17,7 @@ import {
 import Payment from "./payment.model.js";
 import { mergeReceiptLines } from "./money.js";
 import { recordOnlinePayment } from "./payment.service.js";
+import { stripeFieldsFor } from "./runningCheckout.js";
 import { publishBillFrozen, publishBillUnfrozen } from "./events.js";
 import { isRefunded, refundLatePayment } from "./latePayment.service.js";
 import { endOnlinePickup } from "./onlinePickupEnd.js";
@@ -58,7 +59,7 @@ const isRunningOnline = (attempt, now) =>
   attempt?.kind === PAYMENT_IN_PROGRESS_KIND.ONLINE && attempt.expiresAt.getTime() > now;
 
 // Freezes an open bill that may be paid online, or finds the online payment
-// someone at the table already started. Returns { attempt, froze, session }.
+// someone at the table already started, of whichever kind. Returns { attempt, froze, session }.
 const freeze = async (ctx, sessionId) => {
   const mongoSession = await mongoose.startSession();
   try {
@@ -73,7 +74,9 @@ const freeze = async (ctx, sessionId) => {
         return { attempt: session.paymentInProgress, froze: false, session };
       }
       if (!(await canPayBillOnline(ctx.restaurantId, bill))) throw unavailable();
-      const attempt = newOnlineAttempt(bill.totalCents, { now });
+      // Before the bill freezes for a page that could not show its fields.
+      if (ctx.checkoutKind === CHECKOUT_KIND.IN_APP) stripePublishableKey();
+      const attempt = newOnlineAttempt(bill.totalCents, { checkoutKind: ctx.checkoutKind, now });
       // Writing the session makes an order or cancel racing this freeze
       // conflict, so one of them retries and sees the other.
       const result = await TableSession.updateOne(
@@ -130,7 +133,11 @@ const checkoutFor = async (ctx, session, attempt) => {
   };
 };
 
-const present = (attempt) => ({ url: attempt.url, expiresAt: attempt.expiresAt.toISOString() });
+const present = async (ctx, attempt) => ({
+  url: attempt.url,
+  expiresAt: attempt.expiresAt.toISOString(),
+  ...(await stripeFieldsFor(ctx, attempt)),
+});
 
 // Has Stripe make the Checkout Session for the attempt `session` (its _id, and
 // its tableId or pickup) is frozen for; the same attempt gets the same one
@@ -171,12 +178,13 @@ export const keepCheckout = async (ctx, sessionId, attempt, { checkoutSessionId,
 
 // A guest at the table (or staff) starts paying the whole bill online. The
 // bill freezes first, then Stripe makes the Checkout Session; anyone pressing
-// pay again while it runs gets the same one.
+// pay again while it runs gets the same one. `ctx.checkoutKind` is the Checkout
+// their app asked for; only the one who freezes the bill decides which it is.
 export const startOnlinePayment = async (ctx, sessionId) => {
   await findSession(ctx.restaurantId, sessionId);
   assertOnlinePaymentsConfigured();
   const { attempt, froze, session } = await freeze(ctx, sessionId);
-  if (attempt.url) return present(attempt);
+  if (attempt.url) return present(ctx, attempt);
 
   // Without a url yet, another request froze the bill and is still asking
   // Stripe, or never finished; the same attemptId gets Stripe's one Checkout
@@ -201,7 +209,7 @@ export const startOnlinePayment = async (ctx, sessionId) => {
       totalCents: attempt.amountCents,
     });
   }
-  return present({ ...attempt, url: checkout.url });
+  return present(ctx, { ...attempt, ...checkout });
 };
 
 // The bill a Checkout Session was made for, from the metadata

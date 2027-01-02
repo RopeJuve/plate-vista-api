@@ -46,7 +46,7 @@ export const createOrderSchema = z.object({
 });
 
 // Which Checkout the guest's app wants to pay on.
-const checkoutKind = z
+export const checkoutKindSchema = z
   .enum(Object.values(CHECKOUT_KIND), { error: "checkout must be hosted or in_app" })
   .default(CHECKOUT_KIND.HOSTED);
 
@@ -57,7 +57,7 @@ export const startOnlinePickupSchema = createOrderSchema.pick({ clientOrderId: t
     .trim()
     .min(1, "guestName is required")
     .max(MAX_GUEST_NAME, `must be at most ${MAX_GUEST_NAME} characters`),
-  checkout: checkoutKind,
+  checkout: checkoutKindSchema,
 });
 
 export const updateOrderSchema = z.object({

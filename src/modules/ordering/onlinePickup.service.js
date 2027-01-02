@@ -21,7 +21,7 @@ import {
 } from "../payments/onlinePayment.service.js";
 import { endOnlinePickup, PICKUP_END } from "../payments/onlinePickupEnd.js";
 import { latePaymentRefundOf } from "../payments/latePayment.service.js";
-import { askHowCheckoutStands, readRunningCheckout, stripeFieldsOf } from "../payments/runningCheckout.js";
+import { askHowCheckoutStands, readRunningCheckout, stripeFieldsFor } from "../payments/runningCheckout.js";
 import { stripePublishableKey } from "../payouts/stripe.js";
 import { AppError, duplicateKeyOn } from "../../shared/errors.js";
 import { newLinkToken } from "../../shared/linkToken.js";
@@ -76,20 +76,13 @@ const refusal = (reason, details) => new AppError(reason, REFUSALS[reason], unde
 const unavailable = () => refusal("ONLINE_PAYMENT_UNAVAILABLE");
 const over = () => new AppError("SESSION_CLOSED", "This pickup was not paid in time; start a new one");
 
-// The contract's stripeFields, only for a guest whose app asked for the in-app
-// Checkout; null when there is nothing to pay on, or it is a hosted one.
-const fieldsFor = async (ctx, attempt) =>
-  ctx.checkoutKind === CHECKOUT_KIND.IN_APP
-    ? { stripeFields: attempt ? await stripeFieldsOf(ctx.restaurantId, attempt) : null }
-    : {};
-
 const presentPaid = async (ctx, session, payment) => ({
   pickupToken: session.pickup.token,
   paid: true,
   url: null,
   expiresAt: null,
   totalCents: payment.amountCents,
-  ...(await fieldsFor(ctx, null)),
+  ...(await stripeFieldsFor(ctx, null)),
 });
 
 const present = async (ctx, session, attempt) => ({
@@ -98,7 +91,7 @@ const present = async (ctx, session, attempt) => ({
   url: attempt.url,
   expiresAt: attempt.expiresAt.toISOString(),
   totalCents: attempt.amountCents,
-  ...(await fieldsFor(ctx, attempt)),
+  ...(await stripeFieldsFor(ctx, attempt)),
 });
 
 // The online Pickup this clientOrderId started before, or null. The id is

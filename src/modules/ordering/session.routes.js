@@ -9,7 +9,7 @@ import { recordPayment } from "../payments/payment.service.js";
 import { listBillRefunds, refundPickup, retryRefund } from "../payments/refund.service.js";
 import { getReceiptTokenForSession } from "../payments/receipt.service.js";
 import { receiptTokenLimiter } from "../../shared/rateLimiters.js";
-import { closeSessionSchema } from "../payments/payment.schemas.js";
+import { closeSessionSchema, startOnlinePaymentSchema } from "../payments/payment.schemas.js";
 import { parseOrThrow } from "../../shared/validate.js";
 import { canPayBillOnline } from "../payouts/payout.service.js";
 import { startOnlinePayment } from "../payments/onlinePayment.service.js";
@@ -121,7 +121,7 @@ sessionRouter.post(
 );
 
 // A guest of this session, or staff, starts paying the whole bill online.
-// The response sends the browser to Stripe.
+// The response sends the browser to the Checkout.
 sessionRouter.post(
   "/:id/online-payment",
   requireAuth,
@@ -132,8 +132,9 @@ sessionRouter.post(
     if (req.user.role === "guest" && req.user.sessionId !== req.params.id) {
       throw new AppError("NOT_FOUND", "Not found", 404);
     }
+    const { checkout } = parseOrThrow(startOnlinePaymentSchema, req.body ?? {});
     const result = await startOnlinePayment(
-      { restaurantId: req.tenant.restaurantId, requestId: req.id },
+      { restaurantId: req.tenant.restaurantId, requestId: req.id, checkoutKind: checkout },
       req.params.id
     );
     res.status(200).json(result);
