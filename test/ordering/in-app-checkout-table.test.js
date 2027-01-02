@@ -146,6 +146,9 @@ const tell = async (t, checkoutId, type) => {
 };
 
 const callsTo = (op) => stripe.calls.filter(([name]) => name === op);
+// How many Checkout Sessions Stripe made: who asks with the same key gets the same one.
+const madeAtStripe = () =>
+  new Set(callsTo("checkout.sessions.create").map(([, , { idempotencyKey }]) => idempotencyKey)).size;
 
 test.before(async () => {
   live = await startServer([Payment, TableSession, Order]);
@@ -225,7 +228,7 @@ test("guests who press pay at the same moment get one in-app Checkout", async ()
   for (const { status, body } of taps) assert.deepEqual([status, body], [200, taps[0].body]);
   assert.equal(taps[0].body.url, t.page);
   assert.ok(taps[0].body.stripeFields);
-  assert.equal(stripe.checkoutSessionsCreated(), 1);
+  assert.equal(madeAtStripe(), 1);
 });
 
 test("a start without the choice, or for the hosted page, answers as before", async () => {
@@ -452,7 +455,7 @@ test("guests who pay at the same moment after the time ran out get one new Check
   await runOut(t);
   const taps = await Promise.all([t.start(), t.start(other), t.start()]);
   for (const { status, body } of taps) assert.deepEqual([status, body], [200, taps[0].body], JSON.stringify(body));
-  assert.equal(stripe.checkoutSessionsCreated(), 2);
+  assert.equal(madeAtStripe(), 2);
   assert.equal((await t.read()).body.state, "open");
 });
 

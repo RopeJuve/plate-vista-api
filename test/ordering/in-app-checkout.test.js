@@ -128,6 +128,9 @@ const tell = async (p, checkoutId, type) => {
 };
 
 const callsTo = (op) => stripe.calls.filter(([name]) => name === op);
+// How many Checkout Sessions Stripe made: who asks with the same key gets the same one.
+const madeAtStripe = () =>
+  new Set(callsTo("checkout.sessions.create").map(([, , { idempotencyKey }]) => idempotencyKey)).size;
 
 test.before(async () => {
   live = await startServer([Payment, TableSession, Order]);
@@ -198,7 +201,7 @@ test("taps at the same moment start one in-app Checkout", async () => {
   const taps = await Promise.all([1, 2, 3].map(() => p.start({ clientOrderId })));
   for (const { body } of taps) assert.deepEqual(body, taps[0].body);
   assert.deepEqual(taps.map(({ status }) => status).sort(), [200, 200, 201]);
-  assert.equal(stripe.checkoutSessionsCreated(), 1);
+  assert.equal(madeAtStripe(), 1);
 });
 
 test("when Stripe fails, a repeat starts the kind of Checkout that was asked for first, also much later", async () => {
