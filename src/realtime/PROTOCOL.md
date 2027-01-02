@@ -14,7 +14,8 @@ This release is **2.6**. Clients connect with `/ws?v=2`. A missing `v` defaults 
 - Online Pickups (#157, see [Online Pickups](#online-pickups)). No new message or event: staff first hear of one through `pickup.updated` and `order.created` when it is paid. One that is abandoned (#158) closes without any event.
 - An online Pickup's guest follows it live (#159, see [A Pickup's guest](#a-pickups-guest)): a new, read-only kind of guest token. No new event.
 - `bill.paymentFailed` and the `refund` of `online_payment.refunded` gain `kind`, `pickupNumber` and `guestName` (#156). A held Pickup can be paid on a card reader: while the reader waits, changing or discarding its order is `BILL_FROZEN`.
-- Pausing online Pickups and Opening Hours (#160) stop only `POST /r/:slug/pickups`. No message, event or error changes: `order.create`, for a table or a counter Pickup, works while paused and outside Opening Hours.
+- Pausing online Pickups (#160) stops only `POST /r/:slug/pickups`. No message, event or error changes: `order.create`, for a table or a counter Pickup, works while paused.
+- Outside Opening Hours a guest's `order.create` and `order.update` fail with the new error `RESTAURANT_CLOSED`. Staff are never refused for it. **Deploy the web app that knows this error first.**
 - Refunds of a paid Pickup (#161, see [Pickups](#pickups) and [`docs/payments-contract.md`](../../docs/payments-contract.md) → Refunds). An order's items gain `refundedQuantity`, `Session` gains `refundedCents`. New events: `bill.refunded` (staff room and the session's room) and `refund.updated` (staff room only).
 - Refunds of a Pickup paid online or on a card reader (#162): the `refund` of `refund.updated` can be `pending` or `failed`, and gains `pendingReason` and `failure`. No new event.
 - A socket ends with the access token it came from, and a staff socket when the account changes (#137, see [Lifetime](#lifetime)). Sockets opened with a ticket now close with `4001` too; before, they had no end. New close code: `1011`. No new message or event.
@@ -332,13 +333,15 @@ Exactly one ack per message, carrying the same `requestId`:
 { "type": "ack", "requestId": "uuid", "ok": false, "error": { "code": "OUT_OF_STOCK", "message": "..." } }
 ```
 
-Error codes: `VALIDATION`, `NOT_FOUND`, `OUT_OF_STOCK`, `FORBIDDEN`, `INVALID_TRANSITION`, `SESSION_CLOSED`, `BILL_PAID`, `BILL_FROZEN`, `BILL_UNPAID`, `BILL_EMPTY`, `TABLES_DISABLED`, `PICKUP_DISABLED`, `PICKUP_UNAVAILABLE`, `RATE_LIMITED`, `INTERNAL`.
+Error codes: `VALIDATION`, `NOT_FOUND`, `OUT_OF_STOCK`, `FORBIDDEN`, `INVALID_TRANSITION`, `SESSION_CLOSED`, `BILL_PAID`, `BILL_FROZEN`, `BILL_UNPAID`, `BILL_EMPTY`, `TABLES_DISABLED`, `PICKUP_DISABLED`, `PICKUP_UNAVAILABLE`, `RESTAURANT_CLOSED`, `RATE_LIMITED`, `INTERNAL`.
 
 `BILL_PAID` (2.3): the session's bill is paid, so it takes no more orders or cancellations. `order.create`, `order.update`, and `order.cancel` of a ticket on that bill fail with it.
 
 `BILL_FROZEN` (2.5): a guest is paying the bill online, so it takes no orders or cancellations until the payment completes or is abandoned. `order.create`, `order.update`, and `order.cancel` fail with it; `order.status` moving a ticket forward still works. A guest's socket stays connected while the bill is frozen.
 
 `TABLES_DISABLED` (2.8): the restaurant has switched tables off, so a staff `order.create` with a `tableId` opens no session.
+
+`RESTAURANT_CLOSED` (2.8): it is outside the restaurant's Opening Hours, so a guest's `order.create` and `order.update` fail with it; `details.nextOpensAt` is when it next opens (an ISO instant, or `null`). Everything else works: a guest's `order.cancel` and `waiter.call`, resending an `order.create` that was accepted before, and every message of staff. A session that is closed, paid or frozen is refused with its own code first.
 
 `PICKUP_DISABLED` (2.8): the restaurant does not have pickup switched on, so `order.create` with `pickup` opens no session.
 

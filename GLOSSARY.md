@@ -15,7 +15,7 @@ What guests see about a restaurant: its logo, its address, and its weekly openin
 _Avoid_: About page, branding, public details
 
 **Opening Hours**:
-The times in a restaurant's own timezone, per weekday, when it is open; a day has up to three ranges, and a range that closes before it opens runs past midnight. Outside them a guest cannot start an online pickup; tables, the counter and pickups already started are not affected. A restaurant with none set is never closed.
+The times in a restaurant's own timezone, per weekday, when it is open; a day has up to three ranges, and a range that closes before it opens runs past midnight. Outside them guests cannot order for themselves, online or at a table; staff can still enter orders, and pickups already started are not affected. A restaurant with none set is never closed.
 _Avoid_: Business hours, service times
 
 **Restaurant Type**:

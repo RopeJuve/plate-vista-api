@@ -94,6 +94,7 @@ RestaurantSettings = {
 - `onlinePickupPaused` (#160) stops guests from starting online Pickups, and nothing else: counter orders, tables and online Pickups already started carry on. It stays until someone changes it back, also when pickup is switched off and on. Registration starts with it off.
 - `POST /auth/register` takes an optional `type`. `imbiss` starts with pickup on and tables off; `restaurant`, or no type, with tables on and pickup off. An unknown type is a 400.
 - While tables are off no table session opens: `POST /auth/table/:qrCode` answers `409 TABLES_DISABLED`, and so does the ack of a staff `order.create` with a `tableId`.
+- **Outside Opening Hours guests cannot order for themselves**, at a table either. Scanning a table with no live session opens none: `POST /auth/table/:qrCode` answers `409 RESTAURANT_CLOSED` with `details.nextOpensAt`. A table with a live session is joined as always, and its guests see the bill, pay and call a waiter, but their `order.create` and `order.update` fail with `RESTAURANT_CLOSED` (see [`PROTOCOL.md`](../src/realtime/PROTOCOL.md)). Staff orders, at a table or the counter, are never refused for it.
 
 | Code | HTTP | When |
 |---|---|---|
@@ -102,7 +103,7 @@ RestaurantSettings = {
 | `PICKUP_DISABLED` | 409 | staff entering a counter order (#155), or a guest starting an online Pickup (#157), while pickup is off; Pickups already placed continue |
 | `PICKUP_UNAVAILABLE` | 409 | (#152) staff entering a counter order, or a guest starting an online Pickup, while the server cannot take Pickups: its database still has the index from before Pickups (`README.md` → Migrations). Nothing the restaurant can change; tables work, and so do Pickups already placed. It ends by itself once the migration ran |
 | `ONLINE_PICKUP_PAUSED` | 409 | a guest starting an online Pickup while `onlinePickupPaused` is on (#160) |
-| `RESTAURANT_CLOSED` | 409 | a guest starting an online Pickup outside Opening Hours (#160); `details.nextOpensAt` |
+| `RESTAURANT_CLOSED` | 409 | a guest starting an online Pickup (#160), scanning a table without a live session, or placing or changing a table's order, outside Opening Hours; `details.nextOpensAt`, `null` when there is no next opening |
 
 ## TSE (owner, admin)
 
