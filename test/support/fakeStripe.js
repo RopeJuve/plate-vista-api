@@ -21,6 +21,10 @@
 //   fake.processCheckoutSession(id);                      // the guest finished Checkout with a delayed method (a bank debit): complete, still unpaid
 //   fake.failDelayedPayment(id);                         // ... and that delayed payment failed: the PaymentIntent says so, the Checkout Session looks the same
 //   fake.changeCheckoutIntent(id, { status: "requires_action" }); // the PaymentIntent of a finished Checkout Session, as Stripe has it now
+//   fake.domainsOn(stripeAccount);                       // payment method domains registered on that account ("platform" without one)
+//   fake.nextDomain({ apple_pay: "inactive" });          // method statuses of the next domain registered (default: all active)
+//   fake.changeDomain(id, { apple_pay: "active" });      // what Stripe finds when the domain is validated next
+//   fake.switchOffDomain(id);                            // the owner disabled it in the Stripe Dashboard
 //   fake.pairingCode({ deviceType: "stripe_s700" });     // a code a real reader shows on screen; returns it
 //   fake.setReaderStatus(readerId, "offline");           // what the reader reports to Stripe now
 //   fake.readersOn(stripeAccount);                       // readers Stripe has registered on that account
@@ -119,6 +123,17 @@ export const createFakeStripe = () => {
   const refunds = [];
   const refundReplies = new Map();
   let refundOutcome = null;
+  // Payment method domains by id, each on the account it was registered on.
+  const domains = new Map();
+  let nextDomainStatuses = {};
+  const domainMethods = (statuses) =>
+    Object.fromEntries(
+      Object.entries(statuses).map(([method, status]) => [
+        method,
+        { status, ...(status === "inactive" ? { status_details: { error_message: `${method} could not verify the domain.` } } : {}) },
+      ])
+    );
+  const sentDomain = ({ found, ...domain }) => withoutAccount(structuredClone(domain));
   // Checkout Sessions by id, as Stripe keeps them.
   const checkouts = new Map();
   // Stripe Terminal: Locations and readers by id, each kept with the account
@@ -339,6 +354,17 @@ export const createFakeStripe = () => {
     failNext(op) {
       failing.add(op);
     },
+    domainsOn: (stripeAccount) =>
+      [...domains.values()].filter((domain) => domain.stripeAccount === stripeAccount).map(sentDomain),
+    nextDomain(statuses) {
+      nextDomainStatuses = statuses;
+    },
+    changeDomain(id, statuses) {
+      domains.get(id).found = statuses;
+    },
+    switchOffDomain(id) {
+      domains.get(id).enabled = false;
+    },
     setDown(isDown) {
       down = isDown;
     },
@@ -480,6 +506,57 @@ export const createFakeStripe = () => {
           const { stripeAccount, application_fee_amount, ...expired } = session;
           return expired;
         },
+      },
+    },
+    paymentMethodDomains: {
+      async list(params = {}, options = {}) {
+        calls.push(["paymentMethodDomains.list", params, options]);
+        maybeFail("paymentMethodDomains.list");
+        const data = [...domains.values()]
+          .filter((domain) => domain.stripeAccount === (options.stripeAccount ?? "platform"))
+          .filter((domain) => !params.domain_name || domain.domain_name === params.domain_name)
+          .map(sentDomain);
+        return { object: "list", data, has_more: false };
+      },
+      // The docs don't say what a repeated domain gets. The fake refuses it, so
+      // that nothing comes to rely on either answer.
+      async create(params, options = {}) {
+        calls.push(["paymentMethodDomains.create", params, options]);
+        maybeFail("paymentMethodDomains.create");
+        if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(params.domain_name)) {
+          throw invalidRequest(`Invalid domain name: '${params.domain_name}'`, { param: "domain_name" });
+        }
+        const stripeAccount = options.stripeAccount ?? "platform";
+        if ([...domains.values()].some((domain) => domain.stripeAccount === stripeAccount && domain.domain_name === params.domain_name)) {
+          throw invalidRequest("This domain is already registered.", { param: "domain_name" });
+        }
+        const domain = {
+          id: `pmd_${randomBytes(12).toString("hex")}`,
+          object: "payment_method_domain",
+          domain_name: params.domain_name,
+          enabled: params.enabled ?? true,
+          ...domainMethods({
+            amazon_pay: "active",
+            apple_pay: "active",
+            google_pay: "active",
+            klarna: "active",
+            link: "active",
+            paypal: "active",
+            ...nextDomainStatuses,
+          }),
+          stripeAccount,
+        };
+        nextDomainStatuses = {};
+        domains.set(domain.id, domain);
+        return reply("paymentMethodDomains.create", sentDomain(domain));
+      },
+      // Checks the domain again; only this turns an inactive method active.
+      async validate(id, params, options = {}) {
+        calls.push(["paymentMethodDomains.validate", id, params, options]);
+        maybeFail("paymentMethodDomains.validate");
+        const domain = terminalObject(domains, "payment_method_domain", id, options.stripeAccount ?? "platform");
+        Object.assign(domain, domainMethods(domain.found ?? {}));
+        return sentDomain(domain);
       },
     },
     terminal: {
