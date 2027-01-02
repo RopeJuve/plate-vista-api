@@ -579,7 +579,7 @@ RunningCheckout = {
 - **Euros only:** an in-app Checkout never offers another currency.
 - **Not configured:** without Stripe's publishable key on the server, `'in_app'` answers 503 `STRIPE_NOT_CONFIGURED` and starts and freezes nothing. The hosted Checkout still works. It is not in `canPayOnline` or `PickupAvailability`.
 
-**Reading the running Checkout** is for when the page opens, reloads or is returned to, when its time runs out, and when confirming on Stripe's fields failed or nothing is known of it. Stripe may not tell an open page that its Checkout expired or was cancelled, so the page believes this answer and not what its fields look like: `GET /pickups/:pickupToken/checkout` for a Pickup, `GET /sessions/:id/online-payment` for a table's Bill. It changes nothing: it never starts, renews, freezes or ends a payment. While one is running, Stripe is asked how it stands, and that decides between `open` (still to be paid), `confirming` (finished) and `expired`. If Stripe can't be asked within a few seconds, the answer is `open` until `expiresAt` and `expired` after it: a finished Checkout takes no second payment, and reading again tells more. Answers are never cached (`Cache-Control: no-store`).
+**Reading the running Checkout** is for when the page opens, reloads or is returned to, when its time runs out, and when confirming on Stripe's fields failed or nothing is known of it. Stripe may not tell an open page that its Checkout expired or was cancelled, so the page believes this answer and not what its fields look like: `GET /pickups/:pickupToken/checkout` for a Pickup, `GET /sessions/:id/online-payment` for a table's Bill, for a guest of that session only. It changes nothing: it never starts, renews, freezes or ends a payment. While one is running, Stripe is asked how it stands, and that decides between `open` (still to be paid), `confirming` (finished) and `expired`. If Stripe can't be asked within a few seconds, the answer is `open` until `expiresAt` and `expired` after it: a finished Checkout takes no second payment, and reading again tells more. Answers are never cached (`Cache-Control: no-store`).
 
 | `state` | Meaning | What the page does |
 |---|---|---|
@@ -604,6 +604,7 @@ POST /sessions/:id/online-payment  { checkout?: CheckoutKind }      (#168) the b
   -> 404                                     a guest token for another session
 
 GET  /sessions/:id/online-payment           (#168) the Checkout that is running; never starts one or freezes the bill
+                                             guest of this session only (staff → 403): its answer can be paid with
   -> 200 RunningCheckout                    also when there is none; see The Checkout
   -> 503 STRIPE_NOT_CONFIGURED              also when an in-app Checkout is running without a publishable key
   -> 404                                     a guest token for another session
