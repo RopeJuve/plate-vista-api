@@ -3097,7 +3097,6 @@ test("cross-tenant lists, creates, stats, public menu, and sockets stay inside r
     ["post", `/api/v1/sessions/${orderB.order.sessionId}/payments`, "POST /api/v1/sessions/:id/payments"],
     ["post", `/api/v1/sessions/${orderB.order.sessionId}/refunds`, "POST /api/v1/sessions/:id/refunds"],
     ["post", `/api/v1/sessions/${orderB.order.sessionId}/refunds/${bRefund._id}/retry`, "POST /api/v1/sessions/:id/refunds/:refundId/retry"],
-    ["get", `/api/v1/sessions/${orderB.order.sessionId}/online-payment`, "GET /api/v1/sessions/:id/online-payment"],
     ["post", `/api/v1/sessions/${orderB.order.sessionId}/online-payment`, "POST /api/v1/sessions/:id/online-payment"],
     ["post", `/api/v1/sessions/${orderB.order.sessionId}/online-payment/cancel`, "POST /api/v1/sessions/:id/online-payment/cancel"],
     ["post", `/api/v1/sessions/${orderB.order.sessionId}/card-reader-payment`, "POST /api/v1/sessions/:id/card-reader-payment"],
@@ -3110,6 +3109,13 @@ test("cross-tenant lists, creates, stats, public menu, and sockets stay inside r
     cover(pattern.split(" ")[0], pattern.split(" ").slice(1).join(" "));
     assert.equal(res.status, 404, pattern);
   }
+  // Only guests read it, so it is a guest of this restaurant who tries.
+  const guestOfA = generateTableToken({ restaurantId: a.restaurant._id, tableId: a.table._id, sessionId: orderA.order.sessionId });
+  const foreignCheckout = await request(app)
+    .get(`/api/v1/sessions/${orderB.order.sessionId}/online-payment`)
+    .set("Authorization", `Bearer ${guestOfA}`);
+  cover("GET", "/api/v1/sessions/:id/online-payment");
+  assert.equal(foreignCheckout.status, 404);
   const stillOpen = await TableSession.findOne({
     _id: orderB.order.sessionId,
     restaurantId: b.restaurant._id,

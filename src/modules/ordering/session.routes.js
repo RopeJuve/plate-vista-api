@@ -142,11 +142,12 @@ sessionRouter.post(
 );
 
 // The Checkout page reads the payment that is running when it opens, reloads or
-// is returned to. What it answers can be paid with, so nobody may keep it.
+// is returned to. What it answers can be paid with, so only the guest gets it,
+// and nobody may keep it.
 sessionRouter.get(
   "/:id/online-payment",
   requireAuth,
-  requireRole("employee", "guest"),
+  requireRole("guest"),
   requireTenant,
   checkSession,
   asyncRoute(async (req, res) => {
