@@ -271,3 +271,46 @@ test("when Stripe cannot make the in-app Checkout the Bill opens again", async (
   assert.equal((await t.bill()).session.status, "open");
   assert.equal((await t.start()).status, 200);
 });
+
+const reads = async (t, expected, token) => {
+  const { status, body } = await t.read(token);
+  assert.deepEqual([status, body], [200, expected], JSON.stringify(body));
+};
+const isNotOpen = (state) => ({ state, checkout: null });
+const sessionOf = (t) => TableSession.findOne({ _id: t.sessionId, restaurantId: t.restaurantId }).lean();
+
+test("anyone at the table, and staff, read the running Checkout without starting one, and reading changes nothing", async () => {
+  const t = await seat();
+  const other = await t.sitDown();
+  const { url, expiresAt, stripeFields } = (await begin(t)).body;
+  const before = await sessionOf(t);
+  const open = { state: "open", checkout: { url, expiresAt, totalCents: 1450, stripeFields } };
+  for (const token of [other, t.guestToken, t.ownerToken]) await reads(t, open, token);
+  assert.equal((await t.read()).headers["cache-control"], "no-store");
+  assert.deepEqual(await sessionOf(t), before);
+  assert.deepEqual([stripe.checkoutSessionsCreated(), callsTo("checkout.sessions.expire").length], [1, 0]);
+});
+
+test("a hosted Checkout is read with its url and without fields", async () => {
+  const t = await seat();
+  const { url, expiresAt } = (await t.startWith(undefined)).body;
+  await reads(t, { state: "open", checkout: { url, expiresAt, totalCents: 1450, stripeFields: null } });
+});
+
+test("a guest of another session, and someone without a token, cannot read the Checkout", async () => {
+  const t = await seat();
+  const stranger = await seat();
+  await begin(t);
+  assert.equal((await t.read(stranger.guestToken)).status, 404);
+  assert.equal((await t.start(stranger.guestToken)).status, 404);
+  assert.equal((await t.read("nobody")).status, 401);
+});
+
+test("reading the Checkout of a Bill that is not frozen answers that there is none, and freezes nothing", async () => {
+  const t = await seat();
+  await reads(t, isNotOpen("none"));
+  const bill = await t.bill();
+  assert.deepEqual([bill.session.status, bill.canPayOnline], ["open", true]);
+  assert.equal((await t.order()).ok, true);
+  assert.deepEqual(stripe.calls, []);
+});

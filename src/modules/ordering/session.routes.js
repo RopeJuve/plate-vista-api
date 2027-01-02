@@ -12,7 +12,7 @@ import { receiptTokenLimiter } from "../../shared/rateLimiters.js";
 import { closeSessionSchema, startOnlinePaymentSchema } from "../payments/payment.schemas.js";
 import { parseOrThrow } from "../../shared/validate.js";
 import { canPayBillOnline } from "../payouts/payout.service.js";
-import { startOnlinePayment } from "../payments/onlinePayment.service.js";
+import { getRunningCheckout, startOnlinePayment } from "../payments/onlinePayment.service.js";
 import { unfreezeBill } from "../payments/unfreeze.js";
 import {
   presentTestCard,
@@ -141,7 +141,25 @@ sessionRouter.post(
   })
 );
 
-// The guest went back from Stripe, or an owner or admin unfreezes the bill by
+// The Checkout page reads the payment that is running when it opens, reloads or
+// is returned to. What it answers can be paid with, so nobody may keep it.
+sessionRouter.get(
+  "/:id/online-payment",
+  requireAuth,
+  requireRole("employee", "guest"),
+  requireTenant,
+  checkSession,
+  asyncRoute(async (req, res) => {
+    if (req.user.role === "guest" && req.user.sessionId !== req.params.id) {
+      throw new AppError("NOT_FOUND", "Not found", 404);
+    }
+    res.setHeader("Cache-Control", "no-store");
+    const ctx = { restaurantId: req.tenant.restaurantId, requestId: req.id };
+    res.status(200).json(await getRunningCheckout(ctx, req.params.id));
+  })
+);
+
+// The guest went back from the Checkout, or an owner or admin unfreezes the bill by
 // hand. Not frozen: nothing to do. Staff win even when Stripe is down; a
 // guest then gets 502 and the bill stays frozen until Stripe expires it.
 sessionRouter.post(

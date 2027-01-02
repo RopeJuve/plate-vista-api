@@ -17,7 +17,7 @@ import {
 import Payment from "./payment.model.js";
 import { mergeReceiptLines } from "./money.js";
 import { recordOnlinePayment } from "./payment.service.js";
-import { stripeFieldsFor } from "./runningCheckout.js";
+import { readRunningCheckout, stripeFieldsFor } from "./runningCheckout.js";
 import { publishBillFrozen, publishBillUnfrozen } from "./events.js";
 import { isRefunded, refundLatePayment } from "./latePayment.service.js";
 import { endOnlinePickup } from "./onlinePickupEnd.js";
@@ -211,6 +211,11 @@ export const startOnlinePayment = async (ctx, sessionId) => {
   }
   return present(ctx, { ...attempt, ...checkout });
 };
+
+// The Checkout a bill is being paid on, for anyone at the table: the contract's
+// RunningCheckout.
+export const getRunningCheckout = async (ctx, sessionId) =>
+  readRunningCheckout(ctx, await findSession(ctx.restaurantId, sessionId));
 
 // The bill a Checkout Session was made for, from the metadata
 // startOnlinePayment gave it; null when it names none.
