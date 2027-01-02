@@ -118,6 +118,16 @@ test("a promoted waiter's token opens admin routes", async () => {
   assert.equal((await http(token, "get", "/employee")).status, 200);
 });
 
+test("a position named like a guest opens no admin route", async () => {
+  const { restaurant, owner, waiter } = await fixture();
+  const sessionId = await unpaidTable(restaurant);
+  await moveTo(owner, waiter, "guest");
+
+  // Open to admins and to the session's guest.
+  const res = await http(generateToken(waiter), "post", `/sessions/${sessionId}/online-payment/cancel`);
+  assert.equal(res.status, 403, JSON.stringify(res.body));
+});
+
 test("a demoted admin's token cannot close a bill unpaid", async () => {
   const { restaurant, owner, admin } = await fixture();
   const sessionId = await unpaidTable(restaurant);

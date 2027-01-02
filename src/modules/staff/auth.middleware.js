@@ -51,13 +51,15 @@ const currentPosition = async (req) => {
 export const requireRole = (...allowed) => asyncRoute(async (req, res, next) => {
   if (!req.user) return res.status(401).json({ message: "Unauthorized" });
   const { role } = req.user;
+  // What routes may ask for: the token's role, plus "admin" and "owner".
   const identities = new Set([role]);
   if (role === "employee") {
     const position = await currentPosition(req);
     if (!position) return res.status(401).json({ message: "Unauthorized" });
     req.user = { ...req.user, position };
-    identities.add(position);
-    if (position === "owner") identities.add("admin");
+    // Positions are free text: one named "guest" must not count as a guest.
+    if (position === "owner") identities.add("owner").add("admin");
+    if (position === "admin") identities.add("admin");
   }
   const hasAccess = allowed.some((entry) => identities.has(entry));
   if (!hasAccess) return res.status(403).json({ message: "Forbidden" });
