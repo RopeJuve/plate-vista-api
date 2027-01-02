@@ -48,6 +48,7 @@ import Payment from "../payments/payment.model.js";
 import { serializePayment } from "../payments/serialize.js";
 import { askToSign } from "../payments/signing.js";
 import Restaurant from "../restaurants/restaurant.model.js";
+import { assertOpenForGuests } from "../restaurants/openingGuard.js";
 import { isTseActive } from "../tse/tse.service.js";
 import { correctionFor, dropsSignature } from "./order.signing.js";
 
@@ -275,6 +276,7 @@ export const createOrder = async (ctx, input) => {
             await assertBillUnpaid(ctx.restaurantId, session._id, mongoSession);
             assertTakesMoreOrders(session);
           }
+          if (ctx.actor?.type === "guest") await assertOpenForGuests(ctx.restaurantId, mongoSession);
           if (resolved.opened) {
             openedMeta = { session, tableNumber: resolved.tableNumber };
           }
@@ -393,6 +395,7 @@ export const updateOrder = async (ctx, input) => {
         await assertBoundGuestSession(ctx, mongoSession);
       }
       await assertBillUnpaid(ctx.restaurantId, current.sessionId, mongoSession);
+      if (ctx.actor?.type === "guest") await assertOpenForGuests(ctx.restaurantId, mongoSession);
       if (payload.pickup && !current.held) {
         const message = "Only an unpaid pickup has a guest name to change";
         throw new AppError("VALIDATION", message, 400, { fields: { pickup: message } });

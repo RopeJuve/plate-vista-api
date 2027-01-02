@@ -159,11 +159,12 @@ const sameCode = (given, expected) => {
 // The first guest to scan a vacant table opens the session and gets its join
 // code. Anyone scanning an open table must enter that code (or present their
 // own earlier token for this session), so a photo of the QR code alone is not
-// enough to order to someone else's table.
+// enough to order to someone else's table. Outside Opening Hours a vacant table
+// stays vacant.
 export const issueTableToken = async (qrCode, authHeader, input = {}) => {
   const body = parseOrThrow(tableJoinSchema, input || {});
   const table = await findByQrCode(qrCode);
-  const { session, opened } = await openOrJoinSessionWithRetry(table.restaurantId, table._id);
+  const { session, opened } = await openOrJoinSessionWithRetry(table.restaurantId, table._id, { byGuest: true });
   if (opened) announceSessionOpened(table.restaurantId, session, { tableNumber: table.tableNumber });
 
   const previous = decodeOrNull(body.guestToken);
