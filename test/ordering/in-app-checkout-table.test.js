@@ -424,6 +424,71 @@ test("when the time to pay runs out the page reads so, until the Bill opens agai
   assert.equal((await t.order()).ok, true);
 });
 
+// The time to pay is over by the server's clock, and no webhook said so.
+const runOut = (t) =>
+  TableSession.updateOne(
+    { _id: t.sessionId, restaurantId: t.restaurantId },
+    { $set: { "paymentInProgress.expiresAt": new Date(Date.now() - 1000) } }
+  );
+
+test("a guest who pays after the time ran out gets a new Checkout, though Stripe's webhook never came", async () => {
+  const t = await seat();
+  const first = await begin(t);
+  await runOut(t);
+  await reads(t, isNotOpen("expired"));
+  const again = await begin(t);
+  assert.notEqual(again.checkoutId, first.checkoutId);
+  await assertStopped(t, first.checkoutId, "EXPIRED");
+  assert.equal((await t.read()).body.checkout.expiresAt, again.body.expiresAt);
+  // The webhook comes after all: it is about the payment that is over.
+  await tell(t, first.checkoutId, "expired");
+  assert.equal((await t.read()).body.state, "open");
+});
+
+test("guests who pay at the same moment after the time ran out get one new Checkout", async () => {
+  const t = await seat();
+  const other = await t.sitDown();
+  await begin(t);
+  await runOut(t);
+  const taps = await Promise.all([t.start(), t.start(other), t.start()]);
+  for (const { status, body } of taps) assert.deepEqual([status, body], [200, taps[0].body], JSON.stringify(body));
+  assert.equal(stripe.checkoutSessionsCreated(), 2);
+  assert.equal((await t.read()).body.state, "open");
+});
+
+test("a guest who pays after the time ran out never pays a second time for a payment that Stripe has", async () => {
+  const paid = await seat();
+  stripe.completeCheckoutSession((await begin(paid)).checkoutId);
+  await runOut(paid);
+  const refused = await paid.start();
+  assert.deepEqual([refused.status, refused.body.code], [409, "ONLINE_PAYMENT_UNAVAILABLE"]);
+  assert.equal((await paid.guest.event("bill.paid")).method, "ONLINE");
+
+  const processing = await seat();
+  stripe.processCheckoutSession((await begin(processing)).checkoutId);
+  await runOut(processing);
+  const waiting = await processing.start();
+  assert.deepEqual([waiting.status, waiting.body.code], [409, "BILL_PAYING_ONLINE"]);
+
+  const unknown = await seat();
+  await begin(unknown);
+  await runOut(unknown);
+  stripe.setDown(true);
+  const failed = await unknown.start();
+  assert.deepEqual([failed.status, failed.body.code], [502, "PAYMENT_PROVIDER_ERROR"]);
+  stripe.setDown(false);
+  for (const t of [processing, unknown]) assert.equal((await t.bill()).session.status, "paying");
+  assert.equal(stripe.checkoutSessionsCreated(), 3);
+});
+
+test("an app without the in-app Checkout still waits for Stripe's webhook after the time ran out", async () => {
+  const t = await seat();
+  await t.startWith(undefined);
+  await runOut(t);
+  const refused = await t.startWith(undefined);
+  assert.deepEqual([refused.status, refused.body.code], [409, "ONLINE_PAYMENT_UNAVAILABLE"]);
+});
+
 test("a delayed payment on the in-app Checkout is confirmed until it fails, and then the Bill opens", async () => {
   const t = await seat();
   const { checkoutId } = await begin(t);

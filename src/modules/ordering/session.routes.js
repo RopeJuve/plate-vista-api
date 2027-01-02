@@ -2,6 +2,7 @@ import express from "express";
 import { asyncRoute } from "../../shared/asyncRoute.js";
 import { AppError } from "../../shared/errors.js";
 import { checkId, requireAuth, requireRole, requireTenant } from "../staff/auth.middleware.js";
+import { CHECKOUT_KIND } from "./session.model.js";
 import { closeSession } from "./session.service.js";
 import { getSessionBill } from "./order.service.js";
 import { assertNotHidden } from "./pickup.service.js";
@@ -13,7 +14,7 @@ import { closeSessionSchema, startOnlinePaymentSchema } from "../payments/paymen
 import { parseOrThrow } from "../../shared/validate.js";
 import { canPayBillOnline } from "../payouts/payout.service.js";
 import { getRunningCheckout, startOnlinePayment } from "../payments/onlinePayment.service.js";
-import { unfreezeBill } from "../payments/unfreeze.js";
+import { endExpiredOnlinePayment, unfreezeBill } from "../payments/unfreeze.js";
 import {
   presentTestCard,
   retryCardReaderPayment,
@@ -133,10 +134,10 @@ sessionRouter.post(
       throw new AppError("NOT_FOUND", "Not found", 404);
     }
     const { checkout } = parseOrThrow(startOnlinePaymentSchema, req.body ?? {});
-    const result = await startOnlinePayment(
-      { restaurantId: req.tenant.restaurantId, requestId: req.id, checkoutKind: checkout },
-      req.params.id
-    );
+    const ctx = { restaurantId: req.tenant.restaurantId, requestId: req.id, checkoutKind: checkout };
+    // An app that only knows the hosted Checkout gets the answers it always got.
+    if (checkout === CHECKOUT_KIND.IN_APP) await endExpiredOnlinePayment(ctx, req.params.id);
+    const result = await startOnlinePayment(ctx, req.params.id);
     res.status(200).json(result);
   })
 );

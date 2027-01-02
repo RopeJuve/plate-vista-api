@@ -25,12 +25,13 @@ const payingOnline = () =>
 // the guest gets BILL_PAYING_ONLINE.
 // `reason` is bill.unfrozen's: CANCELLED, or STAFF_PAYMENT for a staff
 // payment or close. A card reader payment is left alone here
-// (cardReaderPaymentEnd.js ends those; endPaymentInProgress ends either).
+// (cardReaderPaymentEnd.js ends those; endPaymentInProgress ends either), and
+// so is an online one that `onlyIf(attempt)` says is not meant.
 // Returns { status } of the session afterwards.
 export const unfreezeBill = async (
   ctx,
   sessionId,
-  { evenIfStripeFails = false, reason = UNFREEZE_REASON.CANCELLED } = {}
+  { evenIfStripeFails = false, reason = UNFREEZE_REASON.CANCELLED, onlyIf = () => true } = {}
 ) => {
   const session = await TableSession.findOne({ _id: sessionId, restaurantId: ctx.restaurantId })
     .select("status paymentInProgress")
@@ -40,6 +41,7 @@ export const unfreezeBill = async (
   if (session.status !== "paying" || session.paymentInProgress?.kind !== PAYMENT_IN_PROGRESS_KIND.ONLINE) {
     return { status: session.status };
   }
+  if (!onlyIf(session.paymentInProgress)) return { status: session.status };
 
   const { attemptId, checkoutSessionId } = session.paymentInProgress;
   // Without a Checkout Session id, Stripe has not made one yet, or never did.
@@ -89,6 +91,15 @@ export const unfreezeBill = async (
   }
   return { status: await sessionStatusOf(ctx.restaurantId, sessionId) };
 };
+
+// Before a guest starts to pay: ends an online payment whose time is up, which
+// the bill stays frozen for until Stripe's webhook arrives, if it ever does.
+// One that is still running is left alone. Throws like unfreezeBill.
+export const endExpiredOnlinePayment = (ctx, sessionId) =>
+  unfreezeBill(ctx, sessionId, {
+    reason: UNFREEZE_REASON.EXPIRED,
+    onlyIf: ({ expiresAt }) => expiresAt.getTime() <= Date.now(),
+  });
 
 // Staff win (GLOSSARY.md, Bill): before staff record a payment or close the
 // table, whatever payment the bill is frozen for ends, online or on a card
