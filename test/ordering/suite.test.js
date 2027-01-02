@@ -2360,9 +2360,11 @@ test("the 11th message within 10s is RATE_LIMITED", async () => {
   const place = await fixture();
   const staff = await connect(place.token);
   const ids = Array.from({ length: 11 }, () => randomUUID());
-  for (const id of ids) {
-    staff.ws.send(JSON.stringify({ type: "nope", requestId: id, payload: {} }));
-  }
+  const send = (id) => staff.ws.send(JSON.stringify({ type: "nope", requestId: id, payload: {} }));
+  // Admitted first: until then the server holds only 10 messages, and closes the socket on the 11th.
+  send(ids[0]);
+  await waitFor(staff.messages, (message) => message.requestId === ids[0]);
+  for (const id of ids.slice(1)) send(id);
   const last = await waitFor(staff.messages, (message) => message.requestId === ids[10]);
   assert.equal(last.error.code, "RATE_LIMITED");
   assert.ok(last.error.details.retryAfterMs > 0);
