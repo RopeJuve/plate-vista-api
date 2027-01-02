@@ -2,6 +2,7 @@ import express from "express";
 import { asyncRoute } from "../../shared/asyncRoute.js";
 import { AppError } from "../../shared/errors.js";
 import { checkId, requireAuth, requireRole, requireTenant } from "../staff/auth.middleware.js";
+import { CHECKOUT_KIND } from "./session.model.js";
 import { closeSession } from "./session.service.js";
 import { getSessionBill } from "./order.service.js";
 import { assertNotHidden } from "./pickup.service.js";
@@ -9,11 +10,11 @@ import { recordPayment } from "../payments/payment.service.js";
 import { listBillRefunds, refundPickup, retryRefund } from "../payments/refund.service.js";
 import { getReceiptTokenForSession } from "../payments/receipt.service.js";
 import { receiptTokenLimiter } from "../../shared/rateLimiters.js";
-import { closeSessionSchema } from "../payments/payment.schemas.js";
+import { closeSessionSchema, startOnlinePaymentSchema } from "../payments/payment.schemas.js";
 import { parseOrThrow } from "../../shared/validate.js";
 import { canPayBillOnline } from "../payouts/payout.service.js";
-import { startOnlinePayment } from "../payments/onlinePayment.service.js";
-import { unfreezeBill } from "../payments/unfreeze.js";
+import { getRunningCheckout, startOnlinePayment } from "../payments/onlinePayment.service.js";
+import { endExpiredOnlinePayment, unfreezeBill } from "../payments/unfreeze.js";
 import {
   presentTestCard,
   retryCardReaderPayment,
@@ -24,17 +25,21 @@ import { cancelCardReaderPayment } from "../payments/cardReaderPaymentEnd.js";
 
 const sessionRouter = express.Router();
 
-// A valid id, and for staff not that of an online Pickup nobody has paid.
+// A valid id of a session this user may reach: for a guest only the one bound
+// to their table token, even after it is closed; for staff any of their
+// restaurant's, but not that of an online Pickup nobody has paid.
 const checkSession = [
   checkId,
   asyncRoute(async (req, _res, next) => {
-    if (req.user.role !== "guest") await assertNotHidden(req.tenant.restaurantId, req.params.id);
+    if (req.user.role !== "guest") {
+      await assertNotHidden(req.tenant.restaurantId, req.params.id);
+    } else if (req.user.sessionId !== req.params.id) {
+      throw new AppError("NOT_FOUND", "Not found", 404);
+    }
     next();
   }),
 ];
 
-// Staff read any session of their restaurant; a guest reads only the session
-// bound to their table token, even after it is closed.
 sessionRouter.get(
   "/:id/bill",
   requireAuth,
@@ -42,9 +47,6 @@ sessionRouter.get(
   requireTenant,
   checkSession,
   asyncRoute(async (req, res) => {
-    if (req.user.role === "guest" && req.user.sessionId !== req.params.id) {
-      throw new AppError("NOT_FOUND", "Not found", 404);
-    }
     const bill = await getSessionBill(req.tenant, req.params.id);
     // Staff see it too, for information; only a guest acts on it.
     const canPayOnline = await canPayBillOnline(req.tenant.restaurantId, bill);
@@ -56,8 +58,7 @@ sessionRouter.get(
   })
 );
 
-// Polled by the guest's app after paying, until the payment exists. Same
-// access as the bill: a guest reaches only their own session, even closed.
+// Polled by the guest's app after paying, until the payment exists.
 sessionRouter.get(
   "/:id/receipt-token",
   receiptTokenLimiter,
@@ -66,9 +67,6 @@ sessionRouter.get(
   requireTenant,
   checkSession,
   asyncRoute(async (req, res) => {
-    if (req.user.role === "guest" && req.user.sessionId !== req.params.id) {
-      throw new AppError("NOT_FOUND", "Not found", 404);
-    }
     const result = await getReceiptTokenForSession(req.tenant.restaurantId, req.params.id);
     res.status(result.status === "PAYING" ? 202 : 200).json(result);
   })
@@ -121,7 +119,7 @@ sessionRouter.post(
 );
 
 // A guest of this session, or staff, starts paying the whole bill online.
-// The response sends the browser to Stripe.
+// The response sends the browser to the Checkout.
 sessionRouter.post(
   "/:id/online-payment",
   requireAuth,
@@ -129,20 +127,34 @@ sessionRouter.post(
   requireTenant,
   checkSession,
   asyncRoute(async (req, res) => {
-    if (req.user.role === "guest" && req.user.sessionId !== req.params.id) {
-      throw new AppError("NOT_FOUND", "Not found", 404);
-    }
-    const result = await startOnlinePayment(
-      { restaurantId: req.tenant.restaurantId, requestId: req.id },
-      req.params.id
-    );
+    const { checkout } = parseOrThrow(startOnlinePaymentSchema, req.body ?? {});
+    const ctx = { restaurantId: req.tenant.restaurantId, requestId: req.id, checkoutKind: checkout };
+    // An app that only knows the hosted Checkout gets the answers it always got.
+    if (checkout === CHECKOUT_KIND.IN_APP) await endExpiredOnlinePayment(ctx, req.params.id);
+    const result = await startOnlinePayment(ctx, req.params.id);
     res.status(200).json(result);
   })
 );
 
-// The guest went back from Stripe, or an owner or admin unfreezes the bill by
-// hand. Not frozen: nothing to do. Staff win even when Stripe is down; a
-// guest then gets 502 and the bill stays frozen until Stripe expires it.
+// The Checkout page reads the payment that is running when it opens, reloads or
+// is returned to. What it answers can be paid with, so only the guest gets it,
+// and nobody may keep it.
+sessionRouter.get(
+  "/:id/online-payment",
+  requireAuth,
+  requireRole("guest"),
+  requireTenant,
+  checkSession,
+  asyncRoute(async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const ctx = { restaurantId: req.tenant.restaurantId, requestId: req.id };
+    res.status(200).json(await getRunningCheckout(ctx, req.params.id));
+  })
+);
+
+// The guest went back from the Checkout, or an owner or admin unfreezes the
+// bill by hand. Not frozen: nothing to do. Staff win even when Stripe is down;
+// a guest then gets 502 and the bill stays frozen until Stripe expires it.
 sessionRouter.post(
   "/:id/online-payment/cancel",
   requireAuth,
@@ -150,14 +162,10 @@ sessionRouter.post(
   requireTenant,
   checkSession,
   asyncRoute(async (req, res) => {
-    const isGuest = req.user.role === "guest";
-    if (isGuest && req.user.sessionId !== req.params.id) {
-      throw new AppError("NOT_FOUND", "Not found", 404);
-    }
     const result = await unfreezeBill(
       { restaurantId: req.tenant.restaurantId, requestId: req.id },
       req.params.id,
-      { evenIfStripeFails: !isGuest }
+      { evenIfStripeFails: req.user.role !== "guest" }
     );
     res.status(200).json(result);
   })

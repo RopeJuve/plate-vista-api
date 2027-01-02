@@ -10,6 +10,7 @@ Background:
 - [ADR-0008: Card readers are server-driven Stripe smart readers; no Tap to Pay](adr/0008-card-readers-are-server-driven-smart-readers-no-tap-to-pay.md)
 - [ADR-0010: A Pickup is a session without a table](adr/0010-a-pickup-is-a-session-without-a-table.md)
 - [ADR-0012: A Refund is its own signed record](adr/0012-a-refund-is-its-own-signed-record.md)
+- [ADR-0013: Guests pay on our own Checkout, with Stripe's fields in it](adr/0013-guests-pay-on-our-own-checkout-with-stripes-fields.md)
 - [`GLOSSARY.md` → Paying](../GLOSSARY.md#paying): Bill, Payment, Refund, Receipt, TSE, VAT Rate
 
 The realtime part is in [`src/realtime/PROTOCOL.md`](../src/realtime/PROTOCOL.md) as v2.3, v2.5 for online payments, v2.7 for card reader payments, and v2.8 for Pickups and Refunds.
@@ -201,12 +202,13 @@ GET  /r/:slug/pickup
   -> 200 PickupAvailability               whether a guest can start one now; ask before a cart is filled
   -> 404 NOT_FOUND                        unknown slug, or the restaurant is inactive
 
-POST /r/:slug/pickups  { clientOrderId: uuid, guestName: string, items: [{ productId, quantity, notes? }] }
-  -> 201 PickupCheckout                   started; send the browser to url (Stripe)
+POST /r/:slug/pickups  { clientOrderId: uuid, guestName: string, items: [{ productId, quantity, notes? }],
+                          checkout?: CheckoutKind }        (#168) see The Checkout: hosted or in the app; default 'hosted'
+  -> 201 PickupCheckout                   started; send the browser to url
   -> 200 PickupCheckout                   the same clientOrderId again: the same Pickup, never a second one;
                                           paid: true also when Stripe took the payment and its webhook is still to come (#152)
   -> 400 VALIDATION { fields }            guestName is required, 1–60 characters after trimming; items as in order.create;
-                                          clientOrderId already used by another kind of order
+                                          clientOrderId already used by another kind of order; checkout is not a CheckoutKind
   -> 404 NOT_FOUND                        unknown slug, or the restaurant is inactive
   -> 409 PICKUP_DISABLED                  the restaurant does not offer pickup
   -> 409 PICKUP_UNAVAILABLE               the server cannot take Pickups at the moment (#152); nothing was started or paid
@@ -219,6 +221,7 @@ POST /r/:slug/pickups  { clientOrderId: uuid, guestName: string, items: [{ produ
   -> 409 BILL_PAYING_ONLINE               this clientOrderId's payment is still being processed (see Abandoned, below): don't start another
   -> 429 RATE_LIMITED { retryAfterMs }    too many new checkouts from this client at this restaurant (#160)
   -> 502 PAYMENT_PROVIDER_ERROR           Stripe failed; send the same clientOrderId again
+  -> 503 STRIPE_NOT_CONFIGURED            (#168) only with checkout 'in_app': the server has no publishable key; nothing was started
 ```
 
 ```ts
@@ -232,15 +235,16 @@ PickupAvailability = {
 PickupCheckout = {
   pickupToken: string,          // 32 hex characters; the only key to this Pickup, so keep it out of logs and shared pages
   paid: bool,                   // true: go to the status page; url and expiresAt are null
-  url: string | null,           // Stripe Checkout
+  url: string | null,           // the Checkout: Stripe's page, or this Pickup's own Checkout page in the guest app
   expiresAt: string | null,     // about 30 min after the start
   totalCents: int,
+  stripeFields?: StripeFields | null,   // (#168) only when the request said checkout 'in_app'; null when paid, and for a hosted Checkout
 }
 ```
 
 - **Prices come from the menu.** A price in the request is ignored. Show `totalCents` if it differs from the cart's.
-- **One `clientOrderId` per attempt.** Repeat it after a double tap, a lost connection or a `502`: it answers the same checkout, or starts Stripe's again if that never finished. Stripe is asked how that checkout stands (#152): one the guest has finished is never handed out again, but answers `paid: true`, or `BILL_PAYING_ONLINE` while the payment is processed. If Stripe can't be asked, the answer is the same `url`; a finished checkout can't be paid twice there. The items and name of a repeat are not read, so a changed cart needs a new `clientOrderId`.
-- **Back from Stripe.** Both addresses are the Pickup's status page: `${GUEST_APP_URL}/r/:slug/pickup/:pickupToken?payment=return` after paying, `...?payment=cancelled` after going back. On `cancelled`, call `POST /pickups/:pickupToken/cancel` (Following a Pickup, below) and follow its answer.
+- **One `clientOrderId` per attempt.** Repeat it after a double tap, a lost connection or a `502`: it answers the same checkout, or starts Stripe's again if that never finished. Stripe is asked how that checkout stands (#152): one the guest has finished is never handed out again, but answers `paid: true`, or `BILL_PAYING_ONLINE` while the payment is processed. If Stripe can't be asked, the answer is the same `url`; a finished checkout can't be paid twice there. The items and name of a repeat are not read, so a changed cart needs a new `clientOrderId`. Neither is its `checkout` (#168): the Checkout stays the kind it was started as (see [The Checkout](#the-checkout-hosted-or-in-the-app-168)).
+- **Back from Stripe's hosted page.** Both addresses are the Pickup's status page: `${GUEST_APP_URL}/r/:slug/pickup/:pickupToken?payment=return` after paying, `...?payment=cancelled` after going back. On `cancelled`, call `POST /pickups/:pickupToken/cancel` (Following a Pickup, below) and follow its answer.
 - **Paid** means Stripe's webhook recorded the Payment, on the restaurant's own Payout Account, with a Receipt, in the same way as at a table. That releases the order, once, however often or concurrently Stripe reports it (Paying a Pickup, above).
 - **Until then it is invisible to staff:** not on the board, in events, order history, statistics or items-sold counts, not signed, without a Pickup Number; every `/sessions/:id/…` route answers staff `404` for it.
 - **Abandoned (#158).** A Pickup that is not paid closes when the guest cancels it, when its checkout expires, or when a delayed payment fails. A sweep closes the expired ones where the other jobs run (`ENABLE_JOBS=true`, within a minute), so it needs neither the guest nor Stripe's webhook. It is never opened again: trying again is a new Pickup with a new `clientOrderId`.
@@ -256,13 +260,19 @@ PickupCheckout = {
 
 ## Following a Pickup (public, no auth, rate-limited, #159)
 
-The guest follows an online Pickup from its status page. The `pickupToken` is the only key, as the `receiptToken` is for a Receipt: no slug, no sign-in, and nothing about any other order.
+The guest follows an online Pickup from its status page. The `pickupToken` is the only key, as the `receiptToken` is for a Receipt: no slug, no sign-in, and nothing about any other order. Its holder can read the Pickup, cancel it before it is paid, and pay it (#168).
 
 ```
 GET  /pickups/:pickupToken
   -> 200 PickupStatus                     also after the Pickup closed
   -> 404 NOT_FOUND                        no such Pickup
   -> 429 RATE_LIMITED
+
+GET  /pickups/:pickupToken/checkout       (#168) the Checkout that is running; never starts, renews or ends one
+  -> 200 RunningCheckout                  also when there is none; see The Checkout
+  -> 404 NOT_FOUND
+  -> 429 RATE_LIMITED
+  -> 503 STRIPE_NOT_CONFIGURED            an in-app Checkout is running, but the server has no publishable key any more
 
 POST /pickups/:pickupToken/guest-token
   -> 200 { token }                        a read-only guest token for the socket, valid 4 h
@@ -496,7 +506,7 @@ payment.signFailed { paymentId }          // staff room only
 
 The guest pays the whole **Bill** online through Stripe; the money goes to the restaurant's **Payout Account** ([ADR-0006](adr/0006-online-payments-go-to-the-restaurants-own-stripe-connect-account.md)). Only the Stripe webhook records an online Payment; neither the guest's device nor the frontend ever does. API tickets: #61 (Payout Account), #62 (switch, `canPayOnline`), #63 (start, freeze), #64 (webhook), #65 (Late Payment refund), #66 (unfreeze).
 
-Every route here answers 503 `STRIPE_NOT_CONFIGURED` when the server has no Stripe keys.
+Every route here answers 503 `STRIPE_NOT_CONFIGURED` when the server has no Stripe secret key.
 
 ### Payout Account (owner only; admin, bar, kitchen, guest → 403)
 
@@ -531,14 +541,73 @@ GET /sessions/:id/bill (existing)  + canPayOnline: bool
 
 **Frozen bill:** while a guest is paying online, or staff take a card reader payment, the session's `status` is `paying` (see **Bill** in `GLOSSARY.md`). New orders and ticket cancels fail with 409 `BILL_FROZEN`; staff can still move tickets forward.
 
+### The Checkout: hosted or in the app (#168)
+
+The **Checkout** (see `GLOSSARY.md`) is Stripe's hosted page, or our own page in the guest app with Stripe's fields in it ([ADR-0013](adr/0013-guests-pay-on-our-own-checkout-with-stripes-fields.md)). Both are served side by side, for a table's Bill and for an online Pickup. The client says which one it wants when it starts the payment: `POST /r/:slug/pickups` and `POST /sessions/:id/online-payment` take an optional `checkout`.
+
+```ts
+CheckoutKind = 'hosted' | 'in_app'      // in the request; 'hosted' when left out
+
+// What Stripe's browser library needs to show the fields. In no event, and never to be logged or put in an address.
+StripeFields = {
+  clientSecret: string,                 // the Checkout Session's
+  stripeAccountId: string,              // the restaurant's Payout Account: the library's `stripeAccount` option
+  publishableKey: string,               // Plate Vista's; always use this one, it belongs to the same Stripe mode as the Checkout
+}
+
+RunningCheckout = {
+  state: 'open' | 'confirming' | 'expired' | 'paid' | 'none' | 'over',
+  checkout: {                           // only when `open`, null otherwise
+    url: string,
+    expiresAt: string,
+    totalCents: int,
+    stripeFields: StripeFields | null,  // null: it is a hosted one, go to url
+  } | null,
+}
+```
+
+- **Without `checkout`, or with `'hosted'`, every answer is as it was before**, with no new field.
+- **With `'in_app'`** the answer also has `stripeFields`. When it is `null` and there is a `url`, the Checkout that runs is a hosted one: go to its `url`.
+- **`url` is always present** while there is a Checkout to pay on. For an in-app one it is its page in the guest app, for clients that did not ask for it too, so they get somewhere they can pay:
+  - a Pickup's: `${GUEST_APP_URL}/r/:slug/pickup/:pickupToken/checkout`
+  - a table's: `${GUEST_APP_URL}/r/:slug/t/:qrCode/checkout`
+- **That page is also the only return address** (Stripe's `return_url`): a payment method that leaves the page, such as PayPal or a bank's confirmation, comes back to exactly this address, whether or not the guest paid. Nothing in it says how it went: read the running Checkout. There is no `?payment=return` or `?payment=cancelled`.
+- **One payment, one Checkout.** Whoever starts again while one runs gets that one, of the kind it was started as.
+- **Going back is the page's to notice:** it calls the same cancel as before, with the same answers. Loading, reloading or returning to the page must not.
+- **Everything about the money is the same for both:** freezing, expiry, what counts as paid, delayed payments, cancelling, staff winning and Late Payments.
+- **The guest's email:** Stripe requires one to pay on an in-app Checkout. It is collected in Stripe's own fields, or comes from the wallet. The API neither takes nor stores it.
+- **Euros only:** an in-app Checkout never offers another currency.
+- **Not configured:** without Stripe's publishable key on the server, `'in_app'` answers 503 `STRIPE_NOT_CONFIGURED` and starts and freezes nothing. The hosted Checkout still works. It is not in `canPayOnline` or `PickupAvailability`.
+
+**Reading the running Checkout** is for when the page opens, reloads or is returned to, when its time runs out, and when confirming on Stripe's fields failed or nothing is known of it. Stripe may not tell an open page that its Checkout expired or was cancelled, so the page believes this answer and not what its fields look like: `GET /pickups/:pickupToken/checkout` for a Pickup, `GET /sessions/:id/online-payment` for a table's Bill, for a guest of that session only. It changes nothing: it never starts, renews, freezes or ends a payment. While one is running, Stripe is asked how it stands, and that decides between `open` (still to be paid), `confirming` (finished) and `expired`. If Stripe can't be asked within a few seconds, the answer is `open` until `expiresAt` and `expired` after it: a finished Checkout takes no second payment, and reading again tells more. Answers are never cached (`Cache-Control: no-store`).
+
+| `state` | Meaning | What the page does |
+|---|---|---|
+| `open` | the guest can pay on `checkout` | show the fields, or go to `url` for a hosted one |
+| `confirming` | the guest finished it on Stripe; the Payment is not recorded yet | say that it is being confirmed, never that it is paid; read `GET /pickups/:pickupToken`, or a table's `receipt-token`, until it is |
+| `expired` | the time to pay has run out; the Bill opens again, or the Pickup is abandoned, in a moment | say so, but not that nothing was paid or ordered: Stripe may not have been asked. Leaving the page calls the cancel, which asks Stripe first and settles it. A Pickup's `clientOrderId` is kept until it is settled: repeating it answers `paid: true`, `BILL_PAYING_ONLINE`, or `SESSION_CLOSED` once it ended unpaid, and only then a new one is used |
+| `paid` | the Payment is recorded | go to the status page or the receipt |
+| `none` | no Checkout is running: the Bill is not frozen for an online payment, or Stripe has not made the Checkout yet | start one (a Pickup with the same `clientOrderId`) |
+| `over` | the Pickup was abandoned, or the table was closed unpaid | nothing can be paid here any more |
+
 ### Paying online (the session's guest, or staff)
 
 ```
-POST /sessions/:id/online-payment
-  -> 200 { url, expiresAt }                 send the browser to url (Stripe); expiresAt is at most 30 min away
-                                             frozen already: the same url again, for anyone at the table
+POST /sessions/:id/online-payment  { checkout?: CheckoutKind }      (#168) the body is optional
+  -> 200 { url, expiresAt, stripeFields? }  send the browser to url; expiresAt is at most 30 min away
+                                             frozen already: the same Checkout again, for anyone at the table
+                                             stripeFields (#168): StripeFields | null, only with checkout 'in_app'
+  -> 400 VALIDATION { fields }              (#168) checkout is not a CheckoutKind
   -> 409 ONLINE_PAYMENT_UNAVAILABLE         canPayOnline is false
-  -> 502 PAYMENT_PROVIDER_ERROR             Stripe failed; the bill stays open
+  -> 409 BILL_PAYING_ONLINE                 (#168) only with checkout 'in_app': the last payment's time is up, but it is still being processed
+  -> 502 PAYMENT_PROVIDER_ERROR             Stripe failed; the bill stays open, or frozen when it was the last payment that could not be ended
+  -> 503 STRIPE_NOT_CONFIGURED              (#168) also with checkout 'in_app' without a publishable key; the bill stays open
+  -> 404                                     a guest token for another session
+
+GET  /sessions/:id/online-payment           (#168) the Checkout that is running; never starts one or freezes the bill
+                                             guest of this session only (staff → 403): its answer can be paid with
+  -> 200 RunningCheckout                    also when there is none; see The Checkout
+  -> 503 STRIPE_NOT_CONFIGURED              also when an in-app Checkout is running without a publishable key
   -> 404                                     a guest token for another session
 
 POST /sessions/:id/online-payment/cancel    guest of this session, owner, admin (bar/kitchen → 403)
@@ -548,9 +617,11 @@ POST /sessions/:id/online-payment/cancel    guest of this session, owner, admin 
   -> 404                                     a guest token for another session
 ```
 
+**A payment whose time is up (#168).** The bill can still be frozen for it while Stripe's webhook is on its way, or when that never arrives. A start with `checkout: 'in_app'` then ends it first, as a cancel does but with `bill.unfrozen` reason `EXPIRED`, and starts a new one; a payment that turns out to be paid is recorded instead. Without `'in_app'` the answer is 409 `ONLINE_PAYMENT_UNAVAILABLE` until the webhook arrives, as before.
+
 Every unfreeze expires the Stripe Checkout Session first, then the session is `open` and `bill.unfrozen` goes out.
 
-Stripe sends the guest back to their own table page, so the app finds the guest token there:
+Stripe's hosted page sends the guest back to their own table page, so the app finds the guest token there (an in-app Checkout has one return address, above):
 
 - `success_url` = `${GUEST_APP_URL}/r/:slug/t/:qrCode?payment=return`: wait for `bill.paid`, polling `GET /sessions/:id/receipt-token` as a backup (202 `PAYING` = not confirmed yet, 404 = not paid and no longer frozen).
 - `cancel_url` = `${GUEST_APP_URL}/r/:slug/t/:qrCode?payment=cancelled`: call `POST /sessions/:id/online-payment/cancel`.
@@ -588,7 +659,7 @@ OnlinePaymentRefund = {
 
 | Code | Status | When |
 |---|---|---|
-| `STRIPE_NOT_CONFIGURED` | 503 | the server has no Stripe keys |
+| `STRIPE_NOT_CONFIGURED` | 503 | the server has no Stripe secret key; or, for an in-app Checkout (#168), no publishable key |
 | `ONLINE_PAYMENT_UNAVAILABLE` | 409 | start while `canPayOnline` is false |
 | `PAYOUT_ACCOUNT_MISSING` | 409 | switching online payments before onboarding started (`connected: false`) |
 | `PAYMENT_PROVIDER_ERROR` | 502 | Stripe failed when starting, or when a guest cancels |
@@ -602,6 +673,8 @@ bill.frozen             { sessionId, expiresAt }                        // staff
 bill.unfrozen           { sessionId }                                   // staff room + session room
 online_payment.refunded { refund: OnlinePaymentRefund }                 // staff room only
 ```
+
+They are the same for both kinds of Checkout (#168), and none has its `url` or its client secret: another guest at the table reads the running Checkout.
 
 ## Card reader payments (Stripe Terminal)
 

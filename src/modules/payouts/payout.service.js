@@ -7,6 +7,7 @@ import { completeOnlinePayment, expireOnlinePayment, failOnlinePayment } from ".
 import { captureCardReaderAuthorization } from "../payments/cardReaderCapture.service.js";
 import { followStripeRefund } from "../payments/stripeRefund.service.js";
 import { failCardReaderAttempt } from "../payments/cardReaderFailure.service.js";
+import { ensureCheckoutDomain } from "./checkoutDomain.service.js";
 import { updatePayoutAccountSchema } from "./payout.schemas.js";
 import {
   assertStripeConfigured,
@@ -38,7 +39,7 @@ export const serializePayoutAccount = (restaurant) => {
 // values, so running it twice, or after a newer read, changes nothing wrong.
 const syncPayoutAccount = async (stripeAccountId) => {
   const { chargesEnabled, detailsSubmitted } = await retrievePayoutAccount(stripeAccountId);
-  return Restaurant.findOneAndUpdate(
+  const restaurant = await Restaurant.findOneAndUpdate(
     { "payoutAccount.stripeAccountId": stripeAccountId },
     {
       $set: {
@@ -48,6 +49,8 @@ const syncPayoutAccount = async (stripeAccountId) => {
     },
     { new: true, projection: { payoutAccount: 1 } }
   ).lean();
+  if (restaurant && chargesEnabled) await ensureCheckoutDomain(restaurant._id);
+  return restaurant;
 };
 
 // Until the Payout Account can take payments, every read asks Stripe, so the

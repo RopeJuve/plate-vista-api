@@ -128,3 +128,17 @@ test("menu import takes an optional Anthropic key and a model that defaults to C
   assert.equal(set.MENU_READER_MODEL, "claude-sonnet-5-5");
   assert.equal(loadEnv({ ...base, MENU_READER_MODEL: "" }).MENU_READER_MODEL, "claude-opus-5-5");
 });
+
+test("the publishable key goes to browsers, so it is optional but must be one, of the secret key's Stripe mode", () => {
+  assert.equal(loadEnv(base).STRIPE_PUBLISHABLE_KEY, undefined);
+  assert.equal(loadEnv({ ...base, STRIPE_PUBLISHABLE_KEY: "" }).STRIPE_PUBLISHABLE_KEY, undefined);
+  for (const [STRIPE_SECRET_KEY, STRIPE_PUBLISHABLE_KEY] of [["sk_test_1", "pk_test_1"], ["rk_live_1", "pk_live_1"]]) {
+    assert.equal(loadEnv({ ...base, STRIPE_SECRET_KEY, STRIPE_PUBLISHABLE_KEY }).STRIPE_PUBLISHABLE_KEY, STRIPE_PUBLISHABLE_KEY);
+  }
+  for (const [STRIPE_SECRET_KEY, STRIPE_PUBLISHABLE_KEY] of [["sk_test_1", "sk_test_1"], ["sk_live_1", "pk_test_1"], ["sk_test_1", "pk_live_1"]]) {
+    assert.throws(
+      () => loadEnv({ ...base, STRIPE_SECRET_KEY, STRIPE_PUBLISHABLE_KEY }),
+      (error) => /STRIPE_PUBLISHABLE_KEY/.test(error.message) && !/_(test|live)_1/.test(error.message)
+    );
+  }
+});

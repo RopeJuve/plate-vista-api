@@ -21,8 +21,12 @@ import {
 } from "../payments/onlinePayment.service.js";
 import { endOnlinePickup, PICKUP_END } from "../payments/onlinePickupEnd.js";
 import { latePaymentRefundOf } from "../payments/latePayment.service.js";
-import { stripeAccountOf } from "../payments/stripeContext.js";
-import { retrieveOnlinePaymentCheckout } from "../payouts/stripe.js";
+import {
+  askHowCheckoutStands,
+  assertCheckoutConfigured,
+  readRunningCheckout,
+  stripeFieldsFor,
+} from "../payments/runningCheckout.js";
 import { AppError, duplicateKeyOn } from "../../shared/errors.js";
 import { newLinkToken } from "../../shared/linkToken.js";
 import { countPickupCheckout } from "../../shared/rateLimiters.js";
@@ -51,7 +55,7 @@ const hold = async (ctx, { clientOrderId, guestName, items }) => {
         channel: PICKUP_CHANNEL.ONLINE,
         guestName,
         token: newLinkToken(),
-        attempt: newOnlineAttempt(priced.totalCents),
+        attempt: newOnlineAttempt(priced.totalCents, { checkoutKind: ctx.checkoutKind }),
         mongoSession,
       });
       await saveHeldOrder({ restaurantId: ctx.restaurantId, sessionId: session._id, clientOrderId, priced, mongoSession });
@@ -76,20 +80,22 @@ const refusal = (reason, details) => new AppError(reason, REFUSALS[reason], unde
 const unavailable = () => refusal("ONLINE_PAYMENT_UNAVAILABLE");
 const over = () => new AppError("SESSION_CLOSED", "This pickup was not paid in time; start a new one");
 
-const presentPaid = (session, payment) => ({
+const presentPaid = async (ctx, session, payment) => ({
   pickupToken: session.pickup.token,
   paid: true,
   url: null,
   expiresAt: null,
   totalCents: payment.amountCents,
+  ...(await stripeFieldsFor(ctx, null)),
 });
 
-const present = (session, attempt) => ({
+const present = async (ctx, session, attempt) => ({
   pickupToken: session.pickup.token,
   paid: false,
   url: attempt.url,
   expiresAt: attempt.expiresAt.toISOString(),
   totalCents: attempt.amountCents,
+  ...(await stripeFieldsFor(ctx, attempt)),
 });
 
 // The online Pickup this clientOrderId started before, or null. The id is
@@ -106,18 +112,20 @@ const findStarted = async ({ restaurantId }, clientOrderId) => {
 
 // Freezes the bill for a new attempt in place of one that never got as far as
 // a Checkout Session. Returns the session, or null when it has moved on.
-const renewAttempt = ({ restaurantId }, session) =>
-  TableSession.findOneAndUpdate(
+const renewAttempt = ({ restaurantId }, session) => {
+  const { attemptId, amountCents, checkoutKind } = session.paymentInProgress;
+  return TableSession.findOneAndUpdate(
     {
       _id: session._id,
       restaurantId,
       status: "paying",
-      "paymentInProgress.attemptId": session.paymentInProgress.attemptId,
+      "paymentInProgress.attemptId": attemptId,
       "paymentInProgress.url": { $exists: false },
     },
-    { $set: { paymentInProgress: newOnlineAttempt(session.paymentInProgress.amountCents) } },
+    { $set: { paymentInProgress: newOnlineAttempt(amountCents, { checkoutKind }) } },
     { new: true }
   ).lean();
+};
 
 // Gives the Pickup its Checkout Session, also when an earlier request froze
 // the bill and never finished (it crashed, or Stripe failed). Nobody is sent
@@ -129,7 +137,7 @@ const openCheckout = async (ctx, session) => {
   const attempt = frozen.paymentInProgress;
   const checkout = await askStripeForCheckout(ctx, frozen, attempt);
   if (!(await keepCheckout(ctx, frozen._id, attempt, checkout))) return null;
-  return present(frozen, { ...attempt, url: checkout.url });
+  return present(ctx, frozen, { ...attempt, ...checkout });
 };
 
 const findPayment = ({ restaurantId }, session) =>
@@ -157,30 +165,13 @@ const endWait = async (ctx, session) => {
   return end === PICKUP_END.PAID;
 };
 
-const STRIPE_PATIENCE_MS = 5000;
-
-// Whether the guest can still pay on the checkout they were sent to. When
-// Stripe cannot be asked the answer is yes: a finished checkout takes no second
-// payment, so sending the guest back there costs them nothing.
-const isStillPayable = async (ctx, session) => {
-  const { checkoutSessionId } = session.paymentInProgress;
-  try {
-    const stripeAccountId = await stripeAccountOf(ctx.restaurantId);
-    const { status } = await retrieveOnlinePaymentCheckout({ stripeAccountId, checkoutSessionId, timeoutMs: STRIPE_PATIENCE_MS });
-    return status === "open";
-  } catch (error) {
-    logger.warn(
-      { restaurantId: String(ctx.restaurantId), sessionId: String(session._id), requestId: ctx.requestId, err: error },
-      "a repeated online Pickup could not be checked with Stripe; the guest gets the same checkout"
-    );
-    return true;
-  }
-};
+// Whether the guest can still pay on the checkout they were sent to.
+const isStillPayable = async (ctx, session) => ["open", null].includes(await askHowCheckoutStands(ctx, session));
 
 // Where a Pickup started earlier stands: paid, on its way to Stripe, or over.
 const resume = async (ctx, session) => {
   const payment = await findPayment(ctx, session);
-  if (payment) return presentPaid(session, payment);
+  if (payment) return presentPaid(ctx, session, payment);
   const attempt = session.paymentInProgress;
   if (session.status !== "paying" || !attempt) throw over();
   if (!attempt.url) {
@@ -189,7 +180,7 @@ const resume = async (ctx, session) => {
     return openCheckout(ctx, session);
   }
   const expired = attempt.expiresAt.getTime() <= Date.now();
-  if (!expired && (await isStillPayable(ctx, session))) return present(session, attempt);
+  if (!expired && (await isStillPayable(ctx, session))) return present(ctx, session, attempt);
   // The guest has finished it, with the webhook still to come, or it expired.
   let paid;
   try {
@@ -201,7 +192,7 @@ const resume = async (ctx, session) => {
     throw error;
   }
   if (!paid) throw over();
-  return presentPaid(session, await findPayment(ctx, session));
+  return presentPaid(ctx, session, await findPayment(ctx, session));
 };
 
 const RESUME_ATTEMPTS = 3;
@@ -240,12 +231,14 @@ export const getPickupAvailability = async (slug) => {
 export const startOnlinePickup = async (slug, input, { requestId, clientIp } = {}) => {
   const payload = parseOrThrow(startOnlinePickupSchema, input ?? {});
   const restaurant = await findActive(slug);
-  const ctx = { restaurantId: restaurant._id, requestId, clientIp };
+  const ctx = { restaurantId: restaurant._id, requestId, clientIp, checkoutKind: payload.checkout };
   const replay = async () => ({ checkout: await resumeStarted(ctx, payload.clientOrderId), replayed: true });
 
   if (await findStarted(ctx, payload.clientOrderId)) return replay();
   const refused = await whyUnavailable(restaurant);
   if (refused) throw refusal(refused.reason, refused.details);
+  // Before anything is frozen for a page that could not show its fields.
+  assertCheckoutConfigured(ctx.checkoutKind);
   let session;
   try {
     session = await hold(ctx, payload);
@@ -256,6 +249,13 @@ export const startOnlinePickup = async (slug, input, { requestId, clientIp } = {
   }
   const checkout = await openCheckout(ctx, session);
   return checkout ? { checkout, replayed: false } : replay();
+};
+
+// The Checkout an online Pickup is being paid on, for whoever has its token:
+// the contract's RunningCheckout.
+export const getPickupCheckout = async (pickupToken, { requestId } = {}) => {
+  const session = await findByToken(pickupToken);
+  return readRunningCheckout({ restaurantId: session.restaurantId, requestId }, session);
 };
 
 // The guest gives up an online Pickup, proving it is theirs with its token.

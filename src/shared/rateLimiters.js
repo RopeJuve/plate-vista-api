@@ -48,7 +48,7 @@ export const receiptTokenLimiter = rateLimit({
   message: { code: "RATE_LIMITED", message: "Too many requests, please try again later" },
 });
 
-// Guards a Pickup's status page (its status, guest token and cancel) against
+// Guards a Pickup's status page (its status, Checkout, guest token and cancel) against
 // token guessing and scraping. Guests waiting at one counter often share its
 // Wi-Fi, and each reads again on every event, so it is looser than a receipt's.
 export const pickupStatusLimiter = rateLimit({

@@ -8,6 +8,9 @@ export const MENU_READER_DEFAULT_MODEL = "claude-opus-5-5";
 const emptyToUndefined = (value) =>
   value == null || value === "" ? undefined : value;
 
+// A Stripe key reads <kind>_<mode>_<random>, such as pk_test_...
+const stripeModeOf = (key) => key.split("_")[1];
+
 const schema = z
   .object({
     JWT_SECRET: z.string().min(1, "JWT_SECRET is required"),
@@ -31,6 +34,8 @@ const schema = z
       .optional(),
     ENABLE_JOBS: z.enum(["true", "false"]).default("false"),
     STRIPE_SECRET_KEY: z.string().optional(),
+    // Goes to guests' browsers for the in-app Checkout, so never a secret key.
+    STRIPE_PUBLISHABLE_KEY: z.string().startsWith("pk_", "must be Stripe's publishable key (pk_...)").optional(),
     STRIPE_WEBHOOK_SECRET: z.string().optional(),
     // Signing secret of the event destination for Accounts v2 thin events.
     STRIPE_ACCOUNT_WEBHOOK_SECRET: z.string().optional(),
@@ -43,6 +48,14 @@ const schema = z
     MENU_READER_MODEL: z.string().min(1).default(MENU_READER_DEFAULT_MODEL),
   })
   .superRefine((value, ctx) => {
+    const { STRIPE_SECRET_KEY: secretKey, STRIPE_PUBLISHABLE_KEY: publishableKey } = value;
+    if (secretKey && publishableKey && stripeModeOf(secretKey) !== stripeModeOf(publishableKey)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["STRIPE_PUBLISHABLE_KEY"],
+        message: "must belong to the same Stripe mode, test or live, as STRIPE_SECRET_KEY",
+      });
+    }
     if (value.NODE_ENV === "production") {
       for (const name of ["FISKALY_API_KEY", "FISKALY_API_SECRET", "ENCRYPTION_KEY"]) {
         if (!value[name]) {
@@ -106,6 +119,7 @@ export const loadEnv = (source = process.env) => {
     ENCRYPTION_KEY: emptyToUndefined(source.ENCRYPTION_KEY),
     ENABLE_JOBS: emptyToUndefined(source.ENABLE_JOBS),
     STRIPE_SECRET_KEY: emptyToUndefined(source.STRIPE_SECRET_KEY),
+    STRIPE_PUBLISHABLE_KEY: emptyToUndefined(source.STRIPE_PUBLISHABLE_KEY),
     STRIPE_WEBHOOK_SECRET: emptyToUndefined(source.STRIPE_WEBHOOK_SECRET),
     STRIPE_ACCOUNT_WEBHOOK_SECRET: emptyToUndefined(source.STRIPE_ACCOUNT_WEBHOOK_SECRET),
     STRIPE_APPLICATION_FEE_BPS: emptyToUndefined(source.STRIPE_APPLICATION_FEE_BPS),

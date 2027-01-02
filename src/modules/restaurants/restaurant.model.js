@@ -102,6 +102,16 @@ const restaurantSchema = new Schema(
           // registered under, made from the legal address with the first
           // reader. A Stripe detail, never shown.
           terminalLocationId: { type: String },
+          // The guest app's domain as registered on the account for our own
+          // Checkout (payouts/checkoutDomain.service.js), or when to try next;
+          // lockedUntil is set while one request or sweep is doing it.
+          checkoutDomain: {
+            type: new Schema(
+              { registered: { type: String }, nextTryAt: { type: Date }, lockedUntil: { type: Date } },
+              { _id: false }
+            ),
+            default: undefined,
+          },
         },
         { _id: false }
       ),

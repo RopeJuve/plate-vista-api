@@ -25,6 +25,7 @@ import {
   registerCardReader,
   removeCardReader,
   refundOnlinePayment,
+  registerPaymentMethodDomain,
   retrieveCardReaderPaymentDetails,
   retrieveCardReaderPaymentIntent,
   retrieveOnlinePaymentCheckout,
@@ -197,6 +198,23 @@ describe("Stripe contract (test mode)", { skip }, () => {
     await waitForStatus(paymentIntentId, ["canceled"]);
   });
 
+  // Stripe can't delete a domain, so this is not a new one on every run but one
+  // per API version: its first run registers it, later ones find it.
+  test("a payment method domain is registered once, on the Payout Account only, and can be validated", async () => {
+    const domain = `v${sdk.getConstant("DEFAULT_API_VERSION").replaceAll(".", "-")}.example.com`;
+    const onPayoutAccount = { stripeAccount: stripeAccountId };
+    const first = await registerPaymentMethodDomain({ stripeAccountId, domain });
+    assert.ok(["registered", "alreadyRegistered"].includes(first.outcome), first.outcome);
+    assert.equal((await registerPaymentMethodDomain({ stripeAccountId, domain })).outcome, "alreadyRegistered");
+
+    const { data } = await sdk.paymentMethodDomains.list({ domain_name: domain }, onPayoutAccount);
+    assert.equal(data.length, 1);
+    assert.equal((await sdk.paymentMethodDomains.list({ domain_name: domain })).data.length, 0);
+    // registerPaymentMethodDomain validates only an inactive domain.
+    const validated = await sdk.paymentMethodDomains.validate(data[0].id, {}, onPayoutAccount);
+    assert.equal(validated.apple_pay.status, "active");
+  });
+
   test("an online payment Checkout Session is made, read back and expired", async () => {
     const { checkoutSessionId, url } = await createOnlinePaymentCheckout({
       stripeAccountId,
@@ -216,6 +234,31 @@ describe("Stripe contract (test mode)", { skip }, () => {
     const checkout = await retrieveOnlinePaymentCheckout({ stripeAccountId, checkoutSessionId });
     assert.equal(checkout.amount_total, 1450);
     assert.equal(await hasOnlinePaymentFailed({ stripeAccountId, checkoutSessionId }), false);
+    assert.equal(await expireOnlinePaymentCheckout({ stripeAccountId, checkoutSessionId }), "expired");
+  });
+
+  test("an in-app Checkout Session is made in elements mode, once per attempt, read back and expired", async () => {
+    const request = {
+      stripeAccountId,
+      attemptId: randomUUID(),
+      lines: [{ quantity: 2, unitPriceCents: 450, title: "Espresso" }],
+      amountCents: 900,
+      applicationFeeCents: 1,
+      expiresAt: new Date(Date.now() + 31 * 60 * 1000),
+      returnUrl: "https://example.com/checkout",
+      metadata: { contractTest: run },
+    };
+    const made = await createOnlinePaymentCheckout(request);
+    const { checkoutSessionId } = made;
+    assert.equal(made.url, null);
+    assert.ok(made.clientSecret.startsWith(checkoutSessionId));
+    assert.deepEqual(await createOnlinePaymentCheckout(request), made);
+
+    const checkout = await retrieveOnlinePaymentCheckout({ stripeAccountId, checkoutSessionId });
+    assert.deepEqual(
+      [checkout.status, checkout.ui_mode, checkout.return_url, checkout.amount_total, checkout.currency],
+      ["open", "elements", request.returnUrl, 900, "eur"]
+    );
     assert.equal(await expireOnlinePaymentCheckout({ stripeAccountId, checkoutSessionId }), "expired");
   });
 });

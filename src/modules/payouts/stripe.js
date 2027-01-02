@@ -42,6 +42,23 @@ export const assertOnlinePaymentsConfigured = () => {
   if (!process.env.GUEST_APP_URL) throw notConfigured();
 };
 
+// The key Stripe's browser library loads the payment fields with, for the
+// in-app Checkout (ADR-0013). It goes to the guest's browser, so anything that
+// is not a publishable key, such as the secret one pasted in its place, counts
+// as none. Throws STRIPE_NOT_CONFIGURED without one.
+export const stripePublishableKey = () => {
+  const key = process.env.STRIPE_PUBLISHABLE_KEY;
+  if (!key?.startsWith("pk_")) throw notConfigured();
+  return key;
+};
+
+// For a call that must be made on the restaurant's Payout Account: without one
+// Stripe would act on the platform's own.
+const onAccount = (stripeAccountId) => {
+  if (!stripeAccountId) throw new Error("this Stripe call needs the restaurant's Payout Account");
+  return { stripeAccount: stripeAccountId };
+};
+
 // Requirements the owner still has to fill in before Stripe can decide.
 const OWNER_DUE = new Set(["currently_due", "past_due"]);
 
@@ -119,10 +136,44 @@ export const createOnboardingLink = async ({ stripeAccountId, refreshUrl, return
   return link.url;
 };
 
+// Short, because an owner or Stripe's webhook can be waiting; whoever calls it
+// tries again later.
+const DOMAIN_TIMEOUT = { timeout: 5_000, maxNetworkRetries: 0 };
+const DOMAIN_METHODS = ["amazon_pay", "apple_pay", "google_pay", "klarna", "link", "paypal"];
+const inactiveOn = (found) =>
+  DOMAIN_METHODS.filter((method) => found[method]?.status === "inactive").map((method) => ({
+    method,
+    reason: found[method].status_details?.error_message,
+  }));
+
+// Registers a web domain on the restaurant's Payout Account, which Apple Pay and
+// some other methods need before Stripe's fields show them there. Stripe's docs
+// don't say what registering a domain twice does, so it is looked up first. A
+// method that is inactive is validated once more. Returns the outcome
+// (`registered`, `alreadyRegistered`, or `switchedOff` when it was disabled in
+// the Stripe Dashboard, which we leave alone) and the methods still inactive;
+// throws when Apple Pay, the one that always needs it, is among those.
+export const registerPaymentMethodDomain = async ({ stripeAccountId, domain }) => {
+  const stripe = client();
+  const options = { ...onAccount(stripeAccountId), ...DOMAIN_TIMEOUT };
+  const { data } = await stripe.paymentMethodDomains.list({ domain_name: domain, limit: 1 }, options);
+  const existing = data[0];
+  if (existing && !existing.enabled) return { outcome: "switchedOff", inactive: [] };
+  let found = existing ?? (await stripe.paymentMethodDomains.create({ domain_name: domain }, options));
+  if (inactiveOn(found).length > 0) found = await stripe.paymentMethodDomains.validate(found.id, {}, options);
+  const inactive = inactiveOn(found);
+  const applePay = inactive.find(({ method }) => method === "apple_pay");
+  if (applePay) throw new Error(`Apple Pay is not active on ${domain}: ${applePay.reason ?? "Stripe gave no reason"}`);
+  return { outcome: existing ? "alreadyRegistered" : "registered", inactive };
+};
+
 // A Stripe Checkout Session for the whole bill, as a direct charge on the
 // restaurant's Payout Account (ADR-0006). Each line is one receipt line, so
 // Stripe's total is the bill's. A repeated attemptId returns the Checkout
-// Session Stripe made the first time instead of a second one.
+// Session Stripe made the first time instead of a second one. With `returnUrl`
+// the guest pays on our own page (elements mode, ADR-0013), which needs its
+// `clientSecret`, has no url at Stripe and takes euros only; otherwise on Stripe's hosted page,
+// at `url`, which takes `successUrl` and `cancelUrl`.
 export const createOnlinePaymentCheckout = async ({
   stripeAccountId,
   attemptId,
@@ -132,6 +183,7 @@ export const createOnlinePaymentCheckout = async ({
   expiresAt,
   successUrl,
   cancelUrl,
+  returnUrl,
   metadata,
 }) => {
   const checkout = await client().checkout.sessions.create(
@@ -146,16 +198,22 @@ export const createOnlinePaymentCheckout = async ({
         },
       })),
       expires_at: Math.floor(expiresAt.getTime() / 1000),
-      success_url: successUrl,
-      cancel_url: cancelUrl,
+      ...(returnUrl
+        ? { ui_mode: "elements", return_url: returnUrl, adaptive_pricing: { enabled: false } }
+        : { success_url: successUrl, cancel_url: cancelUrl }),
       metadata: { ...metadata, amountCents: String(amountCents) },
       ...(applicationFeeCents > 0
         ? { payment_intent_data: { application_fee_amount: applicationFeeCents } }
         : {}),
     },
-    { stripeAccount: stripeAccountId, idempotencyKey: `online-payment-${attemptId}` }
+    {
+      stripeAccount: stripeAccountId,
+      // Stripe refuses a key it has seen with other parameters, so each kind
+      // of Checkout has its own.
+      idempotencyKey: `online-payment-${returnUrl ? "in-app-" : ""}${attemptId}`,
+    }
   );
-  return { checkoutSessionId: checkout.id, url: checkout.url };
+  return { checkoutSessionId: checkout.id, url: checkout.url, clientSecret: checkout.client_secret };
 };
 
 // Reads a Checkout Session from the restaurant's Payout Account, as Stripe
@@ -319,13 +377,7 @@ export const refundOnlinePayment = async ({ stripeAccountId, paymentIntentId, ch
   return { refundId: refund.id };
 };
 
-// A Refund's money (ADR-0012), one Stripe refund per attempt. Without an
-// account Stripe would act on the platform's own.
-const onAccount = (stripeAccountId) => {
-  if (!stripeAccountId) throw new Error("a refund needs the restaurant's Payout Account");
-  return { stripeAccount: stripeAccountId };
-};
-
+// A Refund's money (ADR-0012), one Stripe refund per attempt.
 const toStripeRefund = (refund) => ({
   id: refund.id,
   attempt: Number(refund.metadata?.attempt),

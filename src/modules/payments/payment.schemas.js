@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { checkoutKindSchema } from "../ordering/order.schemas.js";
 
 export const recordPaymentSchema = z.object({
   method: z.enum(["CASH", "CARD_TERMINAL"], { error: "method must be CASH or CARD_TERMINAL" }),
@@ -15,6 +16,8 @@ export const recordPaymentSchema = z.object({
     .int("expectedTotalCents must be a whole number of cents")
     .min(0, "expectedTotalCents must be >= 0"),
 });
+
+export const startOnlinePaymentSchema = z.object({ checkout: checkoutKindSchema });
 
 export const refundSchema = z.object({
   reason: z
