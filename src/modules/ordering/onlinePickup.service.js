@@ -3,8 +3,7 @@
 // webhook records the Payment, which releases it (pickup.service.js).
 import mongoose from "mongoose";
 import Restaurant from "../restaurants/restaurant.model.js";
-import { openingStatus } from "../restaurants/openingHours.js";
-import { serializePublicProfile } from "../restaurants/profile.js";
+import { openingStatusOf } from "../restaurants/openingGuard.js";
 import Order from "./order.model.js";
 import TableSession, { PICKUP_CHANNEL } from "./session.model.js";
 import { openPickup, saveHeldOrder } from "./pickup.service.js";
@@ -225,8 +224,7 @@ const whyUnavailable = async (restaurant) => {
     return { reason: "ONLINE_PAYMENT_UNAVAILABLE" };
   }
   if (restaurant.onlinePickupPaused) return { reason: "ONLINE_PICKUP_PAUSED" };
-  // The hours and timezone guests are shown.
-  const { open, nextOpensAt } = openingStatus(serializePublicProfile(restaurant), Date.now());
+  const { open, nextOpensAt } = openingStatusOf(restaurant);
   return open ? null : { reason: "RESTAURANT_CLOSED", details: { nextOpensAt } };
 };
 

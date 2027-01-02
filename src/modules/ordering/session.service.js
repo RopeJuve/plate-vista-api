@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import Table from "../tables/table.model.js";
 import Restaurant from "../restaurants/restaurant.model.js";
+import { assertOpenForGuests } from "../restaurants/openingGuard.js";
 import { tableNumberOf } from "../tables/tableNumbers.js";
 import Order from "./order.model.js";
 import TableSession, { newSessionCode, SESSION_KIND } from "./session.model.js";
@@ -30,8 +31,9 @@ const claimTableOpening = async (restaurantId, mongoSession) => {
   }
 };
 
-// Runs inside the caller's transaction.
-export const openOrJoinSession = async (restaurantId, tableId, mongoSession) => {
+// Runs inside the caller's transaction. A guest (`byGuest`) opens no table
+// outside Opening Hours, but joins one that is open.
+export const openOrJoinSession = async (restaurantId, tableId, mongoSession, { byGuest = false } = {}) => {
   const existing = await TableSession.findOne({
     restaurantId,
     tableId,
@@ -42,6 +44,7 @@ export const openOrJoinSession = async (restaurantId, tableId, mongoSession) => 
   const table = await Table.findOne({ _id: tableId, restaurantId }).session(mongoSession);
   if (!table) throw new AppError("NOT_FOUND", "Not found", 404);
   await claimTableOpening(restaurantId, mongoSession);
+  if (byGuest) await assertOpenForGuests(restaurantId, mongoSession);
 
   const [created] = await TableSession.create(
     [
@@ -80,12 +83,12 @@ export const openOrJoinSessionSafe = async (restaurantId, tableId) =>
 
 // Returns { session, opened } so the caller knows whether this request opened
 // the session (first guest) or joined one that was already open.
-export const openOrJoinSessionWithRetry = async (restaurantId, tableId) => {
+export const openOrJoinSessionWithRetry = async (restaurantId, tableId, options) => {
   const mongoSession = await mongoose.startSession();
   try {
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
-        return await mongoSession.withTransaction(() => openOrJoinSession(restaurantId, tableId, mongoSession));
+        return await mongoSession.withTransaction(() => openOrJoinSession(restaurantId, tableId, mongoSession, options));
       } catch (error) {
         if (duplicateKeyOn(error) && attempt < 2) continue;
         throw error;

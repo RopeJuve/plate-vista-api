@@ -201,7 +201,7 @@ const placeAt = (t, time, settings) => {
   return place(settings);
 };
 
-test("outside Opening Hours guests cannot start one and learn when it opens; the counter and tables carry on", async (t) => {
+test("outside Opening Hours guests cannot start one and learn when it opens; staff carry on at the counter and at tables", async (t) => {
   // A Wednesday in winter: Berlin is one hour ahead of UTC.
   const p = await placeAt(t, "2027-01-13T08:00:00Z");
   await hoursAre(p, { wed: [{ open: "17:00", close: "22:00" }, { open: "11:00", close: "14:00" }] });
