@@ -25,17 +25,21 @@ import { cancelCardReaderPayment } from "../payments/cardReaderPaymentEnd.js";
 
 const sessionRouter = express.Router();
 
-// A valid id, and for staff not that of an online Pickup nobody has paid.
+// A valid id of a session this user may reach: for a guest only the one bound
+// to their table token, even after it is closed; for staff any of their
+// restaurant's, but not that of an online Pickup nobody has paid.
 const checkSession = [
   checkId,
   asyncRoute(async (req, _res, next) => {
-    if (req.user.role !== "guest") await assertNotHidden(req.tenant.restaurantId, req.params.id);
+    if (req.user.role !== "guest") {
+      await assertNotHidden(req.tenant.restaurantId, req.params.id);
+    } else if (req.user.sessionId !== req.params.id) {
+      throw new AppError("NOT_FOUND", "Not found", 404);
+    }
     next();
   }),
 ];
 
-// Staff read any session of their restaurant; a guest reads only the session
-// bound to their table token, even after it is closed.
 sessionRouter.get(
   "/:id/bill",
   requireAuth,
@@ -43,9 +47,6 @@ sessionRouter.get(
   requireTenant,
   checkSession,
   asyncRoute(async (req, res) => {
-    if (req.user.role === "guest" && req.user.sessionId !== req.params.id) {
-      throw new AppError("NOT_FOUND", "Not found", 404);
-    }
     const bill = await getSessionBill(req.tenant, req.params.id);
     // Staff see it too, for information; only a guest acts on it.
     const canPayOnline = await canPayBillOnline(req.tenant.restaurantId, bill);
@@ -57,8 +58,7 @@ sessionRouter.get(
   })
 );
 
-// Polled by the guest's app after paying, until the payment exists. Same
-// access as the bill: a guest reaches only their own session, even closed.
+// Polled by the guest's app after paying, until the payment exists.
 sessionRouter.get(
   "/:id/receipt-token",
   receiptTokenLimiter,
@@ -67,9 +67,6 @@ sessionRouter.get(
   requireTenant,
   checkSession,
   asyncRoute(async (req, res) => {
-    if (req.user.role === "guest" && req.user.sessionId !== req.params.id) {
-      throw new AppError("NOT_FOUND", "Not found", 404);
-    }
     const result = await getReceiptTokenForSession(req.tenant.restaurantId, req.params.id);
     res.status(result.status === "PAYING" ? 202 : 200).json(result);
   })
@@ -130,9 +127,6 @@ sessionRouter.post(
   requireTenant,
   checkSession,
   asyncRoute(async (req, res) => {
-    if (req.user.role === "guest" && req.user.sessionId !== req.params.id) {
-      throw new AppError("NOT_FOUND", "Not found", 404);
-    }
     const { checkout } = parseOrThrow(startOnlinePaymentSchema, req.body ?? {});
     const ctx = { restaurantId: req.tenant.restaurantId, requestId: req.id, checkoutKind: checkout };
     // An app that only knows the hosted Checkout gets the answers it always got.
@@ -152,9 +146,6 @@ sessionRouter.get(
   requireTenant,
   checkSession,
   asyncRoute(async (req, res) => {
-    if (req.user.role === "guest" && req.user.sessionId !== req.params.id) {
-      throw new AppError("NOT_FOUND", "Not found", 404);
-    }
     res.setHeader("Cache-Control", "no-store");
     const ctx = { restaurantId: req.tenant.restaurantId, requestId: req.id };
     res.status(200).json(await getRunningCheckout(ctx, req.params.id));
@@ -171,14 +162,10 @@ sessionRouter.post(
   requireTenant,
   checkSession,
   asyncRoute(async (req, res) => {
-    const isGuest = req.user.role === "guest";
-    if (isGuest && req.user.sessionId !== req.params.id) {
-      throw new AppError("NOT_FOUND", "Not found", 404);
-    }
     const result = await unfreezeBill(
       { restaurantId: req.tenant.restaurantId, requestId: req.id },
       req.params.id,
-      { evenIfStripeFails: !isGuest }
+      { evenIfStripeFails: req.user.role !== "guest" }
     );
     res.status(200).json(result);
   })
