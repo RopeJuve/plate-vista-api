@@ -23,7 +23,6 @@ import { setFiskalyClient, setupTse } from "../../src/modules/tse/tse.service.js
 import { createFakeFiskaly } from "../support/fakeFiskaly.js";
 import { createFakeStripe } from "../support/fakeStripe.js";
 import {
-  checkoutIdOf,
   checkoutIdOfSecret,
   connectSocket,
   LEGAL,
@@ -253,7 +252,8 @@ test("the page finds its running Checkout again by the Pickup's link, and readin
   const pickup = await begin(p);
   const { url, expiresAt, totalCents, stripeFields } = pickup.body;
   const before = await TableSession.findOne({ restaurantId: p.restaurantId }).lean();
-  for (const _reload of [1, 2]) await reads(pickup.token, { state: "open", checkout: { url, expiresAt, totalCents, stripeFields } });
+  await reads(pickup.token, { state: "open", checkout: { url, expiresAt, totalCents, stripeFields } });
+  await reads(pickup.token, { state: "open", checkout: { url, expiresAt, totalCents, stripeFields } });
   assert.equal((await read(pickup.token)).headers["cache-control"], "no-store");
   assert.deepEqual(await TableSession.findOne({ restaurantId: p.restaurantId }).lean(), before);
   assert.deepEqual([stripe.checkoutSessionsCreated(), callsTo("checkout.sessions.expire").length], [1, 0]);
@@ -369,7 +369,8 @@ test("money that arrives on the in-app Checkout after the Pickup was abandoned i
   const { token, checkoutId } = await begin(p);
   await cancel(token);
   stripe.completeCheckoutSession(checkoutId);
-  for (const _delivery of [1, 2]) await tell(p, checkoutId, "completed");
+  await tell(p, checkoutId, "completed");
+  await tell(p, checkoutId, "completed");
   assert.equal(stripe.refundsCreated(), 1);
   assert.deepEqual((await p.refunds()).map(({ amountCents, reason }) => [amountCents, reason]), [[1450, "SESSION_CLOSED"]]);
   await reads(token, isNotOpen("over"));
