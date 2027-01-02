@@ -88,7 +88,11 @@ _Avoid_: Check, tab, order (an order is one round on the bill)
 
 **Payment**:
 Settling a bill, in cash, by card on a card reader or at a card terminal, or online. Staff record cash and card terminal payments; the payment provider records card reader and online payments; the guest's device never does. It never changes once recorded; money given back is a refund.
-_Avoid_: Checkout (in product language), transaction (a transaction is the till's record)
+_Avoid_: Checkout (the page an online payment is made on), transaction (a transaction is the till's record)
+
+**Checkout**:
+The page where a guest pays a bill online. It shows what is being paid for; the payment provider takes the payment details on it. Opening it freezes the bill, and going back from it unpaid cancels the payment; closing it any other way leaves the payment in progress until its time runs out, and at a table anyone can continue it.
+_Avoid_: Payment page, Stripe page, payment (the settling itself)
 
 **Refund**:
 Money given back on a payment, for all or some items of a paid pickup, recorded by the owner or an admin with a reason. It is a record of its own with its own TSE signature and receipt; the payment and its receipt stay as they were. Its amount comes from what was paid, never typed in. A payment can have several, until nothing is left to refund. Refunded items no longer count as sold, and those not handed over yet are not made. Cash and card terminal refunds are recorded after staff gave the money back; the payment provider sends card reader and online ones back to the card. A refund takes effect only once the money is on its way: until then it is pending, or it failed and can be retried. One that fails after it took effect stays in effect, since the guest is still owed the money. A table's bill has none.
