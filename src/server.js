@@ -11,6 +11,7 @@ import { createMenuImportSweep as createMenuImportJob } from "./jobs/menuImportS
 import { createRefundSweep as createRefundJob } from "./jobs/refundSweep.js";
 import { createOnlinePickupExpirySweep } from "./jobs/onlinePickupExpirySweep.js";
 import { createGuestNameSweep as createGuestNameJob } from "./jobs/guestNameSweep.js";
+import { createCheckoutDomainSweep as createCheckoutDomainJob } from "./jobs/checkoutDomainSweep.js";
 import { logger } from "./shared/logger.js";
 
 let httpServer;
@@ -28,6 +29,7 @@ export const startJobs = (
     createOnlinePickupSweep = createOnlinePickupExpirySweep,
     createGuestNameSweep = createGuestNameJob,
     createRefundSweep = createRefundJob,
+    createCheckoutDomainSweep = createCheckoutDomainJob,
   } = {}
 ) => {
   if (env.ENABLE_JOBS !== "true") return null;
@@ -38,9 +40,10 @@ export const startJobs = (
     createOnlinePickupSweep(),
     createGuestNameSweep(),
     createRefundSweep(),
+    createCheckoutDomainSweep(),
   ];
   for (const sweep of sweeps) sweep.start();
-  logger.info("TSE signing, card reader expiry, menu import, online Pickup expiry, guest name and refund sweeps started");
+  logger.info("TSE signing, card reader expiry, menu import, online Pickup expiry, guest name, refund and Checkout domain sweeps started");
   return {
     stop: async () => {
       await Promise.all(sweeps.map((sweep) => sweep.stop()));
