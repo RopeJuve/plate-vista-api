@@ -2,6 +2,16 @@
 
 VAT rates per category (bar 19 % `NORMAL`, kitchen 7 % `REDUCED_1`; see `docs/adr/0004-vat-rate-belongs-to-category.md`) must be confirmed by a Steuerberater before going live.
 
+## Register the Checkout's domain
+
+Apple Pay on our own Checkout needs the guest app's domain on every restaurant's Payout Account (`docs/adr/0013-guests-pay-on-our-own-checkout-with-stripes-fields.md`). New ones get it by themselves, and the server with `ENABLE_JOBS=true` retries any that are missing. Run this once per Stripe mode to do the existing ones at once and see the result:
+
+```
+npm run register:checkout-domain
+```
+
+It uses `MONGO_DB_URL`, `STRIPE_SECRET_KEY` and `GUEST_APP_URL`, which must be the guest app's live https address. It logs how many accounts were registered, had it already or failed (with the reason), goes on after a failure, and ends with exit code 1 if any failed. It is safe to run again.
+
 ## Migrations
 
 Each migration is a script in `package.json` (`npm run migrate:…`) that is safe to run again. It uses `MONGO_DB_URL`.

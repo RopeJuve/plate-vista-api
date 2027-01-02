@@ -18,6 +18,7 @@
     "migrate:drop-menu-price": "node scripts/migrate-drop-menu-price.js",
     "migrate:card-payments": "node scripts/migrate-card-payments.js",
     "migrate:session-table-index": "node scripts/migrate-session-table-index.js",
+    "register:checkout-domain": "node scripts/register-checkout-domain.js",
     "seed:sample-menu": "node scripts/seed-sample-menu.js",
     "vercel-build": "echo hello",
     "lint": "eslint .",

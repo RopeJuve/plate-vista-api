@@ -263,6 +263,7 @@ test("an account event stores the Payout Account's state as Stripe has it, and a
     chargesEnabled: true,
     detailsSubmitted: true,
     onlinePaymentsEnabled: true,
+    checkoutDomain: { registered: "guest.example.com" },
   });
 
   const twice = await deliverAccountEvent(event);
@@ -272,6 +273,7 @@ test("an account event stores the Payout Account's state as Stripe has it, and a
     chargesEnabled: true,
     detailsSubmitted: true,
     onlinePaymentsEnabled: true,
+    checkoutDomain: { registered: "guest.example.com" },
   });
 
   // A capability Stripe restricts later turns online payments off again.

@@ -25,6 +25,7 @@ import {
   registerCardReader,
   removeCardReader,
   refundOnlinePayment,
+  registerPaymentMethodDomain,
   retrieveCardReaderPaymentDetails,
   retrieveCardReaderPaymentIntent,
   retrieveOnlinePaymentCheckout,
@@ -195,6 +196,23 @@ describe("Stripe contract (test mode)", { skip }, () => {
     await cancelCardReaderPaymentIntent({ stripeAccountId, paymentIntentId });
     await cancelCardReaderPaymentIntent({ stripeAccountId, paymentIntentId });
     await waitForStatus(paymentIntentId, ["canceled"]);
+  });
+
+  // Stripe can't delete a domain, so this is not a new one on every run but one
+  // per API version: its first run registers it, later ones find it.
+  test("a payment method domain is registered once, on the Payout Account only, and can be validated", async () => {
+    const domain = `v${sdk.getConstant("DEFAULT_API_VERSION").replaceAll(".", "-")}.example.com`;
+    const onPayoutAccount = { stripeAccount: stripeAccountId };
+    const first = await registerPaymentMethodDomain({ stripeAccountId, domain });
+    assert.ok(["registered", "alreadyRegistered"].includes(first.outcome), first.outcome);
+    assert.equal((await registerPaymentMethodDomain({ stripeAccountId, domain })).outcome, "alreadyRegistered");
+
+    const { data } = await sdk.paymentMethodDomains.list({ domain_name: domain }, onPayoutAccount);
+    assert.equal(data.length, 1);
+    assert.equal((await sdk.paymentMethodDomains.list({ domain_name: domain })).data.length, 0);
+    // registerPaymentMethodDomain validates only an inactive domain.
+    const validated = await sdk.paymentMethodDomains.validate(data[0].id, {}, onPayoutAccount);
+    assert.equal(validated.apple_pay.status, "active");
   });
 
   test("an online payment Checkout Session is made, read back and expired", async () => {
