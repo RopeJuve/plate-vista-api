@@ -12,12 +12,11 @@ import {
   createOnlinePaymentCheckout,
   retrieveOnlinePaymentCheckout,
   retrieveOnlinePaymentDetails,
-  stripePublishableKey,
 } from "../payouts/stripe.js";
 import Payment from "./payment.model.js";
 import { mergeReceiptLines } from "./money.js";
 import { recordOnlinePayment } from "./payment.service.js";
-import { readRunningCheckout, stripeFieldsFor } from "./runningCheckout.js";
+import { assertCheckoutConfigured, readRunningCheckout, stripeFieldsFor } from "./runningCheckout.js";
 import { publishBillFrozen, publishBillUnfrozen } from "./events.js";
 import { isRefunded, refundLatePayment } from "./latePayment.service.js";
 import { endOnlinePickup } from "./onlinePickupEnd.js";
@@ -76,7 +75,7 @@ const freeze = async (ctx, sessionId) => {
       }
       if (!(await canPayBillOnline(ctx.restaurantId, bill))) throw unavailable();
       // Before the bill freezes for a page that could not show its fields.
-      if (ctx.checkoutKind === CHECKOUT_KIND.IN_APP) stripePublishableKey();
+      assertCheckoutConfigured(ctx.checkoutKind);
       const attempt = newOnlineAttempt(bill.totalCents, { checkoutKind: ctx.checkoutKind, now });
       // Writing the session makes an order or cancel racing this freeze
       // conflict, so one of them retries and sees the other.
@@ -146,7 +145,7 @@ const present = async (ctx, attempt) => ({
 // throws PAYMENT_PROVIDER_ERROR; an in-app one that the server has no
 // publishable key for throws STRIPE_NOT_CONFIGURED, before Stripe is asked.
 export const askStripeForCheckout = async (ctx, session, attempt) => {
-  if (attempt.checkoutKind === CHECKOUT_KIND.IN_APP) stripePublishableKey();
+  assertCheckoutConfigured(attempt.checkoutKind);
   try {
     const request = await checkoutFor(ctx, session, attempt);
     const checkout = await createOnlinePaymentCheckout(request);

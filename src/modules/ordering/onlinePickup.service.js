@@ -5,7 +5,7 @@ import mongoose from "mongoose";
 import Restaurant from "../restaurants/restaurant.model.js";
 import { openingStatusOf } from "../restaurants/openingGuard.js";
 import Order from "./order.model.js";
-import TableSession, { CHECKOUT_KIND, PICKUP_CHANNEL } from "./session.model.js";
+import TableSession, { PICKUP_CHANNEL } from "./session.model.js";
 import { openPickup, saveHeldOrder } from "./pickup.service.js";
 import { canTakePickups, pickupUnavailable } from "./pickupReadiness.js";
 import { findByToken } from "./pickupStatus.service.js";
@@ -21,8 +21,12 @@ import {
 } from "../payments/onlinePayment.service.js";
 import { endOnlinePickup, PICKUP_END } from "../payments/onlinePickupEnd.js";
 import { latePaymentRefundOf } from "../payments/latePayment.service.js";
-import { askHowCheckoutStands, readRunningCheckout, stripeFieldsFor } from "../payments/runningCheckout.js";
-import { stripePublishableKey } from "../payouts/stripe.js";
+import {
+  askHowCheckoutStands,
+  assertCheckoutConfigured,
+  readRunningCheckout,
+  stripeFieldsFor,
+} from "../payments/runningCheckout.js";
 import { AppError, duplicateKeyOn } from "../../shared/errors.js";
 import { newLinkToken } from "../../shared/linkToken.js";
 import { countPickupCheckout } from "../../shared/rateLimiters.js";
@@ -234,7 +238,7 @@ export const startOnlinePickup = async (slug, input, { requestId, clientIp } = {
   const refused = await whyUnavailable(restaurant);
   if (refused) throw refusal(refused.reason, refused.details);
   // Before anything is frozen for a page that could not show its fields.
-  if (ctx.checkoutKind === CHECKOUT_KIND.IN_APP) stripePublishableKey();
+  assertCheckoutConfigured(ctx.checkoutKind);
   let session;
   try {
     session = await hold(ctx, payload);

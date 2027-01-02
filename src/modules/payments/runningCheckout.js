@@ -15,6 +15,12 @@ export const stripeFieldsOf = async (restaurantId, { clientSecret }) => {
   return { clientSecret, stripeAccountId: await stripeAccountOf(restaurantId), publishableKey };
 };
 
+// Throws STRIPE_NOT_CONFIGURED when the server cannot serve this kind of
+// Checkout: the in-app one could not show its fields without a publishable key.
+export const assertCheckoutConfigured = (checkoutKind) => {
+  if (checkoutKind === CHECKOUT_KIND.IN_APP) stripePublishableKey();
+};
+
 // What the answer to starting a payment adds for `checkoutKind`, the Checkout
 // the guest's app asked for: the contract's stripeFields, only for the in-app
 // one; null when there is nothing to pay on, or a hosted one runs.
