@@ -335,6 +335,41 @@ test("when Stripe cannot be asked, the page reads its Checkout as open until its
   await reads(token, isNotOpen("expired"));
 });
 
+test("repeating the order after the time ran out never starts a second Pickup that could be paid twice", async () => {
+  const p = await place();
+  const runOut = async () => {
+    const pickup = await begin(p);
+    await TableSession.updateOne(
+      { restaurantId: p.restaurantId, "pickup.token": pickup.token },
+      { $set: { "paymentInProgress.expiresAt": new Date(Date.now() - 1000) } }
+    );
+    return { ...pickup, repeat: () => p.start({ clientOrderId: pickup.clientOrderId }) };
+  };
+  const answers = async ({ repeat }, status, code) => {
+    const res = await repeat();
+    assert.deepEqual([res.status, res.body.code], [status, code], JSON.stringify(res.body));
+    return res.body;
+  };
+
+  const paid = await runOut();
+  stripe.completeCheckoutSession(paid.checkoutId);
+  // Stripe cannot be asked, so nobody knows that it is paid.
+  stripe.setDown(true);
+  await reads(paid.token, isNotOpen("expired"));
+  await answers(paid, 502, "PAYMENT_PROVIDER_ERROR");
+  stripe.setDown(false);
+  const found = await answers(paid, 200, undefined);
+  assert.deepEqual([found.pickupToken, found.paid], [paid.token, true]);
+
+  const processing = await runOut();
+  stripe.processCheckoutSession(processing.checkoutId);
+  await answers(processing, 409, "BILL_PAYING_ONLINE");
+
+  const unpaid = await runOut();
+  await answers(unpaid, 409, "SESSION_CLOSED");
+  await reads(unpaid.token, isNotOpen("over"));
+});
+
 test("a Pickup that Stripe never made a Checkout for has none running, and reading it starts none", async () => {
   const p = await place();
   const clientOrderId = randomUUID();
