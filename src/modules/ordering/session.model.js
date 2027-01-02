@@ -9,6 +9,10 @@ export const newSessionCode = customAlphabet("ABCDEFGHJKLMNPQRSTUVWXYZ23456789",
 export const PAYMENT_IN_PROGRESS_KIND = Object.freeze({ ONLINE: "online", CARD_READER: "card_reader" });
 export const PAYMENT_IN_PROGRESS_KINDS = Object.values(PAYMENT_IN_PROGRESS_KIND);
 
+// Where the guest pays online: Stripe's hosted page, or our own Checkout in the
+// guest app (docs/adr/0013-guests-pay-on-our-own-checkout-with-stripes-fields.md).
+export const CHECKOUT_KIND = Object.freeze({ HOSTED: "hosted", IN_APP: "in_app" });
+
 // What a session (the Bill) is for: a table's visit, or a Pickup, which has no
 // table (docs/adr/0010-a-pickup-is-a-session-without-a-table.md).
 export const SESSION_KIND = Object.freeze({ TABLE: "table", PICKUP: "pickup" });
@@ -21,7 +25,10 @@ const attemptFields = {
   kind: { type: String, enum: PAYMENT_IN_PROGRESS_KINDS, required: true },
   attemptId: { type: String, required: true },
   checkoutSessionId: { type: String },
+  checkoutKind: { type: String, enum: Object.values(CHECKOUT_KIND) },
   url: { type: String },
+  // An in-app Checkout's; whoever has it can pay. Never log or publish it.
+  clientSecret: { type: String },
   cardReaderPaymentId: { type: Schema.Types.ObjectId },
   readerId: { type: Schema.Types.ObjectId, ref: "CardReader" },
   readerName: { type: String },
@@ -93,8 +100,9 @@ const sessionSchema = new Schema(
     // The payment in progress while the session is `paying` (the bill is
     // frozen, GLOSSARY.md): its `kind` and that attempt's data. `attemptId`
     // names this start, so the payment provider sees a retry of the same
-    // start as the same request. For `online`, Stripe's Checkout Session id
-    // and url arrive after the freeze. For `card_reader`, the reader it was
+    // start as the same request. For `online`, the kind of Checkout it was
+    // started as (none: hosted); Stripe's Checkout Session id, the Checkout's
+    // url and, in the app, its client secret arrive after the freeze. For `card_reader`, the reader it was
     // sent to (with its name as it was then), our id for the attempt (the
     // contract's CardReaderPayment id), and Stripe's PaymentIntent id, which
     // arrives after the freeze; `collecting` once the reader was told. A

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import mongoose from "mongoose";
 import Restaurant from "../restaurants/restaurant.model.js";
 import Table from "../tables/table.model.js";
-import TableSession, { PAYMENT_IN_PROGRESS_KIND } from "../ordering/session.model.js";
+import TableSession, { CHECKOUT_KIND, PAYMENT_IN_PROGRESS_KIND } from "../ordering/session.model.js";
 import { getBillLines, getSessionBill } from "../ordering/order.service.js";
 import { findSession } from "../ordering/session.service.js";
 import { isSessionHidden } from "../ordering/pickup.service.js";
@@ -12,6 +12,7 @@ import {
   createOnlinePaymentCheckout,
   retrieveOnlinePaymentCheckout,
   retrieveOnlinePaymentDetails,
+  stripePublishableKey,
 } from "../payouts/stripe.js";
 import Payment from "./payment.model.js";
 import { mergeReceiptLines } from "./money.js";
@@ -41,9 +42,10 @@ export const applicationFeeCents = (amountCents, bps = Number(process.env.STRIPE
   Math.round((amountCents * bps) / 10000);
 
 // A new attempt to have a bill of `amountCents` paid online, to freeze it for.
-export const newOnlineAttempt = (amountCents, now = Date.now()) => ({
+export const newOnlineAttempt = (amountCents, { checkoutKind = CHECKOUT_KIND.HOSTED, now = Date.now() } = {}) => ({
   kind: PAYMENT_IN_PROGRESS_KIND.ONLINE,
   attemptId: randomUUID(),
+  checkoutKind,
   amountCents,
   expiresAt: expiryFrom(now),
 });
@@ -71,7 +73,7 @@ const freeze = async (ctx, sessionId) => {
         return { attempt: session.paymentInProgress, froze: false, session };
       }
       if (!(await canPayBillOnline(ctx.restaurantId, bill))) throw unavailable();
-      const attempt = newOnlineAttempt(bill.totalCents, now);
+      const attempt = newOnlineAttempt(bill.totalCents, { now });
       // Writing the session makes an order or cancel racing this freeze
       // conflict, so one of them retries and sees the other.
       const result = await TableSession.updateOne(
@@ -121,8 +123,9 @@ const checkoutFor = async (ctx, session, attempt) => {
     amountCents: attempt.amountCents,
     applicationFeeCents: applicationFeeCents(attempt.amountCents),
     expiresAt: attempt.expiresAt,
-    successUrl: `${page}?payment=return`,
-    cancelUrl: `${page}?payment=cancelled`,
+    ...(attempt.checkoutKind === CHECKOUT_KIND.IN_APP
+      ? { returnUrl: `${page}/checkout` }
+      : { successUrl: `${page}?payment=return`, cancelUrl: `${page}?payment=cancelled` }),
     metadata: { restaurantId: String(ctx.restaurantId), sessionId: String(sessionId) },
   };
 };
@@ -131,10 +134,15 @@ const present = (attempt) => ({ url: attempt.url, expiresAt: attempt.expiresAt.t
 
 // Has Stripe make the Checkout Session for the attempt `session` (its _id, and
 // its tableId or pickup) is frozen for; the same attempt gets the same one
-// again. A failure is logged and throws PAYMENT_PROVIDER_ERROR.
+// again. An in-app Checkout's `url` is its own page. A failure is logged and
+// throws PAYMENT_PROVIDER_ERROR; an in-app one that the server has no
+// publishable key for throws STRIPE_NOT_CONFIGURED, before Stripe is asked.
 export const askStripeForCheckout = async (ctx, session, attempt) => {
+  if (attempt.checkoutKind === CHECKOUT_KIND.IN_APP) stripePublishableKey();
   try {
-    return await createOnlinePaymentCheckout(await checkoutFor(ctx, session, attempt));
+    const request = await checkoutFor(ctx, session, attempt);
+    const checkout = await createOnlinePaymentCheckout(request);
+    return { ...checkout, url: request.returnUrl ?? checkout.url };
   } catch (error) {
     logger.error(
       { restaurantId: String(ctx.restaurantId), sessionId: String(session._id), requestId: ctx.requestId, err: error },
@@ -147,10 +155,16 @@ export const askStripeForCheckout = async (ctx, session, attempt) => {
 
 // Keeps the Checkout Session on the bill. Returns whether the bill is still
 // frozen for this attempt; if not, nobody may be sent to it.
-export const keepCheckout = async (ctx, sessionId, attempt, { checkoutSessionId, url }) => {
+export const keepCheckout = async (ctx, sessionId, attempt, { checkoutSessionId, url, clientSecret }) => {
   const result = await TableSession.updateOne(
     { _id: sessionId, restaurantId: ctx.restaurantId, "paymentInProgress.attemptId": attempt.attemptId },
-    { $set: { "paymentInProgress.checkoutSessionId": checkoutSessionId, "paymentInProgress.url": url } }
+    {
+      $set: {
+        "paymentInProgress.checkoutSessionId": checkoutSessionId,
+        "paymentInProgress.url": url,
+        ...(clientSecret ? { "paymentInProgress.clientSecret": clientSecret } : {}),
+      },
+    }
   );
   return result.matchedCount > 0;
 };

@@ -42,6 +42,16 @@ export const assertOnlinePaymentsConfigured = () => {
   if (!process.env.GUEST_APP_URL) throw notConfigured();
 };
 
+// The key Stripe's browser library loads the payment fields with, for the
+// in-app Checkout (ADR-0013). It goes to the guest's browser, so anything that
+// is not a publishable key, such as the secret one pasted in its place, counts
+// as none. Throws STRIPE_NOT_CONFIGURED without one.
+export const stripePublishableKey = () => {
+  const key = process.env.STRIPE_PUBLISHABLE_KEY;
+  if (!key?.startsWith("pk_")) throw notConfigured();
+  return key;
+};
+
 // Requirements the owner still has to fill in before Stripe can decide.
 const OWNER_DUE = new Set(["currently_due", "past_due"]);
 
@@ -122,7 +132,10 @@ export const createOnboardingLink = async ({ stripeAccountId, refreshUrl, return
 // A Stripe Checkout Session for the whole bill, as a direct charge on the
 // restaurant's Payout Account (ADR-0006). Each line is one receipt line, so
 // Stripe's total is the bill's. A repeated attemptId returns the Checkout
-// Session Stripe made the first time instead of a second one.
+// Session Stripe made the first time instead of a second one. With `returnUrl`
+// the guest pays on our own page (elements mode, ADR-0013), which needs its
+// `clientSecret` and has no url at Stripe; otherwise on Stripe's hosted page,
+// at `url`, which takes `successUrl` and `cancelUrl`.
 export const createOnlinePaymentCheckout = async ({
   stripeAccountId,
   attemptId,
@@ -132,6 +145,7 @@ export const createOnlinePaymentCheckout = async ({
   expiresAt,
   successUrl,
   cancelUrl,
+  returnUrl,
   metadata,
 }) => {
   const checkout = await client().checkout.sessions.create(
@@ -146,8 +160,9 @@ export const createOnlinePaymentCheckout = async ({
         },
       })),
       expires_at: Math.floor(expiresAt.getTime() / 1000),
-      success_url: successUrl,
-      cancel_url: cancelUrl,
+      ...(returnUrl
+        ? { ui_mode: "elements", return_url: returnUrl }
+        : { success_url: successUrl, cancel_url: cancelUrl }),
       metadata: { ...metadata, amountCents: String(amountCents) },
       ...(applicationFeeCents > 0
         ? { payment_intent_data: { application_fee_amount: applicationFeeCents } }
@@ -155,7 +170,7 @@ export const createOnlinePaymentCheckout = async ({
     },
     { stripeAccount: stripeAccountId, idempotencyKey: `online-payment-${attemptId}` }
   );
-  return { checkoutSessionId: checkout.id, url: checkout.url };
+  return { checkoutSessionId: checkout.id, url: checkout.url, clientSecret: checkout.client_secret };
 };
 
 // Reads a Checkout Session from the restaurant's Payout Account, as Stripe

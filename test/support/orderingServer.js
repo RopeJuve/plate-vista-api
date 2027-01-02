@@ -107,6 +107,9 @@ export const sendStripeEvent = ({ agent, stripe, secret, account, type, object }
 // The Checkout Session behind the address the guest was sent to.
 export const checkoutIdOf = (url) => url.split("/").at(-1);
 
+// The Checkout Session behind the client secret an in-app Checkout got.
+export const checkoutIdOfSecret = (clientSecret) => clientSecret.split("_secret_")[0];
+
 // Random numbers from 0 to 1 that are the same on every run.
 export const dice = (seed) => () => {
   seed = (seed * 1103515245 + 12345) % 2147483648;

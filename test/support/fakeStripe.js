@@ -425,6 +425,16 @@ export const createFakeStripe = () => {
             error.type = "StripeInvalidRequestError";
             throw error;
           }
+          // API reference, "Create a Checkout Session": elements mode takes one
+          // return_url, and neither success_url nor cancel_url.
+          const uiMode = params.ui_mode ?? "hosted_page";
+          const isElements = uiMode === "elements";
+          for (const param of isElements ? ["success_url", "cancel_url"] : []) {
+            if (params[param]) throw invalidRequest(`You can not pass \`${param}\` when \`ui_mode\` is \`elements\`.`, { param });
+          }
+          if (isElements && !params.return_url) {
+            throw invalidRequest("You must pass `return_url` when `ui_mode` is `elements`.", { param: "return_url" });
+          }
           const id = `cs_test_${randomBytes(12).toString("hex")}`;
           const amountTotal = params.line_items.reduce(
             (sum, line) => sum + line.price_data.unit_amount * line.quantity,
@@ -439,7 +449,11 @@ export const createFakeStripe = () => {
             expires_at: params.expires_at,
             metadata: params.metadata,
             status: "open",
-            url: `https://checkout.stripe.test/c/pay/${id}`,
+            ui_mode: uiMode,
+            // Each only for its own mode, null otherwise.
+            url: isElements ? null : `https://checkout.stripe.test/c/pay/${id}`,
+            client_secret: isElements ? `${id}_secret_${randomBytes(16).toString("hex")}` : null,
+            return_url: params.return_url ?? null,
           };
           checkouts.set(id, {
             ...session,
