@@ -113,9 +113,10 @@ const seat = async () => {
     cancel: () => as(guestToken).post("/online-payment/cancel"),
     bill: async () => (await as(guestToken).get("/bill")).body,
     receiptToken: () => as(guestToken).get("/receipt-token"),
-    payCash: () =>
-      as(owner).post("/payments", { method: "CASH", clientPaymentId: randomUUID(), expectedTotalCents: 1450 }),
+    pay: (method) =>
+      as(owner).post("/payments", { method, clientPaymentId: randomUUID(), expectedTotalCents: 1450 }),
     close: (body) => as(owner).post("/close", body),
+    board: async () => (await request(app).get("/api/v1/staff/board").set("Authorization", `Bearer ${owner}`)).body,
     refunds: async () =>
       (await request(app).get("/api/v1/restaurant/online-payment-refunds").set("Authorization", `Bearer ${owner}`)).body.items,
     page: `https://guest.example.com/r/${slug}/t/${table.qrCode}/checkout`,
@@ -313,4 +314,158 @@ test("reading the Checkout of a Bill that is not frozen answers that there is no
   assert.deepEqual([bill.session.status, bill.canPayOnline], ["open", true]);
   assert.equal((await t.order()).ok, true);
   assert.deepEqual(stripe.calls, []);
+});
+
+test("without the publishable key an in-app Checkout that is running cannot be read", async () => {
+  const t = await seat();
+  await begin(t);
+  delete process.env.STRIPE_PUBLISHABLE_KEY;
+  const refused = await t.read();
+  assert.deepEqual([refused.status, refused.body.code], [503, "STRIPE_NOT_CONFIGURED"]);
+});
+
+test("a guest who finished the in-app Checkout reads that it is being confirmed, and paid only when it is recorded", async () => {
+  const t = await seat();
+  const { checkoutId } = await begin(t);
+  stripe.completeCheckoutSession(checkoutId);
+  await reads(t, isNotOpen("confirming"));
+  assert.equal(t.guest.events().includes("bill.paid"), false);
+
+  await tell(t, checkoutId, "completed");
+  const paid = await t.guest.event("bill.paid");
+  assert.deepEqual([paid.method, paid.totalCents], ["ONLINE", 1450]);
+  await reads(t, isNotOpen("paid"));
+  assert.equal((await t.receiptToken()).status, 200);
+  assert.equal((await t.close()).status, 200);
+  await reads(t, isNotOpen("paid"));
+});
+
+const assertStopped = async (t, checkoutId, reason) => {
+  assert.equal((await atStripe(t, checkoutId)).status, "expired");
+  assert.deepEqual(await t.guest.event("bill.unfrozen"), { sessionId: t.sessionId, reason });
+};
+
+test("going back from the in-app Checkout ends it at Stripe, and the table can order and pay again", async () => {
+  const t = await seat();
+  const { checkoutId, body } = await begin(t);
+  const cancelled = await t.cancel();
+  assert.deepEqual([cancelled.status, cancelled.body], [200, { status: "open" }]);
+  await assertStopped(t, checkoutId, "CANCELLED");
+  await reads(t, isNotOpen("none"));
+  assert.equal((await t.order()).ok, true);
+  const again = await begin(t);
+  assert.notEqual(again.body.stripeFields.clientSecret, body.stripeFields.clientSecret);
+  assert.equal((await t.read()).body.checkout.totalCents, 2900);
+});
+
+test("going back just after paying on the page records the payment", async () => {
+  const t = await seat();
+  const { checkoutId } = await begin(t);
+  stripe.completeCheckoutSession(checkoutId);
+  assert.equal((await t.cancel()).status, 200);
+  assert.equal((await t.guest.event("bill.paid")).method, "ONLINE");
+  await reads(t, isNotOpen("paid"));
+});
+
+test("when Stripe cannot end the in-app Checkout the Bill stays frozen for it, and it can still be read", async () => {
+  const t = await seat();
+  const { body } = await begin(t);
+  stripe.setDown(true);
+  const failed = await t.cancel();
+  assert.deepEqual([failed.status, failed.body.code], [502, "PAYMENT_PROVIDER_ERROR"]);
+  const open = await t.read();
+  assert.deepEqual([open.body.state, open.body.checkout.stripeFields], ["open", body.stripeFields]);
+});
+
+test("staff who take cash or a card win over the in-app Checkout", async () => {
+  for (const method of ["CASH", "CARD_TERMINAL"]) {
+    const t = await seat();
+    const { checkoutId } = await begin(t);
+    assert.equal((await t.pay(method)).status, 201);
+    await assertStopped(t, checkoutId, "STAFF_PAYMENT");
+    assert.equal((await t.guest.event("bill.paid")).method, method);
+    await reads(t, isNotOpen("paid"));
+  }
+});
+
+test("staff who take cash just after the guest paid on the page find the Bill paid", async () => {
+  const t = await seat();
+  const { checkoutId } = await begin(t);
+  stripe.completeCheckoutSession(checkoutId);
+  const refused = await t.pay("CASH");
+  assert.deepEqual([refused.status, refused.body.code], [409, "BILL_PAID"]);
+  assert.equal((await t.guest.event("bill.paid")).method, "ONLINE");
+});
+
+test("closing the table unpaid ends the in-app Checkout, and the page reads that it is over", async () => {
+  const t = await seat();
+  const { checkoutId } = await begin(t);
+  assert.equal((await t.close({ unpaidReason: "walked out" })).status, 200);
+  await assertStopped(t, checkoutId, "STAFF_PAYMENT");
+  await reads(t, isNotOpen("over"));
+});
+
+test("when the time to pay runs out the page reads so, until the Bill opens again", async () => {
+  const t = await seat();
+  const { checkoutId } = await begin(t);
+  await stripe.checkout.sessions.expire(checkoutId, {}, { stripeAccount: t.stripeAccountId });
+  await reads(t, isNotOpen("expired"));
+  await tell(t, checkoutId, "expired");
+  await assertStopped(t, checkoutId, "EXPIRED");
+  await reads(t, isNotOpen("none"));
+  assert.equal((await t.order()).ok, true);
+});
+
+test("a delayed payment on the in-app Checkout is confirmed until it fails, and then the Bill opens", async () => {
+  const t = await seat();
+  const { checkoutId } = await begin(t);
+  stripe.processCheckoutSession(checkoutId);
+  await tell(t, checkoutId, "completed");
+  await reads(t, isNotOpen("confirming"));
+  assert.equal((await t.cancel()).body.code, "BILL_PAYING_ONLINE");
+  stripe.failDelayedPayment(checkoutId);
+  await tell(t, checkoutId, "async_payment_failed");
+  assert.equal((await t.guest.event("bill.unfrozen")).reason, "FAILED");
+  await reads(t, isNotOpen("none"));
+});
+
+test("money that arrives on the in-app Checkout after staff took cash is a Late Payment, given back once", async () => {
+  const t = await seat();
+  const { checkoutId } = await begin(t);
+  stripe.setDown(true);
+  assert.equal((await t.pay("CASH")).status, 201);
+  stripe.setDown(false);
+  stripe.completeCheckoutSession(checkoutId);
+  await tell(t, checkoutId, "completed");
+  await tell(t, checkoutId, "completed");
+  assert.equal(stripe.refundsCreated(), 1);
+  assert.deepEqual((await t.refunds()).map(({ amountCents, reason }) => [amountCents, reason]), [[1450, "BILL_ALREADY_PAID"]]);
+  await reads(t, isNotOpen("paid"));
+});
+
+test("the client secret is in no event, no log line, and nothing else that guests or staff read", async () => {
+  const t = await seat();
+  const { checkoutId, body } = await begin(t);
+  // Who joins a frozen Bill, and the paths that log something about a Checkout.
+  const late = await connectSocket(port, t.guestToken);
+  stripe.setDown(true);
+  await t.read();
+  assert.equal((await t.cancel()).status, 502);
+  stripe.setDown(false);
+  const seen = [await t.bill(), await t.board()];
+  assert.equal((await t.cancel()).status, 200);
+  await t.guest.event("bill.unfrozen");
+  const again = await begin(t);
+  stripe.completeCheckoutSession(again.checkoutId);
+  await tell(t, again.checkoutId, "completed");
+  for (const socket of [t.guest, t.staff, late]) await socket.event("bill.paid");
+  await settle();
+
+  const logged = capturedLogs.map((entry) => (entry?.err ? { ...entry, err: { ...entry.err, message: entry.err.message, stack: entry.err.stack } } : entry));
+  assert.ok(logged.length > 1);
+  assert.notEqual(again.checkoutId, checkoutId);
+  const all = JSON.stringify([...seen, logged, t.guest.messages, t.staff.messages, late.messages]);
+  for (const { stripeFields } of [body, again.body]) {
+    assert.equal(all.includes(stripeFields.clientSecret.split("_secret_")[1]), false);
+  }
 });
